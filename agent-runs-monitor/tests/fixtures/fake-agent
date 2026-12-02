@@ -1,0 +1,32 @@
+#!/usr/bin/env python3
+"""Installed as codex and agy in the test PATH."""
+import os
+from pathlib import Path
+import signal
+import sys
+import time
+
+kind = Path(sys.argv[0]).name
+fixture = Path(__file__).resolve().with_name(kind + ".jsonl")
+if not os.path.samestat(os.stat(os.devnull), os.fstat(0)):
+    sys.exit("expected /dev/null on stdin")
+if "STUB_SIGNAL_LOG" in os.environ:
+    def received(number, frame):
+        time.sleep(0.04)
+        Path(os.environ["STUB_SIGNAL_LOG"]).write_text(signal.Signals(number).name)
+        sys.exit(23)
+
+    for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        if signal.getsignal(sig) != signal.SIG_IGN:
+            signal.signal(sig, received)
+print("Sample diagnostic.", file=sys.stderr)
+with Path(os.environ.get("STUB_EVENTS", fixture)).open() as events:
+    for index, line in enumerate(events):
+        print(line, end="", flush=True)
+        if index == 0 and "STUB_GATE" in os.environ:
+            gate = Path(os.environ["STUB_GATE"])
+            while not gate.exists():
+                time.sleep(0.01)
+if kind == "codex" and "STUB_NO_FINAL" not in os.environ:
+    Path(sys.argv[sys.argv.index("-o") + 1]).write_bytes(b"Sample result.")
+sys.exit(int(os.environ.get("STUB_EXIT", 0)))

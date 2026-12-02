@@ -2,6 +2,7 @@
 # agy-run — 非交互调起 agy（Antigravity CLI，Gemini 系列）执行任务，产物落盘，便于 Claude Code 后台运行后读取。
 # 兼容 macOS 自带 bash 3.2。
 set -o pipefail
+. "$(dirname "$(readlink -f "$0")")/agent-run-registry.sh"
 
 usage() {
   cat <<'EOF'
@@ -20,6 +21,7 @@ usage() {
   -t TIMEOUT    print 模式时限，如 30m、2h（默认 0=不限时）
   -r ID|last    续接已有会话（conversation id，或 last 表示最近一次）
   -o DIR        产物目录（默认 $AGENT_RUNS_DIR 或 ~/.cache/agent-runs 下自动建子目录）
+  -T TITLE      运行标题（最多 60 个字符，默认从提示正文提取）
   --no-preamble 不附加“非交互运行”提示
   --dry-run     只打印将执行的命令
   -h            帮助
@@ -37,6 +39,7 @@ SANDBOX=0
 TIMEOUT="0"
 WORKDIR="$PWD"
 OUTDIR=""
+TITLE=""
 RESUME=""
 PROMPT_FILE=""
 PREAMBLE=1
@@ -56,6 +59,8 @@ while [ $# -gt 0 ]; do
     -t) TIMEOUT="$2"; shift 2 ;;
     -r) RESUME="$2"; shift 2 ;;
     -o) OUTDIR="$2"; shift 2 ;;
+    -T) [ $# -ge 2 ] || { echo "agy-run: -T 缺少标题" >&2; exit 2; }
+        TITLE="$2"; shift 2 ;;
     -f) PROMPT_FILE="$2"; shift 2 ;;
     --no-preamble) PREAMBLE=0; shift ;;
     --dry-run) DRYRUN=1; shift ;;
@@ -84,6 +89,7 @@ if [ -n "$PROMPT_FILE" ]; then
 $FILE_TEXT"; else PROMPT="$FILE_TEXT"; fi
 fi
 [ -n "$PROMPT" ] || { echo "agy-run: 缺少任务提示（命令行或 -f）" >&2; usage >&2; exit 2; }
+PROMPT_BODY="$PROMPT"
 if [ "$PREAMBLE" = 1 ]; then
   PROMPT="$PROMPT
 
@@ -115,13 +121,14 @@ if [ "$DRYRUN" = 1 ]; then
 fi
 
 echo "agy-run: model=$MODEL mode=$MODE workdir=$WORKDIR run_dir=$OUTDIR" >&2
-cd "$WORKDIR" && "${CMD[@]}" < /dev/null > "$OUTDIR/events.jsonl" 2> "$OUTDIR/stderr.log"
+run_agent agy "$MODE" "" ""
 RC=$?
 
 jq -r 'select(.event == "result") | .result.response // empty' "$OUTDIR/events.jsonl" 2>/dev/null > "$OUTDIR/final.md"
 STATUS="$(jq -r 'select(.event == "result") | .result.status // empty' "$OUTDIR/events.jsonl" 2>/dev/null | tail -1)"
 SESSION="$(jq -r '(.conversation_id // .init.conversation_id // .result.conversation_id // empty)' "$OUTDIR/events.jsonl" 2>/dev/null | head -1)"
 printf '%s\n' "$SESSION" > "$OUTDIR/session.txt"
+registry_finish "$RC" "$SESSION"
 
 echo "== agy-run finished =="
 echo "exit:    $RC   status: ${STATUS:-unknown}"

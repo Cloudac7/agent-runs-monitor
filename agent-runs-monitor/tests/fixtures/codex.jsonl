@@ -1,0 +1,11 @@
+{"type":"thread.started","thread_id":"thread-sample"}
+{"type":"turn.started"}
+{"type":"item.started","item":{"id":"item_0","type":"command_execution","command":"/bin/zsh -lc 'echo sample'","aggregated_output":"","exit_code":null,"status":"in_progress"}}
+{"type":"item.completed","item":{"id":"item_0","type":"command_execution","command":"/bin/zsh -lc 'echo sample'","aggregated_output":"sample\n","exit_code":0,"status":"completed"}}
+{"type":"item.completed","item":{"id":"item_1","type":"reasoning","text":"Checking the sample."}}
+{"type":"item.completed","item":{"id":"item_2","type":"command_execution","command":"/bin/bash -lc \"exit 2\"","aggregated_output":"","exit_code":2,"status":"failed"}}
+{"type":"turn.completed","usage":{"input_tokens":13,"output_tokens":5,"cached_input_tokens":3,"reasoning_output_tokens":1}}
+{"type":"turn.started"}
+{"type":"item.completed","item":{"id":"item_3","type":"file_change"}}
+{"type":"item.completed","item":{"id":"item_4","type":"agent_message","text":"Sample result.\nSecond line."}}
+{"type":"turn.completed","usage":{"input_tokens":17,"output_tokens":6,"cached_input_tokens":7,"reasoning_output_tokens":2}}

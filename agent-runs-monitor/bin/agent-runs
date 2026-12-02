@@ -1,0 +1,728 @@
+#!/usr/bin/env python3
+"""List and inspect Codex, agy and Claude Code agent runs."""
+import argparse
+from collections import deque
+from datetime import datetime
+import fcntl
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import subprocess
+import sys
+import tempfile
+import time
+
+
+TAIL_LIMIT = 256 * 1024
+PREVIEW_LIMIT = 64 * 1024
+FINISHED = {"done", "failed", "killed", "orphaned"}
+DEFAULT_THRESHOLDS = {"quiet_after": 180, "stall_after": 600, "reconnect_stall": 180}
+
+
+def now_ms():
+    return time.time_ns() // 1_000_000
+
+
+def registry_root():
+    return Path(os.environ.get("AGENT_RUNS_REGISTRY") or Path.home() / ".cache/agent-runs/_registry")
+
+
+def read_json(path):
+    with path.open(encoding="utf-8") as stream:
+        return json.load(stream)
+
+
+def file_stat(path):
+    try:
+        return path.stat()
+    except FileNotFoundError:
+        return None
+
+
+def mtime(stat):
+    return stat.st_mtime_ns // 1_000_000 if stat else None
+
+
+def processes(pids):
+    pids = sorted({pid for pid in pids if pid is not None})
+    if not pids:
+        return {}
+    ps = subprocess.run(["ps", "-o", "pid=,lstart=", "-p", ",".join(map(str, pids))],
+                        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                        env=dict(os.environ, LC_ALL="C"))
+    # ps also returns 1 for a selection with no matching processes.
+    if ps.returncode and ps.stderr.strip():
+        raise OSError(ps.stderr.strip())
+    result = {}
+    for line in ps.stdout.splitlines():
+        pid, start = line.split(None, 1)
+        result[int(pid)] = start.strip()
+    return result
+
+
+def alive(snapshot, pid, start):
+    return bool(start and snapshot.get(pid) == start.strip())
+
+
+def session_start():
+    data = json.load(sys.stdin)
+    sid = data["session_id"]
+    if not sid or Path(sid).name != sid or sid in (".", ".."):
+        raise ValueError("无效的 session_id")
+    transcript = Path(data["transcript_path"])
+    pid = int(os.environ.get("CLAUDE_PID") or os.getppid())
+    record = dict(schema=1, session_id=sid, transcript_path=str(transcript),
+                  subagents_dir=str(transcript.with_suffix("") / "subagents"), cwd=data["cwd"],
+                  source=data["source"], claude_pid=pid, claude_lstart=processes([pid]).get(pid),
+                  hc_terminal=os.environ.get("HC_TERMINAL_ID") or None)
+    directory = registry_root() / "sessions"
+    directory.mkdir(parents=True, exist_ok=True)
+    target = directory / (sid + ".json")
+    # Serialize read/replace, including two simultaneous first SessionStart hooks.
+    lock = os.open(directory, os.O_RDONLY)
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        stamp = now_ms()
+        record["started_at"] = read_json(target)["started_at"] if target.exists() else stamp
+        record["updated_at"] = stamp
+        tmp = tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=directory, delete=False)
+        try:
+            with tmp:
+                json.dump(record, tmp, ensure_ascii=False)
+                tmp.write("\n")
+            os.replace(tmp.name, target)
+        finally:
+            Path(tmp.name).unlink(missing_ok=True)
+    finally:
+        os.close(lock)
+
+
+def unwrap_command(command):
+    match = re.match(r"^(?:\S*/)?(?:sh|bash|zsh|dash|ksh|fish)\s+-\w*c\w*\s+(.+)$",
+                     command, re.DOTALL)
+    if not match:
+        return command
+    body = match[1]
+    try:
+        words = shlex.split(body)
+    except ValueError:
+        return body
+    return words[0] if len(words) == 1 else body
+
+
+def first_string(mapping):
+    return next((v for v in mapping.values() if isinstance(v, str) and v), "")
+
+
+def agy_tool_info(info):
+    if not isinstance(info, dict):
+        return info if isinstance(info, str) else ""
+    params = info.get("parameters")
+    if not isinstance(params, dict):
+        params = info
+    for key, value in params.items():
+        if isinstance(value, str) and ("path" in key.lower() or "file" in key.lower()):
+            return value
+    return first_string(params)
+
+
+def claude_tool_input(name, params):
+    if name == "Bash":
+        return params.get("description") or params.get("command", "")
+    if name in ("Read", "Edit", "Write"):
+        return params.get("file_path", "")
+    if name in ("Grep", "Glob"):
+        return params.get("pattern", "")
+    return first_string(params)
+
+
+class EventLog:
+    def __init__(self):
+        self.steps = {}
+        self.current = None
+        self.complete = True
+        self.external_session = None
+        self.model = None
+        self.tokens = None
+
+    def add_step(self, key, kind, text, status="ok", *, index=None, at=None, duration=None, detail=None):
+        if key is None:
+            key = len(self.steps)
+        if index is None:
+            index = self.steps[key]["i"] if key in self.steps else len(self.steps)
+        step = dict(i=index, kind=kind, text=text if kind == "command" else text[:300],
+                    status=status, duration_s=duration,
+                    at=at, detail=detail[:300] if detail is not None else None)
+        self.steps[key] = self.current = step
+
+    def add_usage(self, usage, cached, reasoning=None):
+        if not usage:
+            return
+        if self.tokens is None:
+            self.tokens = dict(input=0, output=0, cached=0, reasoning=0)
+        self.tokens["input"] += usage.get("input_tokens", 0)
+        self.tokens["output"] += usage.get("output_tokens", 0)
+        self.tokens["cached"] += usage.get(cached, 0)
+        self.tokens["reasoning"] += usage.get(reasoning, 0)
+
+    def count(self):
+        return len(self.steps) if self.complete else None
+
+    @staticmethod
+    def display_step(step):
+        # Shell tokenization is needed only for commands actually being shown.
+        if step["kind"] == "command":
+            return dict(step, text=unwrap_command(step["text"])[:300])
+        return step
+
+    def timeline(self, limit):
+        return [self.display_step(s) for s in list(self.steps.values())[-limit:]] if limit else []
+
+    def current_summary(self):
+        if self.current is None:
+            return None
+        step = self.display_step(self.current)
+        return dict(kind=step["kind"], text=re.sub(r"\r\n|[\r\n]", " ", step["text"])[:160])
+
+
+class CodexLog(EventLog):
+    reconnect = None
+    failure = None
+    step_or_metadata = re.compile(rb'"(?:item\.(?:started|completed)|error|turn\.failed|thread\.started)"')
+
+    def partial_events(self, lines):
+        # Only the last item and subsequent events affect current/reconnecting.
+        # Keep earlier session and failure records for resume and exit status.
+        recent = []
+        found_step = False
+        for line in reversed(lines):
+            if found_step and b'"thread.started"' not in line and b'"turn.failed"' not in line:
+                continue
+            if recent and not found_step and not self.step_or_metadata.search(line):
+                continue
+            event = json_event(line)
+            if event is not None:
+                recent.append(event)
+                if event.get("type") in ("item.started", "item.completed", "error", "turn.failed"):
+                    found_step = True
+        return reversed(recent)
+
+    def feed(self, event):
+        tag = event.get("type")
+        self.reconnect = None
+        if tag == "thread.started":
+            self.external_session = event["thread_id"]
+        elif tag in ("item.started", "item.completed"):
+            item = event["item"]
+            kind = item["type"]
+            status = "running" if tag == "item.started" else "ok"
+            detail = None
+            if kind == "command_execution":
+                kind, text = "command", item["command"]
+                code = item.get("exit_code")
+                if tag == "item.completed" and code is not None:
+                    detail = "退出码 %s" % code
+                    if code != 0:
+                        status = "error"
+            elif kind in ("agent_message", "reasoning"):
+                text = item["text"]
+                kind = "message" if kind == "agent_message" else "reasoning"
+            else:
+                text, kind = kind, "other"
+            self.add_step(item["id"], kind, text, status, detail=detail)
+        elif tag == "error":
+            message = event["message"]
+            self.add_step(None, "error", message, "error")
+            if "Reconnecting" in message:
+                self.reconnect = message
+        elif tag == "turn.failed":
+            self.failure = event["error"]["message"]
+            self.add_step(None, "error", self.failure, "error")
+        elif tag == "turn.completed":
+            self.add_usage(event.get("usage"), "cached_input_tokens", "reasoning_output_tokens")
+
+
+class AgyLog(EventLog):
+    result_status = None
+    index_field = re.compile(rb'"step_index"\s*:\s*(\d+)\s*[,}]')
+
+    def __init__(self):
+        super().__init__()
+        self.usage_by_index = {}
+        self.result_usage = None
+        self.last_index = -1
+
+    def partial_events(self, lines):
+        # Stream updates may repeat the same step thousands of times. Keep
+        # the final snapshot, reconstructing only its displayed message prefix.
+        last = None
+        for line in reversed(lines):
+            if b'"step_update"' in line:
+                event = json_event(line)
+                if event and event.get("event") == "step_update":
+                    last = event
+                    break
+        index = last["step_update"]["step_index"] if last else -1
+        message = last is not None and last["step_update"]["step_type"] == "agent_response"
+        self.last_index = index
+        for line in lines:
+            if b'"step_update"' in line:
+                field = self.index_field.search(line)
+                # A higher index or ambiguous payload needs a full JSON decode.
+                if field and line.find(b'"step_index"', field.end()) == -1:
+                    hint = int(field[1])
+                    if hint <= self.last_index:
+                        if hint != index or not message:
+                            continue
+                        if self.current and len(self.current["text"]) == 300 and b'"text"' not in line:
+                            continue
+            elif b'"init"' not in line and b'"result"' not in line:
+                continue
+            event = json_event(line)
+            if event is None:
+                continue
+            if event.get("event") == "step_update":
+                step_index = event["step_update"]["step_index"]
+                self.last_index = max(self.last_index, step_index)
+                if step_index != index or not message:
+                    continue
+            yield event
+        if last is not None and not message:
+            yield last
+
+    def feed(self, event):
+        tag = event.get("event")
+        if tag == "init":
+            init = event["init"]
+            self.external_session = event.get("conversation_id") or init.get("conversation_id")
+            self.model = init.get("model")
+        elif tag == "result":
+            result = event["result"]
+            self.result_status = result["status"]
+            self.external_session = result.get("conversation_id") or self.external_session
+            self.result_usage = result.get("usage")
+        elif tag == "step_update":
+            step = event["step_update"]
+            index, state, kind = step["step_index"], step["state"], step["step_type"]
+            self.external_session = step.get("conversation_id") or self.external_session
+            status = "ok" if state == "DONE" else "running"
+            if "ERROR" in state or "FAIL" in state:
+                status = "error"
+            if kind == "agent_response":
+                kind = "message"
+                previous = self.steps.get(index)
+                # text_delta is incremental; a DONE update can carry just usage.
+                text = step.get("text")
+                if text is None:
+                    text = (previous["text"] if previous else "") + step.get("text_delta", "")
+            elif kind == "user_input":
+                kind, text = "other", "用户输入"
+            elif step.get("tool_name"):
+                kind = "tool"
+                text = (step["tool_name"] + " " + agy_tool_info(step.get("tool_info", {}))).rstrip()
+            else:
+                text, kind = kind, "other"
+            self.add_step(index, kind, text, status, index=index, duration=step.get("duration_seconds"))
+            if step.get("usage"):
+                self.usage_by_index[index] = step["usage"]
+
+    def total_usage(self):
+        for usage in self.usage_by_index.values() or [self.result_usage]:
+            self.add_usage(usage, "cache_read_tokens", "thinking_tokens")
+
+    def count(self):
+        if self.steps:
+            return max(self.last_index, max(self.steps)) + 1
+        return super().count()
+
+    def timeline(self, limit):
+        return [self.steps[i] for i in sorted(self.steps)[-limit:]] if limit else []
+
+
+class ClaudeLog(EventLog):
+    first_at = None
+    saw_user = False
+    prompt = None
+    last_text = None
+
+    def __init__(self):
+        super().__init__()
+        # Each content block of one assistant message is its own record,
+        # every one carrying the whole message's usage.
+        self.counted = set()
+
+    def partial_events(self, lines):
+        # Beyond the last assistant step only tool results can change current.
+        # Read back to their matching tool uses, which can be in an earlier turn.
+        recent = []
+        pending = set()
+        found_step = False
+        for line in reversed(lines):
+            event = json_event(line)
+            if event is None or event.get("type") not in ("assistant", "user"):
+                continue
+            recent.append(event)
+            content = event["message"].get("content", [])
+            if event["type"] == "assistant":
+                if isinstance(content, str):
+                    found_step = True
+                else:
+                    for block in content:
+                        if block["type"] == "tool_use":
+                            pending.discard(block["id"])
+                            found_step = True
+                        elif block["type"] == "text":
+                            found_step = True
+            elif not found_step and isinstance(content, list):
+                pending.update(b["tool_use_id"] for b in content if b["type"] == "tool_result")
+            if found_step and not pending:
+                break
+        return reversed(recent)
+
+    def feed(self, event):
+        timestamp = event.get("timestamp")
+        at = None
+        if timestamp:
+            at = int(datetime.fromisoformat(timestamp.replace("Z", "+00:00")).timestamp() * 1000)
+            if self.first_at is None:
+                self.first_at = at
+        role = event.get("type")
+        if role not in ("user", "assistant"):
+            return
+        message = event["message"]
+        if role == "assistant":
+            mid = message.get("id")
+            if mid is None or mid not in self.counted:
+                self.counted.add(mid)
+                self.add_usage(message.get("usage"), "cache_read_input_tokens")
+        content = message.get("content", [])
+        if isinstance(content, str):
+            content = [{"type": "text", "text": content}]
+        if role == "user" and not self.saw_user:
+            self.saw_user = True
+            self.prompt = "\n".join(b["text"] for b in content if b["type"] == "text") or None
+        for block in content:
+            tag = block["type"]
+            if role == "assistant" and tag == "tool_use":
+                name = block["name"]
+                text = (name + " " + claude_tool_input(name, block["input"])).rstrip()
+                self.add_step(block["id"], "tool", text, "running", at=at)
+            elif role == "user" and tag == "tool_result":
+                step = self.steps.get(block["tool_use_id"])
+                if step is not None:
+                    step["status"] = "error" if block.get("is_error") else "ok"
+                    self.current = step
+            elif role == "assistant" and tag == "text":
+                self.last_text = block["text"]
+                self.add_step(None, "message", self.last_text, at=at)
+
+
+def json_event(line):
+    try:
+        event = json.loads(line)
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        # The tail can start inside a record or end in a concurrent append.
+        return None
+    return event if isinstance(event, dict) else None
+
+
+def parse_log(path, kind, full):
+    log = {"codex": CodexLog, "agy": AgyLog, "claude": ClaudeLog}[kind]()
+    try:
+        stream = path.open("rb")
+    except FileNotFoundError:
+        return log, None
+    with stream:
+        stat = os.fstat(stream.fileno())
+        if full:
+            lines = stream
+        else:
+            size = min(stat.st_size, TAIL_LIMIT)
+            log.complete = size == stat.st_size
+            stream.seek(stat.st_size - size)
+            lines = stream.read(size).splitlines()
+        # Event files are another program's output: a record of an unexpected
+        # shape marks this run instead of failing the whole listing.
+        try:
+            events = map(json_event, lines) if log.complete else log.partial_events(lines)
+            for event in events:
+                if event is not None:
+                    log.feed(event)
+        except (KeyError, TypeError, AttributeError, ValueError) as exc:
+            log.complete = False
+            log.current = dict(i=len(log.steps), kind="error", text="事件解析失败：%r" % exc,
+                               status="error", duration_s=None, at=None, detail=None)
+    if full and kind == "agy":
+        log.total_usage()
+    return log, stat
+
+
+def idle_state(age, thresholds):
+    if age < thresholds["quiet_after"] * 1000:
+        return "running", None
+    reason = "%d 分钟无新事件" % (age // 60_000)
+    if age < thresholds["stall_after"] * 1000:
+        return "quiet", reason
+    return "stalled", reason
+
+
+def external_state(record, log, last, event_time, has_final, clock, thresholds, snapshot):
+    state = record["state"]
+    if state == "killed":
+        return state, "收到 SIG%s" % record["signal"]
+    if state == "failed" or (state == "done" and record["exit_code"] != 0):
+        return "failed", "退出码 %s" % record["exit_code"]
+    if state == "done":
+        if record["kind"] == "codex" and log.failure is not None:
+            return "failed", log.failure
+        if record["kind"] == "agy" and log.result_status not in ("SUCCESS", None):
+            return "failed", "结果状态 " + log.result_status
+        if not has_final:
+            return "failed", "没有最终答复"
+        if record["kind"] == "agy" and log.result_status is None:
+            return "failed", "缺少运行结果"
+        return "done", None
+    if not alive(snapshot, record["wrapper_pid"], record["wrapper_lstart"]):
+        return "orphaned", "进程异常退出，未正常结束"
+    if record["kind"] == "codex" and log.reconnect:
+        age = clock - event_time
+        if age > thresholds["reconnect_stall"] * 1000:
+            return "stalled", "重连超过 %d 分钟" % (age // 60_000)
+        attempt = re.search(r"(\d+/\d+)", log.reconnect)
+        return "reconnecting", "第 %s 次重连" % attempt[1] if attempt else "正在重连"
+    return idle_state(clock - (last if last is not None else record["started_at"]), thresholds)
+
+
+def stderr_tail(path):
+    try:
+        with path.open(encoding="utf-8", errors="replace") as stream:
+            return "".join(deque(stream, maxlen=40))
+    except FileNotFoundError:
+        return ""
+
+
+def file_preview(path):
+    try:
+        with path.open("rb") as stream:
+            return stream.read(PREVIEW_LIMIT).decode("utf-8", errors="ignore")
+    except FileNotFoundError:
+        return None
+
+
+def external_run(record, snapshot, clock, thresholds, limit):
+    directory, kind = Path(record["run_dir"]), record["kind"]
+    paths = {key: directory / name for key, name in
+             (("prompt", "prompt.md"), ("final", "final.md"), ("stderr", "stderr.log"),
+              ("events", "events.jsonl"))}
+    log, stat = parse_log(paths["events"], kind, limit is not None)
+    event_time = mtime(stat)
+    last = max((t for t in (event_time, mtime(file_stat(paths["stderr"]))) if t is not None),
+               default=None)
+    final_stat = file_stat(paths["final"])
+    state, reason = external_state(record, log, last, event_time, final_stat and final_stat.st_size,
+                                   clock, thresholds, snapshot)
+    session = record.get("external_session") or log.external_session
+    resume_cmd = None
+    if session:
+        resume_cmd = '%s-run -C %s -r %s "..."' % (
+            kind, shlex.quote(record["workdir"]), shlex.quote(session))
+    run = dict(id=record["run_id"], kind=kind, title=record["title"], subtype=record["mode"],
+               model=log.model or record["model"], effort=record.get("effort"),
+               state=state, state_reason=reason, session=record.get("claude_session"),
+               terminal=record.get("hc_terminal"), background=True, started_at=record["started_at"],
+               ended_at=record["ended_at"], last_event_at=last, steps=log.count(),
+               current=log.current_summary(), exit_code=record["exit_code"], workdir=record["workdir"],
+               run_dir=str(directory),
+               paths={k: str(v) for k, v in paths.items()}, resume_cmd=resume_cmd)
+    if limit is not None:
+        run.update(sandbox=record["sandbox"], mode=record["mode"],
+                   external_session=session, review_target=record["review_target"],
+                   resume_of=record["resume_of"], tokens=log.tokens, timeline=log.timeline(limit),
+                   stderr_tail=stderr_tail(paths["stderr"]), final_preview=file_preview(paths["final"]),
+                   prompt_preview=file_preview(paths["prompt"]))
+    return run
+
+
+def claude_run(meta_path, sid, session, snapshot, clock, thresholds, limit, cutoff):
+    events = meta_path.with_suffix("").with_suffix(".jsonl")
+    meta_time = mtime(meta_path.stat())
+    # Active transcripts keep changing even when their launch metadata is old.
+    if session is None and cutoff is not None:
+        newest = max(meta_time, mtime(file_stat(events)) or 0)
+        if newest < cutoff and clock - newest >= thresholds["stall_after"] * 1000:
+            return None
+    meta = read_json(meta_path)
+    log, stat = parse_log(events, "claude", limit is not None)
+    last = mtime(stat)
+    started = log.first_at
+    if stat and (not log.complete or started is None):
+        if hasattr(stat, "st_birthtime"):
+            started = int(stat.st_birthtime * 1000)
+    if started is None:
+        started = last if last is not None else meta_time
+    ended = None
+    if meta.get("finished") is True:
+        state, reason = "done", None
+        ended = max(meta_time, last or 0)
+    elif session and not alive(snapshot, session["claude_pid"], session["claude_lstart"]):
+        state, reason = "orphaned", "所属会话已结束，子代理未完成"
+    else:
+        age = clock - (last if last is not None else meta_time)
+        state, reason = idle_state(age, thresholds)
+        if session is None and age >= thresholds["stall_after"] * 1000:
+            state, reason = "orphaned", "所属会话已结束，子代理未完成"
+    agent_id = meta_path.name[len("agent-"):-len(".meta.json")]
+    run = dict(id="claude-" + agent_id, kind="claude", title=meta["description"],
+               subtype=meta["agentType"], model=meta.get("model"), effort=None,
+               state=state, state_reason=reason, session=sid,
+               terminal=session.get("hc_terminal") if session else None,
+               background=meta.get("requestShape") == "background", started_at=started, ended_at=ended,
+               last_event_at=last, steps=log.count(), current=log.current_summary(), exit_code=None,
+               workdir=session["cwd"] if session else None,
+               run_dir=str(events.parent), paths=dict(events=str(events), final=None, stderr=None,
+                                                      prompt=None), resume_cmd=None)
+    if limit is not None:
+        preview = None
+        if state == "done" and log.last_text is not None:
+            preview = log.last_text.encode("utf-8")[:PREVIEW_LIMIT].decode("utf-8", errors="ignore")
+        prompt = log.prompt
+        if prompt is not None:
+            prompt = prompt.encode("utf-8")[:PREVIEW_LIMIT].decode("utf-8", errors="ignore")
+        run.update(sandbox=None, mode=None,
+                   external_session=None, review_target=None, resume_of=None, tokens=log.tokens,
+                   timeline=log.timeline(limit), stderr_tail="", final_preview=preview,
+                   prompt_preview=prompt)
+    return run
+
+
+def inventory(clock, thresholds, cutoff=None, terminal=None, sid=None, wanted=None, limit=None):
+    root = registry_root()
+    sessions = {}
+    for path in (root / "sessions").glob("*.json"):
+        record = read_json(path)
+        sessions[record["session_id"]] = record
+    external = []
+    for path in (root / "runs").glob("*.json"):
+        if wanted is not None and path.stem != wanted:
+            continue
+        record = read_json(path)
+        if ((terminal is None or record.get("hc_terminal") == terminal)
+                and (sid is None or record.get("claude_session") == sid)):
+            external.append(record)
+
+    directories = {}
+    for session in sessions.values():
+        directory = Path(session["subagents_dir"])
+        directories[directory.resolve()] = (directory, session)
+    if terminal is None and (wanted is None or wanted.startswith("claude-")):
+        config = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")
+        for directory in (config / "projects").glob("*/*/subagents"):
+            directories.setdefault(directory.resolve(), (directory, None))
+    pids = [r["wrapper_pid"] for r in external if r["state"] == "running"]
+    snapshot = processes(pids + [s["claude_pid"] for s in sessions.values()])
+    runs = [external_run(r, snapshot, clock, thresholds, limit) for r in external]
+    if wanted is None or wanted.startswith("claude-"):
+        for directory, session in directories.values():
+            session_id = session["session_id"] if session else directory.parent.name
+            if sid is not None and session_id != sid:
+                continue
+            if terminal is not None and (not session or session.get("hc_terminal") != terminal):
+                continue
+            for path in directory.glob("agent-*.meta.json"):
+                if wanted is not None and path.name != "agent-" + wanted[len("claude-"):] + ".meta.json":
+                    continue
+                run = claude_run(path, session_id, session, snapshot, clock, thresholds, limit, cutoff)
+                if run is not None:
+                    runs.append(run)
+    if cutoff is not None:
+        runs = [r for r in runs if r["state"] not in FINISHED or
+                max(r["started_at"], r["last_event_at"] or 0) >= cutoff]
+    runs.sort(key=lambda r: (r["state"] in FINISHED,
+                             -(r["ended_at"] or r["last_event_at"] or r["started_at"])
+                             if r["state"] in FINISHED else r["started_at"], r["id"]))
+    represented = {r["session"] for r in runs}
+    groups = [dict(session_id=s["session_id"], hc_terminal=s.get("hc_terminal"), cwd=s["cwd"],
+                   project=Path(s["cwd"]).name, alive=alive(snapshot, s["claude_pid"], s["claude_lstart"]),
+                   started_at=s["started_at"])
+              for s in sessions.values() if s["session_id"] in represented]
+    return dict(now=clock, thresholds=thresholds, sessions=groups, runs=runs)
+
+
+def duration(text):
+    match = re.fullmatch(r"(\d+)([mhd])", text)
+    if not match:
+        raise argparse.ArgumentTypeError("时间窗口示例为 30m、24h、7d")
+    return int(match[1]) * {"m": 60, "h": 3600, "d": 86400}[match[2]]
+
+
+def nonnegative(text):
+    value = int(text)
+    if value < 0:
+        raise argparse.ArgumentTypeError("须为非负整数")
+    return value
+
+
+def print_table(runs):
+    print("ID\t类型\t状态\t标题\t最近一步")
+    for run in runs:
+        current = run["current"]
+        print(run["id"], run["kind"], run["state"], run["title"],
+              current["text"] if current else "", sep="\t")
+
+
+def main():
+    parser = argparse.ArgumentParser(prog="agent-runs")
+    commands = parser.add_subparsers(dest="command", required=True)
+    listing = commands.add_parser("ls")
+    listing.add_argument("--json", action="store_true")
+    listing.add_argument("--terminal")
+    listing.add_argument("--session")
+    window = listing.add_mutually_exclusive_group()
+    window.add_argument("--since", type=duration, default=86400)
+    window.add_argument("--all", action="store_true")
+    for key, default in DEFAULT_THRESHOLDS.items():
+        listing.add_argument("--" + key.replace("_", "-"), type=nonnegative, default=default)
+    show = commands.add_parser("show")
+    show.add_argument("id")
+    show.add_argument("--json", action="store_true")
+    show.add_argument("--events", type=nonnegative, default=200)
+    hook = commands.add_parser("hook")
+    hook.add_argument("event", choices=["session-start"])
+    args = parser.parse_args()
+    if args.command == "hook":
+        try:
+            session_start()
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            print("agent-runs: registry", exc, file=sys.stderr)
+        return 0
+    clock = now_ms()
+    if args.command == "ls":
+        thresholds = {k: getattr(args, k) for k in DEFAULT_THRESHOLDS}
+        cutoff = None if args.all else clock - args.since * 1000
+        result = inventory(clock, thresholds, cutoff, args.terminal, args.session)
+        if not args.json:
+            print_table(result["runs"])
+            return 0
+    else:
+        runs = inventory(clock, DEFAULT_THRESHOLDS, wanted=args.id, limit=args.events)["runs"]
+        if not runs:
+            print("agent-runs: 找不到 " + args.id, file=sys.stderr)
+            return 3
+        result = runs[0]
+        if not args.json:
+            print_table(runs)
+            for step in result["timeline"]:
+                print(step["i"], step["status"], step["kind"], step["text"], sep="\t")
+            if result["final_preview"]:
+                print(result["final_preview"])
+            if result["stderr_tail"]:
+                print(result["stderr_tail"], end="")
+            return 0
+    print(json.dumps(result, ensure_ascii=False))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
