@@ -3,9 +3,22 @@
 在 Herdr 右侧面板里查看 Claude Code 派出的子代理与外部 agent（Codex via `codex-run`、Gemini via `agy-run`）的实时工作情况。
 
 - 规格与验收：`docs/SPEC.md`
-- CLI：`bin/agent-runs ls|show|hook`
-- 包装脚本：`scripts/codex-run`、`scripts/agy-run`（安装后由 `~/.claude/scripts/` 软链到这里）
+- CLI：`bin/agent-runs ls|show|hook`（Python 3.9+，只用标准库）
+- 包装脚本：`scripts/codex-run`、`scripts/agy-run`、`scripts/agent-run-registry.sh`（新增 `-T 标题`，运行登记在 `~/.cache/agent-runs/_registry/`）
 - Herdr mod：`herdr/agent-runs/`
-- 安装：`./install.sh`
+- 设计稿与审查记录：`design/`
 
-测试：`python3 -m unittest discover -s tests`
+## 安装 / 卸载
+
+```sh
+./install.sh             # 软链到 ~/.claude/scripts、~/.local/bin、~/.config/herdr-app/mods，登记 SessionStart hook
+./install.sh --uninstall # 恢复安装前的包装脚本，去掉软链和 hook
+```
+
+安装用软链改名替换包装脚本，正在运行的 codex-run / agy-run 不受影响。SessionStart hook 对新开的 Claude 会话生效。
+
+## 测试
+
+```sh
+python3 -m unittest discover -s tests
+```

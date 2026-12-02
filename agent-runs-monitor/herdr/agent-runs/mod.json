@@ -1,0 +1,8 @@
+{
+  "place": "right",
+  "size": 380,
+  "title": "Agent 运行",
+  "palette": [
+    { "title": "Agent 运行：整页查看", "command": "tab.new", "args": { "name": "Agent 运行", "mod": "agent-runs", "props": { "expanded": true } }, "words": "agents subagent codex gemini 子代理 运行" }
+  ]
+}
