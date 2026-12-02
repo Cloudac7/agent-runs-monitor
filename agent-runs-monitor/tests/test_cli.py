@@ -139,6 +139,18 @@ class CliTests(RunCase):
         self.assertEqual([s["text"] for s in timeline], [name + " " + text for name, _, text in cases])
         self.assertTrue(all(s["status"] == "running" for s in timeline))
 
+    def test_claude_final_report_from_subagent_handback(self):
+        events = self.agent("unregistered", "handback")
+        with events.open("a") as stream:
+            block = dict(type="tool_use", id="hb", name="SubagentHandback", input=dict(message="Report body."))
+            print(json.dumps(dict(type="assistant", message=dict(content=[block]))), file=stream)
+            result = dict(type="tool_result", tool_use_id="hb", content="delivered")
+            print(json.dumps(dict(type="user", message=dict(content=[result]))), file=stream)
+        detail = self.data("show", "claude-handback")
+        self.assertEqual(detail["final_preview"], "Report body.")
+        last = detail["timeline"][-1]
+        self.assertEqual((last["kind"], last["text"], last["status"]), ("message", "Report body.", "ok"))
+
     def test_claude_usage_counted_once_per_message(self):
         events = self.agent("unregistered", "usage")
         before = self.data("show", "claude-usage")["tokens"]
