@@ -1,0 +1,138 @@
+#!/bin/bash
+# agy-run — 非交互调起 agy（Antigravity CLI，Gemini 系列）执行任务，产物落盘，便于 Claude Code 后台运行后读取。
+# 兼容 macOS 自带 bash 3.2。
+set -o pipefail
+
+usage() {
+  cat <<'EOF'
+用法: agy-run [选项] [PROMPT...]
+
+  PROMPT 可直接写在命令行；也可用 -f 从文件读入（-f - 表示 stdin）。两者同时给出时，先命令行后文件。
+
+选项:
+  -C DIR        工作目录（默认当前目录；agy 以此为 workspace）
+  -e EFFORT     Neon 档位 low|medium|high|xhigh（默认 xhigh），即模型 gemini-4-neon-<EFFORT>
+  -m MODEL      直接指定模型 id，覆盖 -e（仅在用户指名其他模型时用；列表见 `agy models`）
+  --mode MODE   auto|accept-edits|plan（默认 auto：工作区内可直接改文件）
+  --yolo        --dangerously-skip-permissions：自动批准所有工具权限请求
+  --sandbox     启用 agy 终端沙箱
+  --add-dir DIR 额外加入 workspace 的目录（可重复）
+  -t TIMEOUT    print 模式时限，如 30m、2h（默认 0=不限时）
+  -r ID|last    续接已有会话（conversation id，或 last 表示最近一次）
+  -o DIR        产物目录（默认 $AGENT_RUNS_DIR 或 ~/.cache/agent-runs 下自动建子目录）
+  --no-preamble 不附加“非交互运行”提示
+  --dry-run     只打印将执行的命令
+  -h            帮助
+
+产物（在产物目录中）: prompt.md  events.jsonl  stderr.log  final.md  session.txt
+结束时 stdout 打印 run_dir / session / exit 以及 final.md 全文。
+EOF
+}
+
+MODEL="${AGY_RUN_MODEL:-}"
+EFFORT="xhigh"
+MODE="auto"
+YOLO=0
+SANDBOX=0
+TIMEOUT="0"
+WORKDIR="$PWD"
+OUTDIR=""
+RESUME=""
+PROMPT_FILE=""
+PREAMBLE=1
+DRYRUN=0
+ADD_DIRS=()
+PROMPT_ARGS=()
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -C) WORKDIR="$2"; shift 2 ;;
+    -m) MODEL="$2"; shift 2 ;;
+    -e) EFFORT="$2"; shift 2 ;;
+    --mode) MODE="$2"; shift 2 ;;
+    --yolo) YOLO=1; shift ;;
+    --sandbox) SANDBOX=1; shift ;;
+    --add-dir) ADD_DIRS+=("$2"); shift 2 ;;
+    -t) TIMEOUT="$2"; shift 2 ;;
+    -r) RESUME="$2"; shift 2 ;;
+    -o) OUTDIR="$2"; shift 2 ;;
+    -f) PROMPT_FILE="$2"; shift 2 ;;
+    --no-preamble) PREAMBLE=0; shift ;;
+    --dry-run) DRYRUN=1; shift ;;
+    -h|--help) usage; exit 0 ;;
+    --) shift; while [ $# -gt 0 ]; do PROMPT_ARGS+=("$1"); shift; done ;;
+    -*) echo "agy-run: 未知选项 $1" >&2; usage >&2; exit 2 ;;
+    *) PROMPT_ARGS+=("$1"); shift ;;
+  esac
+done
+
+case "$EFFORT" in low|medium|high|xhigh) ;; *) echo "agy-run: -e 只接受 low|medium|high|xhigh" >&2; exit 2 ;; esac
+MODEL="${MODEL:-gemini-4-neon-$EFFORT}"
+
+command -v agy >/dev/null 2>&1 || { echo "agy-run: 找不到 agy 命令" >&2; exit 127; }
+[ -d "$WORKDIR" ] || { echo "agy-run: 工作目录不存在: $WORKDIR" >&2; exit 2; }
+WORKDIR="$(cd "$WORKDIR" && pwd)"
+
+PROMPT="${PROMPT_ARGS[*]}"
+if [ -n "$PROMPT_FILE" ]; then
+  if [ "$PROMPT_FILE" = "-" ]; then FILE_TEXT="$(cat)"; else
+    [ -f "$PROMPT_FILE" ] || { echo "agy-run: 找不到提示文件 $PROMPT_FILE" >&2; exit 2; }
+    FILE_TEXT="$(cat "$PROMPT_FILE")"
+  fi
+  if [ -n "$PROMPT" ]; then PROMPT="$PROMPT
+
+$FILE_TEXT"; else PROMPT="$FILE_TEXT"; fi
+fi
+[ -n "$PROMPT" ] || { echo "agy-run: 缺少任务提示（命令行或 -f）" >&2; usage >&2; exit 2; }
+if [ "$PREAMBLE" = 1 ]; then
+  PROMPT="$PROMPT
+
+[Run mode] You are running non-interactively; nobody can answer questions or permission prompts mid-run. Do not call ask_question: for execution details, make reasonable assumptions, state them in your final message, and finish the task. Do only what this brief asks, then stop. Decisions that belong to the controlling agent are not yours: accepting or rejecting review findings, changes outside the stated scope, choices between approaches, and follow-up work beyond the brief. List them under 'Pending decisions' in your final message without acting on them; the controller will instruct you. Working directory: $WORKDIR"
+fi
+
+if [ -z "$OUTDIR" ]; then
+  OUTDIR="${AGENT_RUNS_DIR:-$HOME/.cache/agent-runs}/agy-$(date +%Y%m%d-%H%M%S)-$$"
+fi
+mkdir -p "$OUTDIR" || exit 1
+OUTDIR="$(cd "$OUTDIR" && pwd)"
+printf '%s\n' "$PROMPT" > "$OUTDIR/prompt.md"
+
+CMD=(agy --model "$MODEL" --mode "$MODE" --output-format stream-json --print-timeout "$TIMEOUT"
+  --log-file "$OUTDIR/agy.log")
+[ "$YOLO" = 1 ] && CMD+=(--dangerously-skip-permissions)
+[ "$SANDBOX" = 1 ] && CMD+=(--sandbox)
+for d in ${ADD_DIRS[@]+"${ADD_DIRS[@]}"}; do CMD+=(--add-dir "$d"); done
+if [ -n "$RESUME" ]; then
+  if [ "$RESUME" = "last" ]; then CMD+=(--continue); else CMD+=(--conversation "$RESUME"); fi
+fi
+# 提示用 --print=… 形式绑定，避免以 - 开头的提示被当作选项
+CMD+=("--print=$PROMPT")
+
+if [ "$DRYRUN" = 1 ]; then
+  echo "cd $WORKDIR &&"
+  printf '%q ' "${CMD[@]:0:${#CMD[@]}-1}"; echo "--print=<prompt: $OUTDIR/prompt.md>"
+  exit 0
+fi
+
+echo "agy-run: model=$MODEL mode=$MODE workdir=$WORKDIR run_dir=$OUTDIR" >&2
+cd "$WORKDIR" && "${CMD[@]}" < /dev/null > "$OUTDIR/events.jsonl" 2> "$OUTDIR/stderr.log"
+RC=$?
+
+jq -r 'select(.event == "result") | .result.response // empty' "$OUTDIR/events.jsonl" 2>/dev/null > "$OUTDIR/final.md"
+STATUS="$(jq -r 'select(.event == "result") | .result.status // empty' "$OUTDIR/events.jsonl" 2>/dev/null | tail -1)"
+SESSION="$(jq -r '(.conversation_id // .init.conversation_id // .result.conversation_id // empty)' "$OUTDIR/events.jsonl" 2>/dev/null | head -1)"
+printf '%s\n' "$SESSION" > "$OUTDIR/session.txt"
+
+echo "== agy-run finished =="
+echo "exit:    $RC   status: ${STATUS:-unknown}"
+echo "run_dir: $OUTDIR"
+echo "session: ${SESSION:-unknown}   (续接: agy-run -C $WORKDIR -r ${SESSION:-<id>} \"...\")"
+if [ -s "$OUTDIR/final.md" ]; then
+  echo "--- final.md ---"
+  cat "$OUTDIR/final.md"
+  [ -n "$(tail -c1 "$OUTDIR/final.md")" ] && echo
+else
+  echo "--- 无最终答复；stderr.log 末尾 ---"
+  tail -n 30 "$OUTDIR/stderr.log"
+fi
+exit $RC
