@@ -459,7 +459,11 @@ class ClaudeLog(EventLog):
             self.prompt = "\n".join(b["text"] for b in content if b["type"] == "text") or None
         for block in content:
             tag = block["type"]
-            if role == "assistant" and tag == "tool_use":
+            if role == "assistant" and tag == "tool_use" and block["name"] == "SubagentHandback":
+                # The subagent's final report is the input of this tool, not a text block.
+                self.last_text = block["input"]["message"]
+                self.add_step(block["id"], "message", self.last_text, "running", at=at)
+            elif role == "assistant" and tag == "tool_use":
                 name = block["name"]
                 text = (name + " " + claude_tool_input(name, block["input"])).rstrip()
                 self.add_step(block["id"], "tool", text, "running", at=at)
