@@ -229,6 +229,8 @@ class EventLog:
                 duration = (at - self.last_at) / 1000
         if duration is not None:
             duration = max(0, duration)
+            if previous is None and status != "running" and at is not None:
+                start = at - int(duration * 1000)  # first seen already finished: it began earlier
         step = dict(i=index, kind=kind, text=text if kind == "command" else text[:300],
                     status=status, duration_s=duration,
                     at=start, detail=detail[:300] if detail is not None else None)
