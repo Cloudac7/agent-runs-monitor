@@ -303,9 +303,9 @@ export default class AgentRuns extends View {
           .child(seg("terminal", "本终端", "只看聚焦终端里 Claude 派出的 Agent"))
           .child(seg("all", "全部", "所有终端与会话")))
         .child(this.iconBtn(t, "ar-refresh", this.busy ? "…" : "↻", "立即刷新", (_e, cx) => this.refreshNow(cx)))
-        .child(this.mode === "page"
-          ? this.iconBtn(t, "ar-close", "⤡", "关闭整页", () => run("tab.close", { id: focused()?.tab }))
-          : this.iconBtn(t, "ar-expand", "⤢", "展开为整页标签", () => run("tab.new", { name: PAGE_NAME, mod: MOD, props: { expanded: true } }))))
+        // 整页本身就是标签，用标签的 ✕ 关闭；这里只在停靠面板里给"展开"。
+        .when(this.mode !== "page", (el) => el.child(
+          this.iconBtn(t, "ar-expand", "⤢", "展开为整页标签", () => run("tab.new", { name: PAGE_NAME, mod: MOD, props: { expanded: true } })))))
       .when(buckets.length > 0, (el) => el.child(h_flex().px(8).pb(6).gap(2).flex_wrap().text_size(12)
         .children(buckets.map(([b, n]) => h_flex().id(`ar-b-${b.key}`).px(4).py(1).gap(3).rounded(4).cursor_pointer()
           .text_color(this.filter === b.key ? t.foreground : t.muted)
