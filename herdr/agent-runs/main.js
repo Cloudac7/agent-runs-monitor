@@ -195,10 +195,9 @@ export default class AgentRuns extends View {
   }
 
   async loadDetail(id) {
-    const listed = this.find(id);
     const have = this.detailFor === id && this.detail;
     // 已结束且状态没变：详情不会再变。
-    if (have && !LIVE.has(this.detail.state) && (!listed || listed.state === this.detail.state)) return;
+    if (have && !LIVE.has(this.detail.state) && (!this.find(id) || this.find(id).state === this.detail.state)) return;
     const r = await exec(cli(), ["show", id, "--json", "--events", "200"], { timeout: 15000 });
     if (this.sel !== id) return;
     const first = this.detailFor !== id;
@@ -206,7 +205,7 @@ export default class AgentRuns extends View {
     if (r.code === 0) {
       this.detail = JSON.parse(r.stdout);
       this.detailError = null;
-      if (first && !listed) this.tab = defaultTab(this.detail);
+      if (first) this.tab = defaultTab(this.detail);
     } else {
       this.detail = null;
       this.detailError = r.code === 3 ? "这条记录已不存在（可能已被清理）" : r.stderr.trim() || `agent-runs show 退出码 ${r.code}`;
