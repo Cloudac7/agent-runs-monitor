@@ -468,10 +468,11 @@ class ClaudeLog(EventLog):
             at = int(datetime.fromisoformat(timestamp.replace("Z", "+00:00")).timestamp() * 1000)
             if self.first_at is None:
                 self.first_at = at
-        self.at = at  # Claude records carry their own times
         role = event.get("type")
         if role not in ("user", "assistant"):
+            self.at = None  # other records (api-request…) do not count as the event before a step
             return
+        self.at = at  # Claude records carry their own times
         message = event["message"]
         if role == "assistant":
             mid = message.get("id")
