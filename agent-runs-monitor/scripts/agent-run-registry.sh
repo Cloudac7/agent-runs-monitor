@@ -76,12 +76,17 @@ run_forward_signal() {
   fi
 }
 
+# The outcome is kept in the record because a later run may reuse (and
+# overwrite) this run's output directory.
 registry_end() {
+  local final_bytes=0
+  [ -f "$OUTDIR/final.md" ] && final_bytes=$(wc -c < "$OUTDIR/final.md" | tr -d ' ')
   registry_write --arg state "$1" --argjson rc "$2" --arg signal "$3" --arg session "$4" \
-    --argjson child "${registry_child:-null}" '
+    --arg status "${5:-}" --argjson final "$final_bytes" --argjson child "${registry_child:-null}" '
     .state = $state | .ended_at = (now * 1000 | floor) | .exit_code = $rc | .child_pid = $child |
     .signal = ($signal | select(. != "") // null) |
-    .external_session = ($session | select(. != "") // null)' "$registry_file"
+    .external_session = ($session | select(. != "") // null) |
+    .final_bytes = $final | .result_status = ($status | select(. != "") // null)' "$registry_file"
 }
 
 run_check_signal() {
@@ -119,7 +124,7 @@ run_agent() {
 registry_finish() {
   local state=done
   [ "$1" -eq 0 ] || state=failed
-  registry_end "$state" "$1" "" "$2"
+  registry_end "$state" "$1" "" "$2" "${3:-}"
   run_check_signal
   trap - TERM INT HUP
 }

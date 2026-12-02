@@ -20,11 +20,13 @@ link() { # link <目标> <软链路径>
   echo "  $2 -> $1"
 }
 
-write_settings() { # 用 jq 过滤式改 settings.json，原子替换
-  local tmp="$SETTINGS.agent-runs-tmp.$$"
-  jq "$@" "$SETTINGS" > "$tmp"
+write_settings() { # 用 jq 过滤式改 settings.json，原子替换；是软链（dotfiles）时改它指向的文件
+  local target tmp
+  target="$(readlink -f "$SETTINGS")"
+  tmp="$target.agent-runs-tmp.$$"
+  jq "$@" "$target" > "$tmp"
   chmod 600 "$tmp"
-  mv -f "$tmp" "$SETTINGS"
+  mv -f "$tmp" "$target"
 }
 
 install() {
@@ -33,7 +35,9 @@ install() {
   for s in codex-run agy-run; do
     # 第一次安装时记下原状：普通文件（复制一份）、软链（记目标）或不存在。
     if [ ! -e "$BACKUP/$s" ] && [ ! -e "$BACKUP/$s.link" ] && [ ! -e "$BACKUP/$s.absent" ]; then
-      if [ -L "$SCRIPTS/$s" ]; then
+      if [ "$(readlink "$SCRIPTS/$s" 2>/dev/null)" = "$REPO/scripts/$s" ]; then
+        touch "$BACKUP/$s.absent"  # 早先版本装的软链：那时原本是普通文件才会留备份
+      elif [ -L "$SCRIPTS/$s" ]; then
         readlink "$SCRIPTS/$s" > "$BACKUP/$s.link"
         echo "  记下原软链 $SCRIPTS/$s -> $(cat "$BACKUP/$s.link")"
       elif [ -f "$SCRIPTS/$s" ]; then

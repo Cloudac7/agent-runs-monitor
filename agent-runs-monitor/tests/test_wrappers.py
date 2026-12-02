@@ -90,6 +90,8 @@ class WrapperTests(RunCase):
                 self.assertEqual(ended["child_pid"], run["child_pid"])
                 self.assertEqual((ended["state"], ended["exit_code"], ended["external_session"]),
                                  ("done", 0, session))
+                self.assertEqual((ended["final_bytes"], ended["result_status"]),
+                                 (len((out / "final.md").read_bytes()), "SUCCESS" if kind == "agy" else None))
                 self.assertEqual((out / "session.txt").read_bytes(), (session + "\n").encode())
                 self.assertEqual((out / "prompt.md").read_bytes(), b"Sample task.\n")
                 self.assertEqual((out / "events.jsonl").read_bytes(), (FIXTURES / (kind + ".jsonl")).read_bytes())

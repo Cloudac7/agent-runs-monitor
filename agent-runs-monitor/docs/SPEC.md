@@ -58,6 +58,8 @@ _registry/
   "ended_at": null,
   "exit_code": null,
   "signal": null,                       // "TERM" | "INT" | "HUP" | null
+  "final_bytes": null,                  // 结束时 final.md 的字节数（运行目录可能被后续运行复用）
+  "result_status": null,                // agy 结束时 result 事件的 status；codex 为 null
   "external_session": null,             // 结束时从 session.txt 回填
   "claude_session": "34341b8f-...",     // $CLAUDE_CODE_SESSION_ID 或 null
   "claude_pid": 60478,                  // $CLAUDE_PID 或 null
@@ -119,7 +121,7 @@ agent-runs hook session-start          # 读 stdin
 - 无 `--json` 时打印人读的表格（宽度随意，供 Claude 主控和人在终端里看）。
 - `show` 的 id 不存在：stderr 报错，退出码 3。
 - 排序：未结束的在前（按 started_at 升序），已结束的在后（按 ended_at 降序）。
-- 性能：`ls` 每个事件文件只从尾部读（≤256 KiB）；20 条记录、单个 events.jsonl 2 MiB 时 `ls --json` < 200 ms（本机）。
+- 性能：`ls` 每个事件文件只从尾部读（≤256 KiB）；尾部没有会话 id 时另读首行（≤64 KiB）；20 条记录、单个 events.jsonl 2 MiB 时 `ls --json` < 200 ms（本机）。
 
 ### 2.1 `ls --json` 输出
 

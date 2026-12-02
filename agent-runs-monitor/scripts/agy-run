@@ -128,7 +128,7 @@ jq -r 'select(.event == "result") | .result.response // empty' "$OUTDIR/events.j
 STATUS="$(jq -r 'select(.event == "result") | .result.status // empty' "$OUTDIR/events.jsonl" 2>/dev/null | tail -1)"
 SESSION="$(jq -r '(.conversation_id // .init.conversation_id // .result.conversation_id // empty)' "$OUTDIR/events.jsonl" 2>/dev/null | head -1)"
 printf '%s\n' "$SESSION" > "$OUTDIR/session.txt"
-registry_finish "$RC" "$SESSION"
+registry_finish "$RC" "$SESSION" "$STATUS"
 
 echo "== agy-run finished =="
 echo "exit:    $RC   status: ${STATUS:-unknown}"

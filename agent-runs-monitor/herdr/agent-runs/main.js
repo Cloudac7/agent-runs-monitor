@@ -167,18 +167,17 @@ export default class AgentRuns extends View {
     if (this.busy) { this.again = true; return; }
     this.busy = true;
     cx.notify();
-    try {
-      do {
-        this.again = false;
+    do {
+      this.again = false;
+      try {
         await this.load();
-      } while (this.again);
-    } catch (e) {
-      // exec 只在程序起不来时拒绝：多半是还没装。
-      this.error = /ENOENT|not found|No such file|cannot start|failed to spawn/i.test(String(e?.message ?? e)) ? "missing" : String(e?.message ?? e);
-    } finally {
-      this.busy = false;
-      cx.notify();
-    }
+      } catch (e) {
+        // exec 只在程序起不来时拒绝：多半是还没装。
+        this.error = /ENOENT|not found|No such file|cannot start|failed to spawn/i.test(String(e?.message ?? e)) ? "missing" : String(e?.message ?? e);
+      }
+    } while (this.again);
+    this.busy = false;
+    cx.notify();
   }
 
   async load() {
@@ -196,8 +195,11 @@ export default class AgentRuns extends View {
 
   async loadDetail(id) {
     const have = this.detailFor === id && this.detail;
-    // 已结束且状态没变：详情不会再变。
-    if (have && !LIVE.has(this.detail.state) && (!this.find(id) || this.find(id).state === this.detail.state)) return;
+    // 已结束且列表里状态、原因都没变：详情不会再变。不在列表里的（钉住的窗口、范围外）照常重读，
+    // 因为运行目录可能被后续运行复用。
+    const listed = this.find(id);
+    if (have && !LIVE.has(this.detail.state) && listed && listed.state === this.detail.state
+      && listed.state_reason === this.detail.state_reason) return;
     const seq = ++this.detailSeq; // 只接受最新一次请求的结果
     let r;
     try {
@@ -231,7 +233,7 @@ export default class AgentRuns extends View {
         if (!ended && r.state !== "stalled") continue;
         if (r.kind === "claude" && !r.background) continue;
         if (r.state === "killed") continue;
-        if (ended && r.ended_at && r.ended_at - r.started_at < NOTIFY_MIN_MS) continue;
+        if (ended && endAt(r) - r.started_at < NOTIFY_MIN_MS) continue;
         // 卡住按"进入卡住时的最近活动时间"区分：恢复后再次卡住会再提醒。
         const key = `${r.id}:${r.state}:${r.state === "stalled" ? r.last_event_at : ""}`;
         const sent = shared(`${MOD}.notified`) ?? [];
@@ -242,7 +244,7 @@ export default class AgentRuns extends View {
           body: r.state_reason ?? undefined,
           level: r.state === "done" ? "success" : r.state === "stalled" ? "warning" : "error",
           // mod 命令收不到参数，所以点击时用新标签钉住这一项。
-          action: { name: "tab.new", args: { name: r.title || kindOf(r.kind).label, mod: MOD, props: { pin: r.id } } },
+          action: { name: "tab.new", args: { name: r.title || kindOf(r.kind).label, mod: MOD, props: { pin: r.id, tab: true } } },
         });
       }
     }
@@ -518,7 +520,8 @@ export default class AgentRuns extends View {
           .when(Boolean(tag), (el) => el.child(tag))
           .when(this.mode !== "pin", (el) => el.child(this.iconBtn(t, "ar-pin", "⧉", "钉成浮窗（只显示这一项）", () =>
             openOverlay({ mod: MOD, kind: "window", key: `${MOD}-${r.id}`, width: 560, height: 600, props: { pin: r.id } }))))
-          .child(this.iconBtn(t, "ar-dclose", "✕", this.mode === "pin" ? "关闭浮窗" : "关闭详情", (_e, cx) => { cx.stop_propagation(); this.closeDetail(cx); })))
+          // 钉在标签页里（点通知打开的）时由标签自己的 ✕ 关闭。
+          .when(!props()?.tab, (el) => el.child(this.iconBtn(t, "ar-dclose", "✕", this.mode === "pin" ? "关闭浮窗" : "关闭详情", (_e, cx) => { cx.stop_propagation(); this.closeDetail(cx); }))))
         .child(div().text_size(12).text_color(live && r.state !== "stalled" ? t.muted : t[s.tone]).whitespace_normal().child(statusLine))
         .child(div().text_size(11.5).text_color(t.dim).whitespace_normal().child(meta)))
       .child(h_flex().flex_none().px(8).gap(2).border_b(1).border_color(t.border)

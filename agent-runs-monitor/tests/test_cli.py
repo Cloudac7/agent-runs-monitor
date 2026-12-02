@@ -175,6 +175,28 @@ class CliTests(RunCase):
         detail = self.data("show", "first")
         self.assertEqual((detail["timeline"], detail["final_preview"]), ([], None))
 
+    def test_reused_directory_keeps_recorded_outcome_resume_and_physical_path(self):
+        first = self.external("agy-first", kind="agy", started_at=self.now - 5000,
+                              ended_at=self.now - 4000, final_bytes=0, result_status="SUCCESS",
+                              external_session="conversation-first")
+        alias = self.base / "alias"
+        alias.symlink_to(first["run_dir"])
+        self.put("runs", "agy-retry", dict(first, run_id="agy-retry", run_dir=str(alias),
+                                           started_at=self.now - 3000, final_bytes=14))
+        runs = {r["id"]: r for r in self.data("ls")["runs"]}
+        self.assertEqual(runs["agy-first"]["state"], "failed")
+        self.assertEqual(runs["agy-first"]["state_reason"], "没有最终答复；运行目录已被后续运行复用")
+        self.assertIn("conversation-first", runs["agy-first"]["resume_cmd"])
+        self.assertEqual(runs["agy-retry"]["state"], "done")
+
+    def test_recorded_agy_status_decides_when_the_result_line_is_out_of_reach(self):
+        record = self.external("agy-failed", kind="agy", result_status="FAILURE", final_bytes=14)
+        events = Path(record["run_dir"]) / "events.jsonl"
+        events.write_text(events.read_text().replace('"SUCCESS"', '"FAILURE"').replace(
+            '"response":"Sample result."', '"response":"%s"' % ("z" * 300_000)))
+        run, = [r for r in self.data("ls")["runs"] if r["id"] == "agy-failed"]
+        self.assertEqual((run["state"], run["state_reason"]), ("failed", "结果状态 FAILURE"))
+
     def test_long_logs_keep_session_id_and_agy_result(self):
         for kind, fixture in (("codex", "codex.jsonl"), ("agy", "agy.jsonl")):
             record = self.external(kind + "-long", kind=kind, fixture=fixture,
