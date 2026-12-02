@@ -12,7 +12,7 @@ Claude 内置子代理（Agent 工具）、Codex（`codex-run`）、Gemini（`ag
 | CLI | `bin/agent-runs` | Python 3.9+，只用标准库；单文件 |
 | 测试 | `tests/` | `python3 -m unittest discover -s tests`；不依赖 pytest |
 | Herdr mod | `herdr/agent-runs/` | `mod.json` + `main.js`（gpui-kit），只通过 CLI 取数据 |
-| 安装 | `install.sh` | 软链到 `~/.claude/scripts/`、`~/.local/bin/`、`~/.config/herdr-app/mods/`；登记 SessionStart hook |
+| 安装 | `install.sh` | 软链到 `~/.claude/scripts/`、`~/.local/bin/`、`~/.config/herdr-app/mods/`；登记 Claude Code hook（SessionStart、SubagentStart、SubagentStop） |
 
 不变量：
 - 包装脚本已有的参数、stderr 启动行、stdout 结束输出、`final.md`/`session.txt`/`events.jsonl` 的内容与格式**完全不变**。Claude 主控依赖它们。
@@ -27,6 +27,7 @@ Claude 内置子代理（Agent 工具）、Codex（`codex-run`）、Gemini（`ag
 _registry/
   runs/<run_id>.json          外部 agent，每次运行一个
   sessions/<session_id>.json  Claude 会话，SessionStart hook 写
+  claude.ping                 SubagentStart/SubagentStop hook 触碰，只为唤醒面板的目录监听
 ```
 
 所有写入都是"写同目录临时文件 → mv"，原子替换。时间一律为 epoch 毫秒（整数）。
@@ -88,6 +89,8 @@ _registry/
 
 由 `agent-runs hook session-start` 写入（Claude Code SessionStart 命令 hook，stdin 为 hook JSON：`session_id`、`transcript_path`、`cwd`、`source` 等）。
 
+hook 装好之前就在运行的会话没有这个文件。CLI 另读 Claude Code 自己的运行中会话登记 `~/.claude/sessions/<pid>.json`（`pid`、`sessionId`、`cwd`、`startedAt`、`procStart`），补上本目录里没有的会话：终端取该进程环境里的 `HC_TERMINAL_ID`（`ps -wwE`），`procStart` 是 UTC，换成本地时间后与 `ps` 的 lstart 比对判断存活。全局扫描到的 `subagents/` 目录按目录上一级的会话 id 对应到会话。
+
 ```json
 {
   "schema": 1,
@@ -113,6 +116,7 @@ agent-runs ls   [--json] [--terminal T] [--session SID] [--since DUR | --all]
                 [--quiet-after S] [--stall-after S] [--reconnect-stall S]
 agent-runs show <id> [--json] [--events N]
 agent-runs hook session-start          # 读 stdin
+agent-runs hook ping                   # 读掉 stdin，触碰 _registry/claude.ping
 ```
 
 - `--since` 缺省 `24h`（支持 `30m`、`24h`、`7d`），按 `max(started_at, last_event_at)` 过滤；**未结束的永远列出**。`--all` 不过滤。

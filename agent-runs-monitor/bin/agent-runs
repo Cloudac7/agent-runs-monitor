@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """List and inspect Codex, agy and Claude Code agent runs."""
 import argparse
+import calendar
 from collections import deque
 from datetime import datetime
 import fcntl
@@ -65,6 +66,55 @@ def processes(pids):
 
 def alive(snapshot, pid, start):
     return bool(start and snapshot.get(pid) == start.strip())
+
+
+def terminals(pids):
+    """HC_TERMINAL_ID from each process's environment (own processes only)."""
+    if not pids:
+        return {}
+    ps = subprocess.run(["ps", "-wwE", "-o", "pid=,command=", "-p", ",".join(map(str, sorted(pids)))],
+                        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+                        env=dict(os.environ, LC_ALL="C"), errors="replace")
+    result = {}
+    for line in ps.stdout.splitlines():
+        found = re.match(r"\s*(\d+)\s.*?(?:^|\s)HC_TERMINAL_ID=(\S+)", line)
+        if found:
+            result[int(found[1])] = found[2]
+    return result
+
+
+def claude_code_sessions(config, known):
+    """Sessions Claude Code itself lists as running (~/.claude/sessions/<pid>.json),
+    for those the SessionStart hook did not register (started before it was installed)."""
+    records = []
+    for path in (config / "sessions").glob("*.json"):
+        try:
+            record = read_json(path)
+        except ValueError:  # being rewritten by Claude Code
+            continue
+        if record.get("sessionId") and record["sessionId"] not in known:
+            records.append(record)
+    found = terminals([r["pid"] for r in records])
+    sessions = {}
+    for r in records:
+        # procStart is UTC in ps's lstart layout; ps reports local time.
+        start = calendar.timegm(time.strptime(r["procStart"], "%a %b %d %H:%M:%S %Y"))
+        project = re.sub(r"[^A-Za-z0-9]", "-", r["cwd"])
+        sessions[r["sessionId"]] = dict(
+            session_id=r["sessionId"], hc_terminal=found.get(r["pid"]), started_at=r["startedAt"],
+            cwd=r["cwd"], claude_pid=r["pid"],
+            claude_lstart=time.strftime("%a %b %e %H:%M:%S %Y", time.localtime(start)),
+            subagents_dir=str(config / "projects" / project / r["sessionId"] / "subagents"))
+    return sessions
+
+
+def ping():
+    """SubagentStart/SubagentStop hook: touch a file under the registry so a
+    panel watching it refreshes at once instead of at its next poll."""
+    sys.stdin.read()
+    path = registry_root() / "claude.ping"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.touch()
 
 
 def session_start():
@@ -657,6 +707,8 @@ def inventory(clock, thresholds, cutoff=None, terminal=None, sid=None, wanted=No
     for path in (root / "sessions").glob("*.json"):
         record = read_json(path)
         sessions[record["session_id"]] = record
+    config = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")
+    sessions.update(claude_code_sessions(config, sessions))
     external, newest = [], {}
     for path in (root / "runs").glob("*.json"):
         record = read_json(path)
@@ -674,9 +726,8 @@ def inventory(clock, thresholds, cutoff=None, terminal=None, sid=None, wanted=No
         directory = Path(session["subagents_dir"])
         directories[directory.resolve()] = (directory, session)
     if terminal is None and (wanted is None or wanted.startswith("claude-")):
-        config = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")
         for directory in (config / "projects").glob("*/*/subagents"):
-            directories.setdefault(directory.resolve(), (directory, None))
+            directories.setdefault(directory.resolve(), (directory, sessions.get(directory.parent.name)))
     pids = [r["wrapper_pid"] for r in external if r["state"] == "running"]
     snapshot = processes(pids + [s["claude_pid"] for s in sessions.values()])
     # A wrapper may have recorded its end and exited between the read and ps.
@@ -754,11 +805,14 @@ def main():
     show.add_argument("--json", action="store_true")
     show.add_argument("--events", type=nonnegative, default=200)
     hook = commands.add_parser("hook")
-    hook.add_argument("event", choices=["session-start"])
+    hook.add_argument("event", choices=["session-start", "ping"])
     args = parser.parse_args()
     if args.command == "hook":
         try:
-            session_start()
+            if args.event == "session-start":
+                session_start()
+            else:
+                ping()
         except (OSError, ValueError, KeyError, TypeError) as exc:
             print("agent-runs: registry", exc, file=sys.stderr)
         return 0

@@ -163,6 +163,26 @@ class CliTests(RunCase):
         self.assertIsNone(runs["broken"]["steps"])
         self.assertNotEqual(runs["fine"]["current"]["kind"], "error")
 
+    def test_running_claude_code_session_without_hook_is_found_with_its_terminal(self):
+        local = time.mktime(time.strptime(LSTART, "%a %b %d %H:%M:%S %Y"))
+        sessions = self.config / "sessions"
+        sessions.mkdir(parents=True)
+        (sessions / ("%d.json" % os.getpid())).write_text(json.dumps(dict(
+            pid=os.getpid(), sessionId="native", cwd="sample", startedAt=self.now - 1000,
+            procStart=time.strftime("%a %b %e %H:%M:%S %Y", time.gmtime(local)))))
+        self.agent("native", "live", finished=False)
+        for args in ((), ("--terminal", "t9")):
+            data = self.data("ls", *args)
+            run, = [r for r in data["runs"] if r["id"] == "claude-live"]
+            self.assertEqual((run["terminal"], run["state"]), ("t9", "running"))
+            group, = [g for g in data["sessions"] if g["session_id"] == "native"]
+            self.assertTrue(group["alive"])
+
+    def test_hook_ping_touches_the_registry(self):
+        result = self.cli("hook", "ping", stdin="{}")
+        self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "", ""))
+        self.assertTrue((self.registry / "claude.ping").exists())
+
     def test_reused_output_directory_belongs_to_the_latest_run(self):
         first = self.external("first", started_at=self.now - 5000, ended_at=self.now - 4000)
         self.put("runs", "retry", dict(first, run_id="retry", started_at=self.now - 3000,
