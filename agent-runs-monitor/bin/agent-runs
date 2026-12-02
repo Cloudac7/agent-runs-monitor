@@ -200,15 +200,38 @@ class EventLog:
         self.external_session = None
         self.model = None
         self.tokens = None
+        self.stamps = {}  # id(line) -> arrival time (ms) from events.times
+        self.at = None  # time of the event being fed
+        self.last_at = None  # time of the event before it
+
+    def decode(self, line):
+        event = json_event(line)
+        if event is not None and id(line) in self.stamps:
+            event["_at"] = self.stamps[id(line)]
+        return event
 
     def add_step(self, key, kind, text, status="ok", *, index=None, at=None, duration=None, detail=None):
         if key is None:
             key = len(self.steps)
+        previous = self.steps.get(key)
         if index is None:
-            index = self.steps[key]["i"] if key in self.steps else len(self.steps)
+            index = previous["i"] if previous else len(self.steps)
+        start = previous["at"] if previous and previous["at"] is not None else at
+        if duration is None and status != "running" and at is not None:
+            if previous is not None:
+                # Started earlier, finished now; a repeated final update keeps the first measure.
+                if previous["status"] == "running" and start is not None:
+                    duration = (at - start) / 1000
+                else:
+                    duration = previous["duration_s"]
+            elif self.last_at is not None:
+                # A step seen only once (model output) took the time since the event before it.
+                duration = (at - self.last_at) / 1000
+        if duration is not None:
+            duration = max(0, duration)
         step = dict(i=index, kind=kind, text=text if kind == "command" else text[:300],
                     status=status, duration_s=duration,
-                    at=at, detail=detail[:300] if detail is not None else None)
+                    at=start, detail=detail[:300] if detail is not None else None)
         self.steps[key] = self.current = step
 
     def add_usage(self, usage, cached, reasoning=None):
@@ -256,7 +279,7 @@ class CodexLog(EventLog):
                 continue
             if recent and not found_step and not self.step_or_metadata.search(line):
                 continue
-            event = json_event(line)
+            event = self.decode(line)
             if event is not None:
                 recent.append(event)
                 if event.get("type") in ("item.started", "item.completed", "error", "turn.failed"):
@@ -285,15 +308,15 @@ class CodexLog(EventLog):
                 kind = "message" if kind == "agent_message" else "reasoning"
             else:
                 text, kind = kind, "other"
-            self.add_step(item["id"], kind, text, status, detail=detail)
+            self.add_step(item["id"], kind, text, status, at=self.at, detail=detail)
         elif tag == "error":
             message = event["message"]
-            self.add_step(None, "error", message, "error")
+            self.add_step(None, "error", message, "error", at=self.at)
             if "Reconnecting" in message:
                 self.reconnect = message
         elif tag == "turn.failed":
             self.failure = event["error"]["message"]
-            self.add_step(None, "error", self.failure, "error")
+            self.add_step(None, "error", self.failure, "error", at=self.at)
         elif tag == "turn.completed":
             self.add_usage(event.get("usage"), "cached_input_tokens", "reasoning_output_tokens")
 
@@ -314,7 +337,7 @@ class AgyLog(EventLog):
         last = None
         for line in reversed(lines):
             if b'"step_update"' in line:
-                event = json_event(line)
+                event = self.decode(line)
                 if event and event.get("event") == "step_update":
                     last = event
                     break
@@ -334,7 +357,7 @@ class AgyLog(EventLog):
                             continue
             elif b'"init"' not in line and b'"result"' not in line:
                 continue
-            event = json_event(line)
+            event = self.decode(line)
             if event is None:
                 continue
             if event.get("event") == "step_update":
@@ -378,7 +401,8 @@ class AgyLog(EventLog):
                 text = (step["tool_name"] + " " + agy_tool_info(step.get("tool_info", {}))).rstrip()
             else:
                 text, kind = kind, "other"
-            self.add_step(index, kind, text, status, index=index, duration=step.get("duration_seconds"))
+            self.add_step(index, kind, text, status, index=index, at=self.at,
+                          duration=step.get("duration_seconds"))
             if step.get("usage"):
                 self.usage_by_index[index] = step["usage"]
 
@@ -414,7 +438,7 @@ class ClaudeLog(EventLog):
         pending = set()
         found_step = False
         for line in reversed(lines):
-            event = json_event(line)
+            event = self.decode(line)
             if event is None or event.get("type") not in ("assistant", "user"):
                 continue
             recent.append(event)
@@ -442,6 +466,7 @@ class ClaudeLog(EventLog):
             at = int(datetime.fromisoformat(timestamp.replace("Z", "+00:00")).timestamp() * 1000)
             if self.first_at is None:
                 self.first_at = at
+        self.at = at  # Claude records carry their own times
         role = event.get("type")
         if role not in ("user", "assistant"):
             return
@@ -471,6 +496,8 @@ class ClaudeLog(EventLog):
                 step = self.steps.get(block["tool_use_id"])
                 if step is not None:
                     step["status"] = "error" if block.get("is_error") else "ok"
+                    if at is not None and step["at"] is not None:
+                        step["duration_s"] = max(0, at - step["at"]) / 1000
                     self.current = step
             elif role == "assistant" and tag == "text":
                 self.last_text = block["text"]
@@ -486,6 +513,21 @@ def json_event(line):
     return event if isinstance(event, dict) else None
 
 
+def line_times(path):
+    """Arrival times from the wrapper's events.times, keyed by the byte offset
+    where each line ends. Runs from before the wrapper kept times have none."""
+    try:
+        data = path.read_bytes()
+    except FileNotFoundError:
+        return {}
+    times = {}
+    for line in data.splitlines():
+        parts = line.split()
+        if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
+            times[int(parts[0])] = int(parts[1])
+    return times
+
+
 def parse_log(path, kind, full):
     log = {"codex": CodexLog, "agy": AgyLog, "claude": ClaudeLog}[kind]()
     try:
@@ -494,20 +536,28 @@ def parse_log(path, kind, full):
         return log, None
     with stream:
         stat = os.fstat(stream.fileno())
-        if full:
-            lines = stream
-        else:
-            size = min(stat.st_size, TAIL_LIMIT)
-            log.complete = size == stat.st_size
-            stream.seek(stat.st_size - size)
-            lines = stream.read(size).splitlines()
+        size = stat.st_size if full else min(stat.st_size, TAIL_LIMIT)
+        log.complete = size == stat.st_size
+        base = stat.st_size - size
+        stream.seek(base)
+        lines = stream.read(size).splitlines(keepends=True)
+        if full and kind != "claude":  # only the full read (show) returns step times
+            times = line_times(path.with_name("events.times"))
+            end = 0
+            for line in lines:
+                end += len(line)
+                if end in times and line.endswith(b"\n"):
+                    log.stamps[id(line)] = times[end]
         # Event files are another program's output: a record of an unexpected
         # shape marks this run instead of failing the whole listing.
         try:
-            events = map(json_event, lines) if log.complete else log.partial_events(lines)
+            events = map(log.decode, lines) if log.complete else log.partial_events(lines)
             for event in events:
                 if event is not None:
+                    log.at = event.pop("_at", None)
                     log.feed(event)
+                    if log.at is not None:
+                        log.last_at = log.at
         except (KeyError, TypeError, AttributeError, ValueError) as exc:
             log.complete = False
             log.current = dict(i=len(log.steps), kind="error", text="事件解析失败：%r" % exc,

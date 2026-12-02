@@ -3,7 +3,7 @@
 // 三种形态：右侧停靠（dock）、整页标签（page，props.expanded）、钉出的单项浮窗（pin，props.pin）。
 
 import { View, div } from "gpui-kit";
-import { h_flex, v_flex, TextView } from "gpui-base";
+import { h_flex, v_flex, ScrollHandle, TextView } from "gpui-base";
 import { checking, closeOverlay, exec, focused, home, notify, openOverlay, props, run, setBadge, setShared, settings, shared, theme, watchFolder, window } from "herdr";
 
 const MOD = "agent-runs";
@@ -65,7 +65,8 @@ function ago(ms) {
 function secs(d) {
   if (d == null) return "";
   if (d < 60) return `${d < 10 ? d.toFixed(1) : Math.round(d)}s`;
-  return `${Math.floor(d / 60)}m ${pad(Math.round(d % 60))}s`;
+  const total = Math.round(d);
+  return `${Math.floor(total / 60)}m ${pad(total % 60)}s`;
 }
 function hms(ms) {
   const d = new Date(ms);
@@ -119,6 +120,7 @@ export default class AgentRuns extends View {
     this.busy = false;
     this.again = false;
     this.detailSeq = 0;
+    this.stepScroll = ScrollHandle.new(); // 动态页：从旧到新，停在最新一步
     this.size = null;
     if (this.pin) this.select(this.pin, null);
     if (checking()) return;
@@ -193,6 +195,19 @@ export default class AgentRuns extends View {
     if (this.sel) await this.loadDetail(this.sel);
   }
 
+  atBottom() {
+    const h = this.stepScroll;
+    return h.offset().y + h.viewport_size().height >= h.content_size().height - 1;
+  }
+
+  // 动态页最后一个子元素就是最新一步（截断提示在最上面）。
+  toLatestStep() {
+    const r = this.detail;
+    if (this.tab !== "timeline" || !r?.timeline?.length) return;
+    const more = r.steps != null && r.steps > r.timeline.length;
+    this.stepScroll.scroll_to_item(r.timeline.length - 1 + (more ? 1 : 0));
+  }
+
   async loadDetail(id) {
     const have = this.detailFor === id && this.detail;
     // 已结束且列表里状态、原因都没变：详情不会再变。不在列表里的（钉住的窗口、范围外）照常重读，
@@ -211,9 +226,12 @@ export default class AgentRuns extends View {
     const first = this.detailFor !== id;
     this.detailFor = id;
     if (r.code === 0) {
+      // 已在底部（或刚打开这一项）时跟到最新一步；往上翻看时不打扰。
+      const follow = first || this.atBottom();
       this.detail = JSON.parse(r.stdout);
       this.detailError = null;
       if (first) this.tab = defaultTab(this.detail);
+      if (follow) this.toLatestStep();
     } else {
       this.detail = null;
       this.detailError = r.code === 3 ? "这条记录已不存在（可能已被清理）" : r.stderr.trim() || `agent-runs show 退出码 ${r.code}`;
@@ -530,7 +548,7 @@ export default class AgentRuns extends View {
           .text_color(this.tab === k ? t.foreground : t.muted)
           .hover((s) => s.text_color(t.foreground))
           .when(Boolean(tip), (el) => el.tooltip(tip))
-          .on_click((_e, cx) => { this.tab = k; cx.notify(); })
+          .on_click((_e, cx) => { this.tab = k; this.toLatestStep(); cx.notify(); })
           .child(label))))
       .child(this.tabBody(t, r))
       .child(this.actions(t, r));
@@ -540,11 +558,12 @@ export default class AgentRuns extends View {
     const area = v_flex().id(`ar-body-${this.tab}`).flex_1().min_h(0).overflow_y_scrollbar();
     const live = LIVE.has(r.state);
     if (this.tab === "timeline") {
-      const steps = [...(r.timeline ?? [])].reverse();
+      const steps = r.timeline ?? []; // 从旧到新
       if (steps.length === 0) return area.child(this.hint(t, live ? "还没有步骤" : "没有记录到步骤"));
       const more = r.steps != null && r.steps > steps.length;
-      return area.py(4).children(steps.map((s) => this.stepRow(t, s)))
-        .when(more, (el) => el.child(div().px(12).py(6).text_size(11.5).text_color(t.dim).child(`只显示最近 ${steps.length} 步（共 ${r.steps} 步）；完整记录见运行目录里的事件文件`)));
+      return area.py(4).track_scroll(this.stepScroll)
+        .when(more, (el) => el.child(div().px(12).py(6).text_size(11.5).text_color(t.dim).child(`只显示最近 ${steps.length} 步（共 ${r.steps} 步），更早的见运行目录里的事件文件`)))
+        .children(steps.map((s) => this.stepRow(t, s)));
     }
     if (this.tab === "brief") {
       return r.prompt_preview

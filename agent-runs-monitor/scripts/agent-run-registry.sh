@@ -89,31 +89,76 @@ registry_end() {
     .final_bytes = $final | .result_status = ($status | select(. != "") // null)' "$registry_file"
 }
 
+# Codex and agy events carry no times. A side process notes when each line
+# of events.jsonl arrives, as "<byte offset where the line ends> <epoch ms>"
+# in events.times; events.jsonl itself is left exactly as the agent wrote it.
+run_stamp_start() {
+  /usr/bin/perl -MTime::HiRes=time,sleep -e '
+    my ($src, $dst) = @ARGV;
+    my ($stop, $offset, $buf) = (0, 0, "");
+    $SIG{TERM} = sub { $stop = 1 };
+    open(my $in, "<", $src) or exit;
+    open(my $out, ">", $dst) or exit;
+    select((select($out), $| = 1)[0]);
+    sub take {
+      my $ms = int(time * 1000);
+      $buf .= $_[0];
+      while ((my $nl = index($buf, "\n")) >= 0) {
+        $offset += $nl + 1;
+        substr($buf, 0, $nl + 1, "");
+        print $out "$offset $ms\n";
+      }
+    }
+    while (1) {
+      my $n = sysread($in, my $chunk, 65536);
+      if ($n) { take($chunk); next }
+      if ($stop) {
+        while (sysread($in, my $rest, 65536)) { take($rest) }
+        last;
+      }
+      sleep 0.2;
+    }' "$OUTDIR/events.jsonl" "$OUTDIR/events.times" &
+  run_stamper=$!
+}
+
+run_stamp_stop() {
+  [ -n "$run_stamper" ] || return 0
+  kill -s TERM "$run_stamper" 2>/dev/null
+  wait "$run_stamper" 2>/dev/null
+  run_stamper=
+}
+
 run_check_signal() {
   [ -n "$run_signal" ] || return 0
   trap '' TERM INT HUP
   if [ -n "$run_child" ]; then wait "$run_child" 2>/dev/null; fi
+  run_stamp_stop
   registry_end killed "$run_signal_rc" "$run_signal" "${SESSION:-}"
   exit "$run_signal_rc"
 }
 
 run_agent() {
   local rc=0
-  run_signal= run_signal_pending=0 run_child= registry_child= SESSION=
+  run_signal= run_signal_pending=0 run_child= registry_child= run_stamper= SESSION=
   trap 'run_forward_signal TERM 143' TERM
   trap 'run_forward_signal INT 130' INT
   trap 'run_forward_signal HUP 129' HUP
   registry_start "$@"
   run_check_signal
   if cd "$WORKDIR"; then
+    # Empty before either process opens it, so the stamper never reads a
+    # previous run's events from a reused output directory.
+    : > "$OUTDIR/events.jsonl"
     "${CMD[@]}" < /dev/null > "$OUTDIR/events.jsonl" 2> "$OUTDIR/stderr.log" &
     run_child=$!
     registry_child=$run_child
+    run_stamp_start
     # A signal may have arrived between the running snapshot and the fork.
     if [ "$run_signal_pending" = 1 ]; then kill -s "$run_child_signal" "$run_child" 2>/dev/null; fi
     registry_write --argjson child "$run_child" '.child_pid = $child' "$registry_file"
     wait "$run_child" 2>/dev/null || rc=$?
     run_check_signal
+    run_stamp_stop
     run_child=
   else
     rc=$?

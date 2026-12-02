@@ -90,6 +90,9 @@ class WrapperTests(RunCase):
                 self.assertEqual(ended["child_pid"], run["child_pid"])
                 self.assertEqual((ended["state"], ended["exit_code"], ended["external_session"]),
                                  ("done", 0, session))
+                events = (out / "events.jsonl").read_bytes()
+                ends = [int(line.split()[0]) for line in (out / "events.times").read_text().splitlines()]
+                self.assertEqual(ends, [i + 1 for i, c in enumerate(events) if c == ord("\n")])
                 self.assertEqual((ended["final_bytes"], ended["result_status"]),
                                  (len((out / "final.md").read_bytes()), "SUCCESS" if kind == "agy" else None))
                 self.assertEqual((out / "session.txt").read_bytes(), (session + "\n").encode())

@@ -139,6 +139,30 @@ class CliTests(RunCase):
         self.assertEqual([s["text"] for s in timeline], [name + " " + text for name, _, text in cases])
         self.assertTrue(all(s["status"] == "running" for s in timeline))
 
+    def test_step_times_from_events_times(self):
+        record = self.external("timed", fixture="codex.jsonl")
+        events = Path(record["run_dir"]) / "events.jsonl"
+        filler = (json.dumps(dict(type="noise", text="x" * 1000)) + "\n").encode()
+        for prefix in (b"", filler * 300):
+            events.write_bytes(prefix + (FIXTURES / "codex.jsonl").read_bytes())
+            lines = events.read_bytes().splitlines(keepends=True)
+            times, end = [], 0
+            for i, line in enumerate(lines):
+                end += len(line)
+                times.append("%d %d" % (end, 1_000_000 + 1000 * i))
+            (events.parent / "events.times").write_text("\n".join(times) + "\n")
+            started = {}
+            for i, line in enumerate(lines):
+                event = json.loads(line)
+                if event.get("type") == "item.started":
+                    started[event["item"]["id"]] = i
+                if event.get("type") == "item.completed" and event["item"]["id"] in started:
+                    item, first, last = event["item"]["id"], started[event["item"]["id"]], i
+            detail = self.data("show", "timed")
+            ok = [s for s in detail["timeline"] if s["at"] == 1_000_000 + 1000 * first]
+            self.assertEqual(len(ok), 1, detail["timeline"])
+            self.assertEqual(ok[0]["duration_s"], (last - first) * 1.0)
+
     def test_claude_final_report_from_subagent_handback(self):
         events = self.agent("unregistered", "handback")
         with events.open("a") as stream:

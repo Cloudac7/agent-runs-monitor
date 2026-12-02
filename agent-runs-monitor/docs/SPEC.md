@@ -196,6 +196,8 @@ agent-runs hook ping                   # 读掉 stdin，触碰 _registry/claude.
 ```json
 {"i": 12, "kind": "command", "text": "pytest -q tests/", "status": "ok",   // running | ok | error
  "duration_s": 3.2, "at": null, "detail": "退出码 0"}                        // at：毫秒，来源无时间则 null；detail 可为 null
+
+步骤时间（只在 `show` 里给）：`at` 是这一步开始的时刻。Claude 取记录自带的 `timestamp`；Codex 和 agy 的事件没有时间，取包装脚本记下的到达时间 `events.times`（每行 `<该行结束处的字节偏移> <毫秒>`，由与 agent 并行的一个 perl 进程每 0.2 s 读一次 events.jsonl 写出，events.jsonl 本身不变；之前的运行没有这个文件，则为 null）。`duration_s`：来源给出的（agy 的 `duration_seconds`）优先；先出现后完成的步骤（命令、工具、agy 的同一 step_index）取两次之间的间隔；只出现一次的步骤（模型输出）取与前一个事件的间隔。Codex/agy 的精度约 0.2 s。
 ```
 `text` 截到 300 字符，可多行；`detail` 截到 300 字符。
 
@@ -258,7 +260,7 @@ Claude 子代理：
 - 刷新：有未结束的 run 时每 2.5 s 一次 `ls`；全部结束时 10 s；另 `watchFolder(_registry)` 触发即刷（runs 与 sessions 都在其下）；刷新进行中再有请求则结束后补一次。窗口不可见时定时和监听都暂停。所有 IO 在 `cx.spawn` 里，`render` 只读内存状态；`checking()` 时不启动任何 IO。
 - 范围：默认"本终端"——聚焦终端的 `HC` 地址（`focused().terminal`）；聚焦不在终端上时保留上一个。可切"全部"。
 - 列表：顶部状态汇总；按会话分组；未结束的在前；已结束的折叠为"更早 (n)"。
-- 详情：动态（时间线）/ 简报 / 结果 / stderr 四页；动作：跳转主控终端、打开目录、复制路径、复制续接命令；可展开成整页标签。
+- 详情：动态（时间线，从旧到新，每步右侧为"开始时刻 · 耗时"；打开或停在底部时跟随最新一步）/ 简报 / 结果 / stderr 四页；动作：跳转主控终端、打开目录、复制路径、复制续接命令；可展开成整页标签。
 - 通知：面板看到某 run 从未结束变为 done/failed/orphaned，或进入 stalled，弹 `notify()`。不通知：前台 Claude 子代理（主控本来就在等它）、killed（主动停止的）、30 s 内就结束的。首次加载不补发历史通知；多个面板副本之间同一事件只发一次；同一 run 恢复后再次卡住会再提醒。点通知在新标签里钉住该 run。Dock 角标显示当前处于 stalled 的数量（恢复或结束后自动消失）；失败类只用 toast 提示。
 
 ## 4. 验收（P1）
