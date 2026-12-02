@@ -1,0 +1,9 @@
+{"event":"init","conversation_id":"conversation-sample","init":{"model":"gemini-sample","cwd":"/example","tools":["view_file"],"permission_mode":"auto","expanded_commands":[]}}
+{"event":"step_update","step_update":{"conversation_id":"conversation-sample","step_index":0,"step_type":"user_input","state":"DONE"}}
+{"event":"step_update","step_update":{"conversation_id":"conversation-sample","step_index":1,"step_type":"tool","state":"ACTIVE","tool_name":"view_file","tool_info":{"name":"view_file","parameters":{"Path":"sample.txt"}}}}
+{"event":"step_update","step_update":{"conversation_id":"conversation-sample","step_index":1,"step_type":"tool","state":"DONE","tool_name":"view_file","tool_info":{"name":"view_file","parameters":{"Path":"sample.txt"},"output":"One line."},"duration_seconds":0.25}}
+{"event":"step_update","step_update":{"conversation_id":"conversation-sample","step_index":2,"step_type":"tool","state":"ERROR","tool_name":"search","tool_info":{"parameters":{"query":"example"}}}}
+{"event":"step_update","step_update":{"conversation_id":"conversation-sample","step_index":3,"step_type":"agent_response","state":"DONE","usage":{"input_tokens":11,"output_tokens":3,"thinking_tokens":1,"cache_read_tokens":4}}}
+{"event":"step_update","step_update":{"conversation_id":"conversation-sample","step_index":4,"step_type":"agent_response","state":"ACTIVE","text_delta":"Sample "}}
+{"event":"step_update","step_update":{"conversation_id":"conversation-sample","step_index":4,"step_type":"agent_response","state":"DONE","text_delta":"result.","duration_seconds":1.5,"usage":{"input_tokens":12,"output_tokens":5,"thinking_tokens":2,"cache_read_tokens":5}}}
+{"event":"result","result":{"conversation_id":"conversation-sample","status":"SUCCESS","response":"Sample result.","duration_seconds":2.0,"usage":{"input_tokens":23,"output_tokens":8,"thinking_tokens":3,"cache_read_tokens":9}}}

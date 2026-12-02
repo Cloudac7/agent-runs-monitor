@@ -158,6 +158,7 @@ agent-runs hook session-start          # 读 stdin
   "steps": 14,                              // 能从尾部廉价得到时给出，否则 null
   "current": {"kind": "command", "text": "pytest tests/test_runs.py"},   // 最近一步；无则 null
   "exit_code": null,
+  "workdir": "/abs",                        // 外部 agent 的 -C 目录；claude：会话 cwd（无登记时 null）
   "run_dir": "/abs",                        // claude：subagents 目录
   "paths": {"prompt": "/abs/prompt.md", "final": "/abs/final.md", "stderr": "/abs/stderr.log",
             "events": "/abs/events.jsonl"},  // claude：events = agent-<id>.jsonl，其余 null；不存在的文件也给路径
@@ -180,6 +181,7 @@ agent-runs hook session-start          # 读 stdin
   "timeline": [ Step, ... ],                         // 最近 N 步（--events，缺省 200），时间正序
   "stderr_tail": "...最后 40 行...",                  // 无文件为 ""
   "final_preview": "...final.md 前 64 KiB..."         // 无文件为 null
+  "prompt_preview": "...简报前 64 KiB..."            // 外部 agent：prompt.md；Claude：transcript 第一条 user 消息的文本；无则 null
 }
 ```
 
@@ -228,6 +230,21 @@ Claude 子代理：
 - 未结束：所属会话有登记且 `claude_pid`+`claude_lstart` 查活失败 → `orphaned`；否则按 transcript mtime 套用 running/quiet/stalled；**无登记会话**且 mtime 超过 `stall_after` → `orphaned`。
 
 `state` 全集：`running | reconnecting | quiet | stalled | done | failed | killed | orphaned`。
+
+`state_reason` 用语（界面直接显示，中文）：
+
+| 情形 | state_reason |
+|---|---|
+| quiet / stalled（无新事件） | `N 分钟无新事件` |
+| reconnecting | `第 3/5 次重连`（取 Reconnecting 消息里的 n/m） |
+| stalled（重连过久） | `重连超过 N 分钟` |
+| failed（exit≠0） | `退出码 N` |
+| failed（无最终答复） | `没有最终答复` |
+| failed（agy result 非成功） | `结果状态 <status>` |
+| killed | `收到 SIGTERM`（按 signal） |
+| orphaned（外部） | `进程异常退出，未正常结束` |
+| orphaned（Claude） | `所属会话已结束，子代理未完成` |
+| running / done | null |
 
 ## 3. Herdr 面板（`herdr/agent-runs/`）
 

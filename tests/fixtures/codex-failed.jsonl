@@ -1,0 +1,6 @@
+{"type":"thread.started","thread_id":"thread-example"}
+{"type":"turn.started"}
+{"type":"error","message":"Reconnecting... 1/5"}
+{"type":"error","message":"Reconnecting... 2/5"}
+{"type":"item.completed","item":{"id":"item_0","type":"error","message":"Connection closed."}}
+{"type":"turn.failed","error":{"message":"Connection closed."}}

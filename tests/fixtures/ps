@@ -1,0 +1,28 @@
+#!/usr/bin/env python3
+"""Deterministic ps lstart, with actual test process existence and PGID."""
+import os
+from pathlib import Path
+import sys
+
+columns = sys.argv[sys.argv.index("-o") + 1]
+pids = sys.argv[sys.argv.index("-p") + 1]
+if "TEST_PS_LOG" in os.environ:
+    with Path(os.environ["TEST_PS_LOG"]).open("a") as calls:
+        print(columns, pids, file=calls)
+matched = False
+for pid in map(int, pids.split(",")):
+    try:
+        group = os.getpgid(pid)
+    except ProcessLookupError:
+        continue
+    matched = True
+    start = "Wed Dec  2 12:34:56 2026"
+    if columns == "pid=,lstart=":
+        print("%5d %s" % (pid, start))
+    elif columns == "lstart=":
+        print(start)
+    elif columns == "pgid=":
+        print("%5d" % group)
+    else:
+        sys.exit("unexpected columns: " + columns)
+sys.exit(0 if matched else 1)

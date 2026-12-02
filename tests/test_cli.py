@@ -1,0 +1,509 @@
+from concurrent.futures import ThreadPoolExecutor
+import json
+import os
+from pathlib import Path
+import runpy
+import shlex
+import sys
+import time
+from unittest.mock import patch
+
+from support import CLI, FIXTURES, LSTART, RunCase
+
+
+SUMMARY = set(("id kind title subtype model effort state state_reason session terminal background "
+               "started_at ended_at last_event_at steps current exit_code workdir run_dir paths resume_cmd").split())
+DETAIL = SUMMARY | set(("sandbox mode external_session review_target resume_of tokens timeline "
+                        "stderr_tail final_preview prompt_preview").split())
+STEP = {"i", "kind", "text", "status", "duration_s", "at", "detail"}
+DEAD_PID = 99999999
+
+
+class CliTests(RunCase):
+    def test_three_kinds_list_and_detail_contract(self):
+        sid = "session-sample"
+        session = self.session(sid)
+        for kind in ("codex", "agy"):
+            self.external(kind + "-sample", kind, hc_terminal="t1", claude_session=sid)
+        transcript = self.agent(sid, "sample")
+        result = self.data("ls")
+        self.assertEqual(set(result), {"now", "thresholds", "sessions", "runs"})
+        self.assertEqual(result["thresholds"], dict(quiet_after=180, stall_after=600, reconnect_stall=180))
+        self.assertGreaterEqual(result["now"], self.now)
+        self.assertEqual(result["sessions"], [dict(session_id=sid, hc_terminal="t1", cwd=str(self.work),
+                                                    project=self.work.name, alive=True,
+                                                    started_at=session["started_at"])])
+        self.assertEqual({r["kind"] for r in result["runs"]}, {"codex", "agy", "claude"})
+        for run in result["runs"]:
+            kind = run["kind"]
+            with self.subTest(kind=kind):
+                self.assertEqual(set(run), SUMMARY)
+                self.assertEqual(run["id"], kind + "-sample")
+                self.assertEqual((run["state"], run["state_reason"], run["session"], run["terminal"]),
+                                 ("done", None, sid, "t1"))
+                self.assertTrue(run["background"])
+                self.assertEqual(run["workdir"], str(self.work))
+                detail = self.data("show", run["id"])
+                self.assertEqual(set(detail), DETAIL)
+                self.assertEqual({k: detail[k] for k in SUMMARY}, run)
+                self.assertEqual(detail["stderr_tail"], "")
+                self.assertTrue(all(set(s) == STEP for s in detail["timeline"]))
+                self.assertEqual([s["i"] for s in detail["timeline"]], list(range(run["steps"])))
+                if kind == "claude":
+                    self.assertIsNone(run["exit_code"])
+                    self.assertEqual(run["run_dir"], str(transcript.parent))
+                    self.assertEqual(run["paths"], dict(events=str(transcript), stderr=None, final=None, prompt=None))
+                    self.assertEqual(run["started_at"], 1767254400123)
+                    self.assertEqual((run["title"], run["subtype"], run["model"], run["effort"]),
+                                     ("Inspect the sample", "Explore", "sample-model", None))
+                    self.assertIsNone(run["resume_cmd"])
+                    self.assertEqual(detail["final_preview"], "Sample result.\nSecond line.")
+                    self.assertEqual(detail["prompt_preview"], "Inspect the sample.")
+                else:
+                    directory = self.artifacts / run["id"]
+                    self.assertEqual(run["paths"], {k: str(directory / p) for k, p in
+                                     (("events", "events.jsonl"), ("prompt", "prompt.md"),
+                                      ("stderr", "stderr.log"), ("final", "final.md"))})
+                    self.assertEqual(run["exit_code"], 0)
+                    token = "thread-sample" if kind == "codex" else "conversation-sample"
+                    self.assertEqual(detail["external_session"], token)
+                    self.assertEqual(shlex.split(run["resume_cmd"]),
+                                     [kind + "-run", "-C", str(self.work), "-r", token, "..."])
+                    self.assertEqual(detail["final_preview"], "Sample result.")
+                    self.assertIsNone(detail["prompt_preview"])
+
+    def test_codex_pairs_items_and_accumulates_turn_usage(self):
+        record = self.external("codex-sample")
+        detail = self.data("show", record["run_id"])
+        steps = detail["timeline"]
+        self.assertEqual(detail["steps"], 5)
+        self.assertEqual([s["kind"] for s in steps], ["command", "reasoning", "command", "other", "message"])
+        self.assertEqual((steps[0]["text"], steps[0]["status"], steps[0]["detail"]),
+                         ("echo sample", "ok", "退出码 0"))
+        self.assertEqual((steps[2]["text"], steps[2]["status"], steps[2]["detail"]),
+                         ("exit 2", "error", "退出码 2"))
+        self.assertEqual(steps[3]["text"], "file_change")
+        self.assertEqual(detail["tokens"], dict(input=30, output=11, cached=10, reasoning=3))
+        self.assertEqual(detail["current"], dict(kind="message", text="Sample result. Second line."))
+        limited = self.data("show", record["run_id"], "--events", "2")
+        self.assertEqual(limited["timeline"], steps[-2:])
+        self.assertEqual(limited["steps"], 5)
+        self.assertEqual(self.data("show", record["run_id"], "--events", "0")["timeline"], [])
+
+    def test_agy_updates_replace_step_and_merge_text_deltas(self):
+        self.external("agy-sample", "agy")
+        detail = self.data("show", "agy-sample")
+        self.assertEqual((detail["model"], detail["steps"]), ("gemini-sample", 5))
+        self.assertEqual(detail["tokens"], dict(input=23, output=8, cached=9, reasoning=3))
+        steps = detail["timeline"]
+        self.assertEqual(steps[0]["text"], "用户输入")
+        self.assertEqual((steps[1]["kind"], steps[1]["text"], steps[1]["status"], steps[1]["duration_s"]),
+                         ("tool", "view_file sample.txt", "ok", 0.25))
+        self.assertEqual((steps[2]["text"], steps[2]["status"]), ("search example", "error"))
+        self.assertEqual((steps[-1]["kind"], steps[-1]["text"], steps[-1]["status"]),
+                         ("message", "Sample result.", "ok"))
+        events = self.artifacts / "agy-sample/events.jsonl"
+        events.write_text('{"event":"step_update","step_update":{"step_index":8,"step_type":"tool",'
+                          '"state":"DONE","tool_name":"list","tool_info":{"parameters":"examples"}}}\n'
+                          '{"event":"step_update","step_update":{"step_index":9,"step_type":"tool",'
+                          '"state":"ACTIVE","tool_name":"inspect","tool_info":"sample.txt"}}\n')
+        detail = self.data("show", "agy-sample")
+        self.assertEqual(detail["timeline"][0]["text"], "list examples")
+        self.assertEqual((detail["steps"], detail["timeline"][-1]["i"], detail["timeline"][-1]["status"]),
+                         (10, 9, "running"))
+        self.assertIsNone(detail["tokens"])
+
+    def test_claude_pairs_tool_results_and_uses_only_conversation_records(self):
+        events = self.agent("unregistered", "sample", finished=False, requestShape="foreground", model=None)
+        detail = self.data("show", "claude-sample")
+        self.assertEqual((detail["session"], detail["terminal"], detail["workdir"]),
+                         ("unregistered", None, None))
+        self.assertFalse(detail["background"])
+        self.assertIsNone(detail["model"])
+        self.assertIsNone(detail["final_preview"])
+        self.assertEqual(detail["tokens"], dict(input=19, output=7, cached=7, reasoning=0))
+        steps = detail["timeline"]
+        self.assertEqual(detail["steps"], 3)
+        self.assertEqual([(s["text"], s["status"]) for s in steps[:2]],
+                         [("Read sample.txt", "error"), ("Bash Print sample", "ok")])
+        self.assertEqual(steps[0]["at"], 1767254401500)
+        cases = [("Bash", {"command": "echo sample"}, "echo sample"),
+                 ("Write", {"file_path": "a.md"}, "a.md"), ("Edit", {"file_path": "b.md"}, "b.md"),
+                 ("Grep", {"pattern": "alpha"}, "alpha"), ("Glob", {"pattern": "*.md"}, "*.md"),
+                 ("Inspect", {"count": 5, "query": "beta"}, "beta")]
+        with events.open("a") as stream:
+            for name, params, _ in cases:
+                block = dict(type="tool_use", id=name, name=name, input=params)
+                print(json.dumps(dict(type="assistant", message=dict(content=[block]))), file=stream)
+        timeline = self.data("show", "claude-sample", "--events", "6")["timeline"]
+        self.assertEqual([s["text"] for s in timeline], [name + " " + text for name, _, text in cases])
+        self.assertTrue(all(s["status"] == "running" for s in timeline))
+
+    def test_claude_usage_counted_once_per_message(self):
+        events = self.agent("unregistered", "usage")
+        before = self.data("show", "claude-usage")["tokens"]
+        usage = dict(input_tokens=100, output_tokens=10, cache_read_input_tokens=50)
+        with events.open("a") as stream:
+            for block in (dict(type="thinking", thinking="..."), dict(type="text", text="Done.")):
+                message = dict(id="msg_same", content=[block], usage=usage)
+                print(json.dumps(dict(type="assistant", message=message)), file=stream)
+        after = self.data("show", "claude-usage")["tokens"]
+        self.assertEqual((after["input"] - before["input"], after["output"] - before["output"],
+                          after["cached"] - before["cached"]), (100, 10, 50))
+
+    def test_malformed_event_marks_only_that_run(self):
+        self.external("broken", fixture="codex.jsonl")
+        self.external("fine", fixture="codex.jsonl")
+        events = self.artifacts / "broken" / "events.jsonl"
+        with events.open("a") as stream:
+            print(json.dumps(dict(type="item.completed", item=dict(id="x"))), file=stream)
+        runs = {r["id"]: r for r in self.data("ls")["runs"]}
+        self.assertEqual(runs["broken"]["current"]["kind"], "error")
+        self.assertIn("事件解析失败", runs["broken"]["current"]["text"])
+        self.assertIsNone(runs["broken"]["steps"])
+        self.assertNotEqual(runs["fine"]["current"]["kind"], "error")
+
+    def test_external_states_liveness_mtime_and_one_ps_call(self):
+        states = {}
+        for ident, age in (("active", 0), ("quiet", 240), ("stale", 660),
+                           ("retry", 1), ("stuck-retry", 300), ("retry-cleared", 1),
+                           ("stderr-active", 660), ("dead", 0), ("reused", 0)):
+            changes = dict(state="running", exit_code=None, ended_at=None)
+            if ident == "dead":
+                changes["wrapper_pid"] = DEAD_PID
+            if ident == "reused":
+                changes["wrapper_lstart"] = "Wed Dec  2 11:11:11 2026"
+            rec = self.external(ident, **changes)
+            directory = Path(rec["run_dir"])
+            events = directory / "events.jsonl"
+            if ident in ("retry", "stuck-retry", "retry-cleared"):
+                events.write_text('{"type":"error","message":"Reconnecting... 3/5"}\n')
+                if ident == "retry-cleared":
+                    with events.open("a") as stream:
+                        stream.write('{"type":"turn.started"}\n')
+            self.age(events, age)
+            if ident in ("stderr-active", "stuck-retry"):
+                (directory / "stderr.log").write_text("Receiving events.")
+        self.external("failed", state="failed", exit_code=8)
+        self.external("killed", state="killed", exit_code=143, signal="TERM")
+        self.external("done")
+        self.external("empty-final")
+        (self.artifacts / "empty-final/final.md").write_bytes(b"")
+        self.external("nonzero-done", exit_code=2)
+        self.external("turn-failed", fixture="codex-failed.jsonl")
+        self.external("agy-failed", "agy")
+        agy = self.artifacts / "agy-failed/events.jsonl"
+        agy.write_bytes(agy.read_bytes().replace(b'"SUCCESS"', b'"FAILURE"'))
+        self.session("live")
+        calls = self.base / "ps-calls"
+        result = self.cli("ls", "--json", env={"TEST_PS_LOG": str(calls)})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        rows = json.loads(result.stdout)["runs"]
+        states.update((r["id"], (r["state"], r["state_reason"])) for r in rows)
+        self.assertEqual(states, {
+            "active": ("running", None), "quiet": ("quiet", "4 分钟无新事件"),
+            "stale": ("stalled", "11 分钟无新事件"), "retry": ("reconnecting", "第 3/5 次重连"),
+            "stuck-retry": ("stalled", "重连超过 5 分钟"), "retry-cleared": ("running", None),
+            "stderr-active": ("running", None), "dead": ("orphaned", "进程异常退出，未正常结束"),
+            "reused": ("orphaned", "进程异常退出，未正常结束"), "failed": ("failed", "退出码 8"),
+            "killed": ("killed", "收到 SIGTERM"), "done": ("done", None),
+            "empty-final": ("failed", "没有最终答复"), "nonzero-done": ("failed", "退出码 2"),
+            "turn-failed": ("failed", "Connection closed."), "agy-failed": ("failed", "结果状态 FAILURE")})
+        self.assertEqual(calls.read_text().splitlines(), ["pid=,lstart= %d,%d" % (os.getpid(), DEAD_PID)])
+        detail = self.data("show", "turn-failed")
+        self.assertEqual([s["kind"] for s in detail["timeline"]], ["error", "error", "other", "error"])
+        changed = self.data("ls", "--quiet-after", "30", "--stall-after", "90", "--reconnect-stall", "500")
+        self.assertEqual(changed["thresholds"], dict(quiet_after=30, stall_after=90, reconnect_stall=500))
+        self.assertEqual({r["id"]: r["state"] for r in changed["runs"]}["stuck-retry"], "reconnecting")
+
+    def test_claude_states_discovery_and_recent_unregistered_transcript(self):
+        self.session("live")
+        self.session("dead", terminal="t2", claude_pid=DEAD_PID)
+        self.session("reused", claude_lstart="different")
+        self.agent("live", "done")
+        self.agent("live", "active", finished=False)
+        self.agent("live", "quiet", finished=False, age=300)
+        self.agent("live", "stale", finished=False, age=720)
+        self.agent("dead", "lost", finished=False)
+        self.agent("reused", "reused-child", finished=False)
+        recent = self.agent("unregistered", "found", finished=False)
+        self.age(recent.with_suffix(".meta.json"), 200000)
+        self.agent("unregistered", "found-quiet", finished=False, age=250)
+        self.agent("unregistered", "found-lost", finished=False, age=650)
+        self.agent("unregistered", "old", age=200000)
+        listing = self.data("ls")
+        states = {r["id"][7:]: r["state"] for r in listing["runs"]}
+        self.assertEqual(states, {"done": "done", "active": "running", "quiet": "quiet", "stale": "stalled",
+                                  "lost": "orphaned", "reused-child": "orphaned", "found": "running",
+                                  "found-quiet": "quiet", "found-lost": "orphaned"})
+        self.assertEqual({s["session_id"]: s["alive"] for s in listing["sessions"]},
+                         {"live": True, "dead": False, "reused": False})
+        terminal = self.data("ls", "--terminal", "t2")
+        self.assertEqual([r["id"] for r in terminal["runs"]], ["claude-lost"])
+        self.assertEqual(terminal["runs"][0]["state_reason"], "所属会话已结束，子代理未完成")
+        self.assertEqual(self.data("show", "claude-old")["state"], "done")
+
+    def test_filters_recent_time_sorting_and_session_groups(self):
+        sid = "session-a"
+        self.session(sid, "t1")
+        self.session("session-b", "t2")
+        self.session("empty-session")
+        for ident, age, state, terminal, session in (
+                ("live-old", 8*86400, "running", "t1", sid), ("live-new", 100, "running", "t1", sid),
+                ("done-new", 100, "done", "t1", sid), ("done-day", 23*3600, "done", "t2", "session-b"),
+                ("done-week", 6*86400, "done", "t2", "session-b"), ("done-old", 8*86400, "done", "t1", sid)):
+            stamp = self.now-age*1000
+            self.external(ident, state=state, started_at=stamp-1000, ended_at=stamp if state=="done" else None,
+                          exit_code=0 if state=="done" else None, hc_terminal=terminal, claude_session=session)
+            self.age(self.artifacts / ident / "events.jsonl", age)
+        self.external("recent-event", started_at=self.now-9*86400000, ended_at=self.now-20000)
+        self.external("recent-start", started_at=self.now-20000, ended_at=self.now-10000)
+        self.age(self.artifacts / "recent-start/events.jsonl", 8*86400)
+        def ids(*args):
+            return [r["id"] for r in self.data("ls", *args)["runs"]]
+        self.assertEqual(ids(), ["live-old", "live-new", "recent-start", "recent-event", "done-new", "done-day"])
+        self.assertEqual(ids("--since", "30m"), ids()[:-1])
+        self.assertEqual(ids("--since", "7d"), ids() + ["done-week"])
+        self.assertEqual(ids("--all"), ids("--since", "7d") + ["done-old"])
+        self.assertEqual(ids("--terminal", "t1"), ["live-old", "live-new", "done-new"])
+        group = self.data("ls", "--all", "--session", "session-b")
+        self.assertEqual([s["session_id"] for s in group["sessions"]], ["session-b"])
+        self.assertEqual([r["id"] for r in group["runs"]], ["done-day", "done-week"])
+        self.assertEqual(ids("--terminal", "t1", "--session", "session-b"), [])
+        self.assertNotEqual(self.cli("ls", "--all", "--since", "7d").returncode, 0)
+
+    def test_missing_partial_and_length_limited_outputs(self):
+        self.external("live", state="running", exit_code=None, ended_at=None)
+        directory = self.artifacts / "live"
+        (directory / "events.jsonl").unlink()
+        (directory / "final.md").unlink()
+        empty = self.data("show", "live")
+        self.assertEqual(empty["state"], "running")
+        self.assertEqual(empty["steps"], 0)
+        for key in ("final_preview", "prompt_preview", "tokens", "resume_cmd", "current", "last_event_at"):
+            self.assertIsNone(empty[key])
+        command = "echo sample\n" + "例" * 420
+        event = dict(type="item.started", item=dict(id="item_0", type="command_execution", command=command))
+        (directory / "events.jsonl").write_text(json.dumps(event) + '\n{"type":')
+        lines = ["line %d\n" % i for i in range(80)]
+        (directory / "stderr.log").write_text("".join(lines))
+        for name in ("final.md", "prompt.md"):
+            (directory / name).write_text("例" * 50000)
+        detail = self.data("show", "live")
+        self.assertEqual(detail["stderr_tail"], "".join(lines[-40:]))
+        self.assertEqual(detail["final_preview"], "例" * (65536 // 3))
+        self.assertEqual(detail["prompt_preview"], detail["final_preview"])
+        self.assertEqual(detail["current"]["text"], command.replace("\n", " ")[:160])
+        self.assertEqual((detail["timeline"][0]["text"], detail["timeline"][0]["status"]),
+                         (command[:300], "running"))
+        self.assertEqual(detail["timeline"][0]["at"], None)
+
+    def test_missing_id_and_human_readable_commands(self):
+        result = self.cli("show", "missing", "--json")
+        self.assertEqual(result.returncode, 3)
+        self.assertIn("missing", result.stderr)
+        self.assertEqual(result.stdout, "")
+        self.external("sample")
+        for command in (("ls",), ("show", "sample", "--events", "1")):
+            text = self.cli(*command)
+            self.assertEqual(text.returncode, 0)
+            self.assertIn("Sample run", text.stdout)
+            self.assertIn("done", text.stdout)
+            self.assertIn("Sample result.", text.stdout)
+
+    def test_large_ls_tail_budget_and_full_show(self):
+        self.external("large")
+        events = self.artifacts / "large/events.jsonl"
+        with events.open("wb") as stream:
+            stream.write(b'{"type":"thread.started","thread_id":"early-id"}\n')
+            stream.write(b'{"type":"item.completed","item":{"id":"first","type":"agent_message","text":"')
+            stream.write(b"x" * 300000 + b'"}}\n')
+            stream.write(b'{"type":"item.completed","item":{"id":"last","type":"agent_message","text":"Last."}}\n')
+        # Observe the actual read region as well as the externally visible fields.
+        parse = runpy.run_path(str(CLI))["parse_log"]
+        actual_open = Path.open
+        reads = []
+        class MeasuredFile:
+            def __enter__(self):
+                return self
+            def __exit__(self, *exc):
+                self.stream.close()
+            def __init__(self, path, *args):
+                self.stream = actual_open(path, *args)
+            def __getattr__(self, name):
+                return getattr(self.stream, name)
+            def read(self, size=-1):
+                start = self.stream.tell()
+                chunk = self.stream.read(size)
+                reads.append((start, len(chunk)))
+                return chunk
+        with patch.object(Path, "open", new=lambda path, *args: MeasuredFile(path, *args)):
+            parse(events, "codex", False)
+        self.assertGreaterEqual(min(pos for pos, _ in reads), events.stat().st_size - 256*1024)
+        self.assertLessEqual(sum(size for _, size in reads), 256*1024)
+        row, = self.data("ls")["runs"]
+        self.assertIsNone(row["steps"])
+        self.assertEqual(row["current"]["text"], "Last.")
+        detail = self.data("show", "large", "--events", "1")
+        self.assertEqual(detail["steps"], 2)
+        self.assertEqual(detail["external_session"], "early-id")
+        self.assertEqual(detail["timeline"][0]["text"], "Last.")
+
+    def test_large_agy_stream_retains_latest_deltas_and_highest_index(self):
+        self.external("agy-large", "agy")
+        path = self.artifacts / "agy-large/events.jsonl"
+        high = dict(event="step_update", step_update=dict(step_index=20, step_type="tool",
+                    tool_name="inspect", state="DONE", tool_info="example"))
+        with path.open("wb") as stream:
+            stream.write(json.dumps({"padding": "x" * 300000}).encode() + b"\n")
+            stream.write(json.dumps(high).encode() + b"\n")
+            stream.write((FIXTURES / "agy.jsonl").read_bytes())
+        row, = self.data("ls")["runs"]
+        detail = self.data("show", "agy-large")
+        for data in (row, detail):
+            self.assertEqual((data["steps"], data["model"], data["state"]), (21, "gemini-sample", "done"))
+            self.assertEqual(data["current"], dict(kind="message", text="Sample result."))
+            self.assertIn("conversation-sample", data["resume_cmd"])
+
+    def test_large_claude_transcript_resolves_trailing_tool_result(self):
+        self.session("registered")
+        path = self.agent("registered", "large", finished=False)
+        log = path.read_bytes().splitlines(keepends=True)
+        use, result = log[2:4]
+        with path.open("wb") as stream:
+            stream.write(log[0])
+            stream.write(json.dumps({"type": "attachment", "data": "x" * 300000}).encode() + b"\n")
+            stream.write(use + log[-1] + result)
+        row, = self.data("ls")["runs"]
+        detail = self.data("show", "claude-large")
+        self.assertIsNone(row["steps"])
+        self.assertEqual(detail["steps"], 2)
+        self.assertEqual(row["current"], dict(kind="tool", text="Read sample.txt"))
+        self.assertEqual(row["current"], detail["current"])
+        self.assertEqual(detail["timeline"][0]["status"], "error")
+        self.assertEqual(detail["started_at"], 1767254400123)
+        if hasattr(path.stat(), "st_birthtime"):
+            self.assertEqual(row["started_at"], int(path.stat().st_birthtime * 1000))
+
+    def test_show_counts_full_log_and_defaults_to_last_200(self):
+        self.external("many")
+        path = self.artifacts / "many/events.jsonl"
+        with path.open("w") as stream:
+            for i in range(207):
+                item = dict(id=str(i), type="agent_message", text="Message %d" % i)
+                print(json.dumps(dict(type="item.completed", item=item)), file=stream)
+        detail = self.data("show", "many")
+        self.assertEqual(detail["steps"], 207)
+        self.assertEqual([s["i"] for s in detail["timeline"]], list(range(7, 207)))
+
+    def timed_large_listing(self, kind):
+        start = time.perf_counter()
+        result = self.invoke([str(CLI), "ls", "--json"])
+        elapsed = time.perf_counter() - start
+        self.assertEqual(result.returncode, 0, result.stderr)
+        rows = json.loads(result.stdout)["runs"]
+        self.assertEqual(len(rows), 20)
+        print("%s ls --json, 20 × 2 MiB: %.1f ms" % (kind, elapsed * 1000), file=sys.stderr, end=" ... ")
+        self.assertLess(elapsed, 0.2)
+        return rows
+
+    def test_performance_20_codex_runs_with_2_mib_each(self):
+        size = 2 * 1024 * 1024
+        data = bytearray()
+        index = 0
+        while len(data) < size - 512:
+            step = dict(id="item_%d" % index, type="command_execution", command="/bin/zsh -lc 'echo sample'",
+                        aggregated_output="Sample output.\n", exit_code=0, status="completed")
+            data.extend(json.dumps(dict(type="item.completed", item=step)).encode() + b"\n")
+            index += 1
+        data.extend(b'{"type":"turn.completed"}'.ljust(size-len(data)-1) + b"\n")
+        self.assertEqual(len(data), size)
+        for n in range(20):
+            ident = "perf-%02d" % n
+            self.external(ident, state="running", exit_code=None, ended_at=None)
+            (self.artifacts / ident / "events.jsonl").write_bytes(data)
+        rows = self.timed_large_listing("codex")
+        self.assertTrue(all(r["state"] == "running" and r["current"]["text"] == "echo sample" for r in rows))
+
+    def test_performance_20_agy_runs_with_2_mib_of_stream_updates_each(self):
+        size = 2 * 1024 * 1024
+        updates = [dict(step_type="tool", tool_name="view_file", tool_info={"parameters": {"Path": "sample"}}),
+                   dict(step_type="agent_response", text_delta="Example ")]
+        for group, update in enumerate(updates):
+            step = dict(conversation_id="conversation-sample", step_index=3, state="ACTIVE", **update)
+            line = json.dumps(dict(event="step_update", step_update=step)).encode() + b"\n"
+            data = (line * (size // len(line)))[:-1].ljust(size - 1) + b"\n"
+            for i in range(10):
+                ident = "agy-%d-%d" % (group, i)
+                self.external(ident, "agy", state="running", exit_code=None, ended_at=None)
+                (self.artifacts / ident / "events.jsonl").write_bytes(data)
+        for row in self.timed_large_listing("agy"):
+            self.assertEqual((row["steps"], row["state"]), (4, "running"))
+            expected = "view_file sample" if row["id"].startswith("agy-0-") else ("Example " * 20)
+            self.assertEqual(row["current"]["text"], expected)
+
+
+class HookTests(RunCase):
+    def payload(self, source="startup"):
+        transcript = self.config / "projects/sample/session-hook.jsonl"
+        return dict(session_id="session-hook", transcript_path=str(transcript),
+                    cwd=str(self.work), source=source)
+
+    def test_hook_silent_registration_parent_fallback_and_repeat(self):
+        data = self.payload()
+        path = self.registry / "sessions/session-hook.json"
+        for source in ("startup", "resume"):
+            data["source"] = source
+            env = {} if source == "startup" else dict(CLAUDE_PID=str(os.getpid()), HC_TERMINAL_ID="t2")
+            result = self.cli("hook", "session-start", stdin=json.dumps(data), env=env)
+            self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "", ""))
+            stored = json.loads(path.read_bytes())
+            self.assertEqual(set(stored), set(data) | {"schema", "subagents_dir", "claude_pid", "claude_lstart",
+                                                      "hc_terminal", "started_at", "updated_at"})
+            self.assertEqual({k: stored[k] for k in data}, data)
+            self.assertEqual(stored["subagents_dir"], str(Path(data["transcript_path"]).with_suffix("") / "subagents"))
+            self.assertEqual((stored["schema"], stored["claude_pid"], stored["claude_lstart"]),
+                             (1, os.getpid(), LSTART))
+            if source == "startup":
+                first = stored["started_at"]
+                self.assertEqual(first, stored["updated_at"])
+                self.assertIsNone(stored["hc_terminal"])
+            else:
+                self.assertEqual(stored["started_at"], first)
+                self.assertGreater(stored["updated_at"], first)
+                self.assertEqual(stored["hc_terminal"], "t2")
+        self.assertEqual(list(path.parent.iterdir()), [path])
+
+    def test_concurrent_hooks_preserve_first_start(self):
+        data = self.payload()
+        def launch(_):
+            return self.cli("hook", "session-start", stdin=json.dumps(data))
+        path = self.registry / "sessions/session-hook.json"
+        with ThreadPoolExecutor(max_workers=5) as pool:
+            futures = [pool.submit(launch, n) for n in range(5)]
+            first = None
+            while not all(f.done() for f in futures):
+                if path.exists():
+                    snapshot = json.loads(path.read_bytes())
+                    if first is None:
+                        first = snapshot["started_at"]
+                    self.assertEqual(snapshot["started_at"], first)
+                time.sleep(0.002)
+            for f in futures:
+                result = f.result()
+                self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "", ""))
+        self.assertEqual(list(path.parent.iterdir()), [path])
+        if first is not None:
+            self.assertEqual(json.loads(path.read_bytes())["started_at"], first)
+
+    def test_hook_invalid_input_or_registry_failure_still_silent_on_stdout(self):
+        bad_id = dict(self.payload(), session_id="../elsewhere")
+        for raw in ("{", "{}", json.dumps(bad_id)):
+            with self.subTest(raw=raw):
+                result = self.cli("hook", "session-start", stdin=raw)
+                self.assertEqual((result.returncode, result.stdout), (0, ""))
+        self.assertFalse(self.registry.exists())
+        self.registry.touch()
+        result = self.cli("hook", "session-start", stdin=json.dumps(self.payload()))
+        self.assertEqual((result.returncode, result.stdout), (0, ""))
+        self.assertTrue(result.stderr.startswith("agent-runs: registry "))

@@ -2,6 +2,7 @@
 # codex-run — 非交互调起 Codex CLI（GPT 系列）执行任务，产物落盘，便于 Claude Code 后台运行后读取。
 # 兼容 macOS 自带 bash 3.2。
 set -o pipefail
+. "$(dirname "$(readlink -f "$0")")/agent-run-registry.sh"
 
 usage() {
   cat <<'EOF'
@@ -23,6 +24,7 @@ usage() {
   --review T    代码审查模式（codex exec review）：T 为基准分支名、uncommitted 或 commit:<SHA>。
                 此模式默认 gpt-6.2-sol / effort high / 只读沙箱；PROMPT 可选，作为附加审查要求
   -o DIR        产物目录（默认 $AGENT_RUNS_DIR 或 ~/.cache/agent-runs 下自动建子目录）
+  -T TITLE      运行标题（最多 60 个字符，默认从审查目标或提示正文提取）
   --no-preamble 不附加“非交互运行”提示
   --dry-run     只打印将执行的命令
   -h            帮助
@@ -41,6 +43,7 @@ NET=1
 WEB=1
 WORKDIR="$PWD"
 OUTDIR=""
+TITLE=""
 RESUME=""
 PROMPT_FILE=""
 PREAMBLE=1
@@ -63,6 +66,8 @@ while [ $# -gt 0 ]; do
     -r) RESUME="$2"; shift 2 ;;
     --review) REVIEW="$2"; shift 2 ;;
     -o) OUTDIR="$2"; shift 2 ;;
+    -T) [ $# -ge 2 ] || { echo "codex-run: -T 缺少标题" >&2; exit 2; }
+        TITLE="$2"; shift 2 ;;
     -f) PROMPT_FILE="$2"; shift 2 ;;
     --no-preamble) PREAMBLE=0; shift ;;
     --dry-run) DRYRUN=1; shift ;;
@@ -100,6 +105,7 @@ if [ -n "$PROMPT_FILE" ]; then
 $FILE_TEXT"; else PROMPT="$FILE_TEXT"; fi
 fi
 [ -n "$PROMPT" ] || [ -n "$REVIEW" ] || { echo "codex-run: 缺少任务提示（命令行或 -f）" >&2; usage >&2; exit 2; }
+PROMPT_BODY="$PROMPT"
 if [ "$PREAMBLE" = 1 ]; then
   PROMPT="$PROMPT
 
@@ -125,6 +131,7 @@ fi
 for img in ${IMAGES[@]+"${IMAGES[@]}"}; do COMMON+=(-i "$img"); done
 
 if [ -n "$REVIEW" ]; then
+  MODE=review
   CMD=(codex exec review "${COMMON[@]}")
   if [ -z "$PROMPT" ]; then
     case "$REVIEW" in
@@ -147,6 +154,7 @@ $PROMPT"
     CMD+=(-- "$PROMPT")
   fi
 elif [ -n "$RESUME" ]; then
+  MODE=resume
   CMD=(codex exec resume)
   if [ "$RESUME" = "last" ]; then CMD+=(--last); fi
   CMD+=("${COMMON[@]}")
@@ -160,6 +168,7 @@ elif [ -n "$RESUME" ]; then
   [ "$RESUME" != "last" ] && CMD+=("$RESUME")
   CMD+=("$PROMPT")
 else
+  MODE=exec
   CMD=(codex exec -C "$WORKDIR" "${COMMON[@]}")
   for d in ${ADD_DIRS[@]+"${ADD_DIRS[@]}"}; do CMD+=(--add-dir "$d"); done
   CMD+=(-- "$PROMPT")
@@ -176,12 +185,13 @@ if [ "$DRYRUN" = 1 ]; then
 fi
 
 echo "codex-run: model=$MODEL effort=$EFFORT sandbox=$SANDBOX workdir=$WORKDIR run_dir=$OUTDIR" >&2
-cd "$WORKDIR" && "${CMD[@]}" < /dev/null > "$OUTDIR/events.jsonl" 2> "$OUTDIR/stderr.log"
+run_agent codex "$MODE" "$SANDBOX" "$REVIEW"
 RC=$?
 
 SESSION="$(jq -r 'select(.thread_id != null) | .thread_id' "$OUTDIR/events.jsonl" 2>/dev/null | head -1)"
 [ -z "$SESSION" ] && [ -n "$RESUME" ] && [ "$RESUME" != "last" ] && SESSION="$RESUME"
 printf '%s\n' "$SESSION" > "$OUTDIR/session.txt"
+registry_finish "$RC" "$SESSION"
 
 echo "== codex-run finished =="
 echo "exit:    $RC"
