@@ -566,7 +566,7 @@ export default class AgentRuns extends View {
     const icon = s.status === "running" ? "◐" : s.status === "error" ? "✗" : s.kind === "other" ? "·" : "✓";
     const tone = s.status === "running" ? t.working : s.status === "error" ? t.blocked : s.kind === "other" ? t.dim : t.done;
     const right = [s.at ? hms(s.at) : null, s.status === "running" ? "进行中" : secs(s.duration_s)].filter(Boolean).join(" · ");
-    const text = lines(stepText(s.kind, s.kind === "other" && s.text === "用户输入" ? "收到任务" : s.text)).slice(0, 6).join("\n");
+    const text = lines(stepText(s.kind, s.text)).slice(0, 6).join("\n");
     return h_flex().id(`ar-s-${s.i}`).px(12).py(2).gap(8).items_start().text_size(12)
       .child(div().w(12).flex_none().text_color(tone).child(icon))
       .child(v_flex().flex_1().min_w(0)

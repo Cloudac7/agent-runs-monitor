@@ -96,7 +96,7 @@ class CliTests(RunCase):
         self.assertEqual((detail["model"], detail["steps"]), ("gemini-sample", 5))
         self.assertEqual(detail["tokens"], dict(input=23, output=8, cached=9, reasoning=3))
         steps = detail["timeline"]
-        self.assertEqual(steps[0]["text"], "用户输入")
+        self.assertEqual(steps[0]["text"], "收到任务")
         self.assertEqual((steps[1]["kind"], steps[1]["text"], steps[1]["status"], steps[1]["duration_s"]),
                          ("tool", "view_file sample.txt", "ok", 0.25))
         self.assertEqual((steps[2]["text"], steps[2]["status"]), ("search example", "error"))
