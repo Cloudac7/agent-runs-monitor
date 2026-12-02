@@ -41,7 +41,14 @@ install() {
   link "$REPO/bin/agent-runs" "$BIN/agent-runs"
   echo "Herdr mod："
   if [ -d "$MODS" ]; then
-    link "$REPO/herdr/agent-runs" "$MODS/agent-runs"
+    # Herdr 不识别软链的 mod 目录，所以复制文件；保存即热重载。
+    [ -L "$MODS/agent-runs" ] && rm "$MODS/agent-runs"
+    mkdir -p "$MODS/agent-runs"
+    for f in mod.json main.js; do
+      cp "$REPO/herdr/agent-runs/$f" "$MODS/agent-runs/$f.agent-runs-tmp.$$"
+      mv -f "$MODS/agent-runs/$f.agent-runs-tmp.$$" "$MODS/agent-runs/$f"
+    done
+    echo "  复制到 $MODS/agent-runs（新 mod 在 Herdr 下次启动时停靠到右侧；也可在命令面板搜“Agent 运行”）"
   else
     echo "  跳过：${MODS} 不存在（没装 Herdr）"
   fi
@@ -64,11 +71,14 @@ uninstall() {
       echo "  恢复 $SCRIPTS/$s"
     fi
   done
-  for p in "$BIN/agent-runs" "$MODS/agent-runs"; do
-    if [ -L "$p" ]; then rm "$p"; echo "  删除软链 $p"; fi
-  done
+  if [ -L "$BIN/agent-runs" ]; then rm "$BIN/agent-runs"; echo "  删除软链 $BIN/agent-runs"; fi
+  if [ -f "$MODS/agent-runs/mod.json" ]; then
+    # 只删本 mod 的文件和 Herdr 为它生成的类型文件，目录里有别的东西就留下。
+    rm -f "$MODS/agent-runs/"{mod.json,main.js,gpui-kit.d.ts,jsconfig.json}
+    rmdir "$MODS/agent-runs" 2>/dev/null && echo "  删除 $MODS/agent-runs"
+  fi
   echo "SessionStart hook："
-  write_settings --arg c "$HOOK_CMD" '.hooks.SessionStart |= ([.[]? | .hooks |= map(select(.command != $c)) | select((.hooks | length) > 0)])'
+  write_settings --arg c "$HOOK_CMD" '.hooks.SessionStart |= ([.[]? | .hooks |= map(select(.command != $c)) | select((.hooks | length) > 0)]) | if .hooks.SessionStart == [] then del(.hooks.SessionStart) else . end'
   echo "  已移除（登记目录 ~/.cache/agent-runs/_registry 保留）"
 }
 

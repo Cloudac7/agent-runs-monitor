@@ -96,7 +96,8 @@ export default class AgentRuns extends View {
     const p = props() ?? {};
     this.pin = p.pin ?? null;
     this.mode = this.pin ? "pin" : p.expanded ? "page" : "dock";
-    this.scope = localStorage.getItem(`${MOD}.scope`) ?? "terminal";
+    // 整页标签打开时焦点在自己身上，没有可跟随的终端：默认看全部。
+    this.scope = this.mode === "page" ? "all" : localStorage.getItem(`${MOD}.scope`) ?? "terminal";
     this.history = false; // true：ls --all
     this.filter = null; // 汇总条上点选的状态桶
     this.term = null; // 跟随的终端地址（聚焦离开终端时保留上一个）
@@ -259,9 +260,9 @@ export default class AgentRuns extends View {
       .on_size_change((size, cx) => { this.size = size; cx.notify(); });
     if (this.mode === "pin") return root.child(this.detailView(t));
     if (this.mode === "page") {
-      return root.child(h_flex().flex_1().min_h(0)
-        .child(v_flex().w(340).flex_none().min_h(0).border_r(1).border_color(t.border).child(this.header(t)).child(this.body(t)))
-        .child(v_flex().flex_1().min_w(0).min_h(0).child(this.sel ? this.detailView(t) : this.hint(t, "选中左侧一项查看详情"))));
+      return root.child(h_flex().flex_1().min_h(0).items_start()
+        .child(v_flex().w(340).h_full().flex_none().min_h(0).border_r(1).border_color(t.border).child(this.header(t)).child(this.body(t)))
+        .child(v_flex().flex_1().h_full().min_w(0).min_h(0).child(this.sel ? this.detailView(t) : this.hint(t, "选中左侧一项查看详情"))));
     }
     const h = this.size?.height ?? 640;
     return root
