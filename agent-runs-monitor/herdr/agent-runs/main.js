@@ -258,8 +258,9 @@ export default class AgentRuns extends View {
         if (sent.includes(key)) continue;
         setShared(`${MOD}.notified`, [...sent.slice(-50), key]);
         notify({
-          title: `${kindOf(r.kind).label} ${stateOf(r.state).label}：${r.title}`,
-          body: r.state_reason ?? undefined,
+          // 标题如"Codex已完成"；正文一行（通知只显示正文第一行）：运行标题 · 原因。
+          title: `${kindOf(r.kind).label}${stateOf(r.state).label}`,
+          body: [r.title, r.state_reason].filter(Boolean).join(" · ") || undefined,
           level: r.state === "done" ? "success" : r.state === "stalled" ? "warning" : "error",
           // mod 命令收不到参数，所以点击时用新标签钉住这一项。
           action: { name: "tab.new", args: { name: r.title || kindOf(r.kind).label, mod: MOD, props: { pin: r.id, tab: true } } },
