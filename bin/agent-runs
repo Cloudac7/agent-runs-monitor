@@ -140,6 +140,9 @@ def claude_tool_input(name, params):
 
 
 class EventLog:
+    failure = None  # codex: why the turn failed
+    result_status = None  # agy: status of the result event
+
     def __init__(self):
         self.steps = {}
         self.current = None
@@ -480,22 +483,29 @@ def idle_state(age, thresholds):
     return "stalled", reason
 
 
-def external_state(record, log, last, event_time, has_final, clock, thresholds, snapshot):
+def ended_state(record, failure, status, has_final, status_known):
+    """Outcome of a run whose wrapper recorded its end."""
     state = record["state"]
     if state == "killed":
         return state, "收到 SIG%s" % record["signal"]
-    if state == "failed" or (state == "done" and record["exit_code"] != 0):
+    if state == "failed" or record["exit_code"] != 0:
         return "failed", "退出码 %s" % record["exit_code"]
-    if state == "done":
-        if record["kind"] == "codex" and log.failure is not None:
-            return "failed", log.failure
-        if record["kind"] == "agy" and log.result_status not in ("SUCCESS", None):
-            return "failed", "结果状态 " + log.result_status
-        if not has_final:
-            return "failed", "没有最终答复"
-        if record["kind"] == "agy" and log.result_status is None and log.complete:
-            return "failed", "缺少运行结果"
-        return "done", None
+    if failure is not None:
+        return "failed", failure
+    if record["kind"] == "agy" and status not in ("SUCCESS", None):
+        return "failed", "结果状态 " + status
+    if not has_final:
+        return "failed", "没有最终答复"
+    if record["kind"] == "agy" and status is None and status_known:
+        return "failed", "缺少运行结果"
+    return "done", None
+
+
+def external_state(record, log, last, event_time, has_final, clock, thresholds, snapshot):
+    if record["state"] != "running":
+        status = log.result_status or record.get("result_status")
+        known = log.complete or "result_status" in record
+        return ended_state(record, log.failure, status, has_final, known)
     if not alive(snapshot, record["wrapper_pid"], record["wrapper_lstart"]):
         return "orphaned", "进程异常退出，未正常结束"
     if record["kind"] == "codex" and log.reconnect:
@@ -523,6 +533,12 @@ def file_preview(path):
         return None
 
 
+def resume_command(kind, workdir, session):
+    if not session:
+        return None
+    return '%s-run -C %s -r %s "..."' % (kind, shlex.quote(workdir), shlex.quote(session))
+
+
 def superseded_run(record, snapshot, limit):
     """An earlier run whose output directory a later run reused: its files now
     belong to the later run, so only the registry record speaks for it."""
@@ -530,15 +546,20 @@ def superseded_run(record, snapshot, limit):
     if state == "running":
         if not alive(snapshot, record["wrapper_pid"], record["wrapper_lstart"]):
             state = "orphaned"
-    elif state == "done" and record["exit_code"] != 0:
-        state = "failed"
+    else:
+        # Records from before final_bytes existed cannot tell; trust the exit code.
+        state, why = ended_state(record, None, record.get("result_status"),
+                                 record.get("final_bytes", 1) > 0, "result_status" in record)
+        if why:
+            reason = why + "；" + reason
     run = dict(id=record["run_id"], kind=record["kind"], title=record["title"], subtype=record["mode"],
                model=record["model"], effort=record.get("effort"), state=state, state_reason=reason,
                session=record.get("claude_session"), terminal=record.get("hc_terminal"),
                background=True, started_at=record["started_at"], ended_at=record["ended_at"],
                last_event_at=record["ended_at"], steps=None, current=None,
                exit_code=record["exit_code"], workdir=record["workdir"], run_dir=record["run_dir"],
-               paths=dict(prompt=None, final=None, stderr=None, events=None), resume_cmd=None)
+               paths=dict(prompt=None, final=None, stderr=None, events=None),
+               resume_cmd=resume_command(record["kind"], record["workdir"], record.get("external_session")))
     if limit is not None:
         run.update(sandbox=record["sandbox"], mode=record["mode"],
                    external_session=record.get("external_session"),
@@ -560,10 +581,7 @@ def external_run(record, snapshot, clock, thresholds, limit):
     state, reason = external_state(record, log, last, event_time, final_stat and final_stat.st_size,
                                    clock, thresholds, snapshot)
     session = record.get("external_session") or log.external_session
-    resume_cmd = None
-    if session:
-        resume_cmd = '%s-run -C %s -r %s "..."' % (
-            kind, shlex.quote(record["workdir"]), shlex.quote(session))
+    resume_cmd = resume_command(kind, record["workdir"], session)
     run = dict(id=record["run_id"], kind=kind, title=record["title"], subtype=record["mode"],
                model=log.model or record["model"], effort=record.get("effort"),
                state=state, state_reason=reason, session=record.get("claude_session"),
@@ -642,7 +660,7 @@ def inventory(clock, thresholds, cutoff=None, terminal=None, sid=None, wanted=No
     external, newest = [], {}
     for path in (root / "runs").glob("*.json"):
         record = read_json(path)
-        key = record["run_dir"]
+        key = os.path.realpath(record["run_dir"])
         if key not in newest or (record["started_at"], record["run_id"]) > newest[key]:
             newest[key] = (record["started_at"], record["run_id"])
         if wanted is not None and path.stem != wanted:
@@ -661,8 +679,14 @@ def inventory(clock, thresholds, cutoff=None, terminal=None, sid=None, wanted=No
             directories.setdefault(directory.resolve(), (directory, None))
     pids = [r["wrapper_pid"] for r in external if r["state"] == "running"]
     snapshot = processes(pids + [s["claude_pid"] for s in sessions.values()])
+    # A wrapper may have recorded its end and exited between the read and ps.
+    for i, record in enumerate(external):
+        if (record["state"] == "running"
+                and not alive(snapshot, record["wrapper_pid"], record["wrapper_lstart"])):
+            external[i] = read_json(root / "runs" / (record["run_id"] + ".json"))
     runs = [external_run(r, snapshot, clock, thresholds, limit)
-            if newest[r["run_dir"]][1] == r["run_id"] else superseded_run(r, snapshot, limit)
+            if newest[os.path.realpath(r["run_dir"])][1] == r["run_id"]
+            else superseded_run(r, snapshot, limit)
             for r in external]
     if wanted is None or wanted.startswith("claude-"):
         for directory, session in directories.values():
