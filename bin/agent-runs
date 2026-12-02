@@ -490,7 +490,8 @@ class ClaudeLog(EventLog):
             if role == "assistant" and tag == "tool_use" and block["name"] == "SubagentHandback":
                 # The subagent's final report is the input of this tool, not a text block.
                 self.last_text = block["input"]["message"]
-                self.add_step(block["id"], "message", self.last_text, "running", at=at)
+                # Timed like model output: from the record before it to the call.
+                self.add_step(block["id"], "message", self.last_text, at=at)
             elif role == "assistant" and tag == "tool_use":
                 name = block["name"]
                 text = (name + " " + claude_tool_input(name, block["input"])).rstrip()
@@ -498,9 +499,9 @@ class ClaudeLog(EventLog):
             elif role == "user" and tag == "tool_result":
                 step = self.steps.get(block["tool_use_id"])
                 if step is not None:
-                    step["status"] = "error" if block.get("is_error") else "ok"
-                    if at is not None and step["at"] is not None:
+                    if step["status"] == "running" and at is not None and step["at"] is not None:
                         step["duration_s"] = max(0, at - step["at"]) / 1000
+                    step["status"] = "error" if block.get("is_error") else "ok"
                     self.current = step
             elif role == "assistant" and tag == "text":
                 self.last_text = block["text"]
