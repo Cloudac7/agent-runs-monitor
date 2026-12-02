@@ -206,7 +206,7 @@ agent-runs hook session-start          # 读 stdin
 
 **agy `events.jsonl`**
 - `init` → external session（`conversation_id`）、model。
-- `step_update.step_update`：按 `step_index` 归并（后来的覆盖前面的）。kind：`step_type` 为 `agent_response` → message；`user_input` → other（text "用户输入"）；有 `tool_name` → tool，text = `tool_name` + 空格 + `tool_info` 的简短摘要（tool_info 若是对象，取其中第一个字符串值或路径类字段）。`state == "DONE"` → ok，含 `ERROR`/`FAIL` → error，其他 → running。`duration_s` 取 `duration_seconds`。`usage` 累加（input_tokens、output_tokens、thinking_tokens→reasoning、cache_read_tokens→cached）。`steps` = 最大 step_index + 1。
+- `step_update.step_update`：按 `step_index` 归并（后来的覆盖前面的）。kind：`step_type` 为 `agent_response` → message；`user_input` → other（text "收到任务"）；有 `tool_name` → tool，text = `tool_name` + 空格 + `tool_info` 的简短摘要（tool_info 若是对象，取其中第一个字符串值或路径类字段）。`state == "DONE"` → ok，含 `ERROR`/`FAIL` → error，其他 → running。`duration_s` 取 `duration_seconds`。`usage` 累加（input_tokens、output_tokens、thinking_tokens→reasoning、cache_read_tokens→cached）。`steps` = 最大 step_index + 1。
 - `result.result.status` 非 `SUCCESS` → failed（进程已结束时）。
 
 **Claude 子代理**（`<subagents_dir>/agent-<agentId>.jsonl` + `.meta.json`）

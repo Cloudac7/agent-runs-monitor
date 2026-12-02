@@ -322,7 +322,7 @@ class AgyLog(EventLog):
                 if text is None:
                     text = (previous["text"] if previous else "") + step.get("text_delta", "")
             elif kind == "user_input":
-                kind, text = "other", "用户输入"
+                kind, text = "other", "收到任务"
             elif step.get("tool_name"):
                 kind = "tool"
                 text = (step["tool_name"] + " " + agy_tool_info(step.get("tool_info", {}))).rstrip()
