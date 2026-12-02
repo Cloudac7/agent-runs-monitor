@@ -11,11 +11,11 @@
 ## 安装 / 卸载
 
 ```sh
-./install.sh             # 软链到 ~/.claude/scripts、~/.local/bin、~/.config/herdr-app/mods，登记 SessionStart hook
+./install.sh             # 软链到 ~/.claude/scripts、~/.local/bin、~/.config/herdr-app/mods，登记 Claude Code hook
 ./install.sh --uninstall # 恢复安装前的包装脚本，去掉软链和 hook
 ```
 
-安装用软链改名替换包装脚本，正在运行的 codex-run / agy-run 不受影响。SessionStart hook 对新开的 Claude 会话生效。
+安装用软链改名替换包装脚本，正在运行的 codex-run / agy-run 不受影响。hook 对新开的 Claude 会话生效：SessionStart 把会话对应到 Herdr 终端，SubagentStart/SubagentStop 让面板在子代理开始和结束时立即刷新。已在运行的会话从 `~/.claude/sessions` 发现，子代理同样会显示，只是要等面板下一次轮询（最多 10 秒）。
 
 ## 测试
 

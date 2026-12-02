@@ -21,6 +21,8 @@ for pid in map(int, pids.split(",")):
         print("%5d %s" % (pid, start))
     elif columns == "lstart=":
         print(start)
+    elif columns == "pid=,command=":
+        print("%5d agent HC_TERMINAL_ID=%s" % (pid, os.environ.get("TEST_PS_TERMINAL", "t9")))
     elif columns == "pgid=":
         print("%5d" % group)
     else:
