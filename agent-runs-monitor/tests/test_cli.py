@@ -384,6 +384,16 @@ class CliTests(RunCase):
         self.assertEqual(ids("--terminal", "t1", "--session", "session-b"), [])
         self.assertNotEqual(self.cli("ls", "--all", "--since", "7d").returncode, 0)
 
+    def test_runs_follow_their_session_to_its_current_terminal(self):
+        self.session("moved", "t5")
+        self.external("from-session", hc_terminal="t1", claude_session="moved")
+        self.external("from-shell", hc_terminal="t1", claude_session=None)
+        self.external("unknown-session", hc_terminal="t1", claude_session="gone")
+        terminals = {r["id"]: r["terminal"] for r in self.data("ls")["runs"]}
+        self.assertEqual(terminals, {"from-session": "t5", "from-shell": "t1", "unknown-session": "t1"})
+        self.assertEqual([r["id"] for r in self.data("ls", "--terminal", "t5")["runs"]], ["from-session"])
+        self.assertEqual(self.data("show", "from-session")["terminal"], "t5")
+
     def test_missing_partial_and_length_limited_outputs(self):
         self.external("live", state="running", exit_code=None, ended_at=None)
         directory = self.artifacts / "live"

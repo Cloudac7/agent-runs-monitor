@@ -759,6 +759,14 @@ def claude_run(meta_path, sid, session, snapshot, clock, thresholds, limit, cuto
     return run
 
 
+def run_terminal(record, sessions):
+    """A run is shown in the terminal its Claude session is in now, like that
+    session's subagents: a session resumed elsewhere (as after Herdr restarts)
+    takes its runs along. Runs started outside Claude keep their own."""
+    session = sessions.get(record.get("claude_session"))
+    return session.get("hc_terminal") if session else record.get("hc_terminal")
+
+
 def inventory(clock, thresholds, cutoff=None, terminal=None, sid=None, wanted=None, limit=None):
     root = registry_root()
     sessions = {}
@@ -775,7 +783,7 @@ def inventory(clock, thresholds, cutoff=None, terminal=None, sid=None, wanted=No
             newest[key] = (record["started_at"], record["run_id"])
         if wanted is not None and path.stem != wanted:
             continue
-        if ((terminal is None or record.get("hc_terminal") == terminal)
+        if ((terminal is None or run_terminal(record, sessions) == terminal)
                 and (sid is None or record.get("claude_session") == sid)):
             external.append(record)
 
@@ -793,10 +801,14 @@ def inventory(clock, thresholds, cutoff=None, terminal=None, sid=None, wanted=No
         if (record["state"] == "running"
                 and not alive(snapshot, record["wrapper_pid"], record["wrapper_lstart"])):
             external[i] = read_json(root / "runs" / (record["run_id"] + ".json"))
-    runs = [external_run(r, snapshot, clock, thresholds, limit)
-            if newest[os.path.realpath(r["run_dir"])][1] == r["run_id"]
-            else superseded_run(r, snapshot, limit)
-            for r in external]
+    runs = []
+    for record in external:
+        if newest[os.path.realpath(record["run_dir"])][1] == record["run_id"]:
+            run = external_run(record, snapshot, clock, thresholds, limit)
+        else:
+            run = superseded_run(record, snapshot, limit)
+        run["terminal"] = run_terminal(record, sessions)
+        runs.append(run)
     if wanted is None or wanted.startswith("claude-"):
         for directory, session in directories.values():
             session_id = session["session_id"] if session else directory.parent.name
