@@ -120,7 +120,7 @@ agent-runs hook ping                   # 读掉 stdin，触碰 _registry/claude.
 ```
 
 - `--since` 缺省 `24h`（支持 `30m`、`24h`、`7d`），按 `max(started_at, last_event_at)` 过滤；**未结束的永远列出**。`--all` 不过滤。
-- `--terminal T`：只列 `hc_terminal == T` 的外部 run，以及 `sessions/*.json` 中 `hc_terminal == T` 的会话的 Claude 子代理。
+- `--terminal T`：只列所在终端为 T 的 run（见下文 `terminal`），Claude 子代理和外部 run 同一口径。
 - 阈值缺省：`--quiet-after 180`、`--stall-after 600`、`--reconnect-stall 180`（秒）。
 - 无 `--json` 时打印人读的表格（宽度随意，供 Claude 主控和人在终端里看）。
 - `show` 的 id 不存在：stderr 报错，退出码 3。
@@ -156,7 +156,9 @@ agent-runs hook ping                   # 读掉 stdin，触碰 _registry/claude.
   "state": "running",
   "state_reason": null,                     // 人读的一句话，如 "12 分钟无新事件"、"Reconnecting... 3/5"、"exit 1"
   "session": "34341b8f-...",                // 所属 Claude 会话，可为 null
-  "terminal": "t2x",                        // 可为 null
+  "terminal": "t2x",                        // 可为 null；跟随会话：有所属会话的取该会话当前的 hc_terminal
+                                            // （会话换了终端，如 Herdr 重启后续接，run 一起跟过去），
+                                            // 没有会话或会话不在登记里的取 run 登记的 hc_terminal
   "background": true,                       // claude：meta.requestShape == "background"；外部 agent 恒 true
   "started_at": 1796204400000,
   "ended_at": null,
