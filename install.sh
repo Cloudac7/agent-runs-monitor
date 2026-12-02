@@ -16,7 +16,7 @@ HOOK_CMD="$BIN/agent-runs hook session-start"
 link() { # link <目标> <软链路径>
   local tmp="$2.agent-runs-tmp.$$"
   ln -s "$1" "$tmp"
-  mv -f "$tmp" "$2"
+  mv -fh "$tmp" "$2"  # -h: 目标是指向目录的软链时替换它，而不是移进目录
   echo "  $2 -> $1"
 }
 
