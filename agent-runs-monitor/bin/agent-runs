@@ -17,6 +17,7 @@ import time
 
 TAIL_LIMIT = 256 * 1024
 PREVIEW_LIMIT = 64 * 1024
+HEAD_LIMIT = 64 * 1024  # first event of a log, for its session id
 FINISHED = {"done", "failed", "killed", "orphaned"}
 DEFAULT_THRESHOLDS = {"quiet_after": 180, "stall_after": 600, "reconnect_stall": 180}
 
@@ -454,6 +455,17 @@ def parse_log(path, kind, full):
             log.complete = False
             log.current = dict(i=len(log.steps), kind="error", text="事件解析失败：%r" % exc,
                                status="error", duration_s=None, at=None, detail=None)
+        if not log.complete and log.external_session is None and kind != "claude":
+            # The session id comes in the first event, which a tail read misses.
+            stream.seek(0)
+            head = {"codex": CodexLog, "agy": AgyLog}[kind]()
+            try:
+                event = json_event(stream.readline(HEAD_LIMIT))
+                if event is not None:
+                    head.feed(event)
+            except (KeyError, TypeError, AttributeError, ValueError):
+                pass
+            log.external_session = head.external_session
     if full and kind == "agy":
         log.total_usage()
     return log, stat
@@ -481,7 +493,7 @@ def external_state(record, log, last, event_time, has_final, clock, thresholds, 
             return "failed", "结果状态 " + log.result_status
         if not has_final:
             return "failed", "没有最终答复"
-        if record["kind"] == "agy" and log.result_status is None:
+        if record["kind"] == "agy" and log.result_status is None and log.complete:
             return "failed", "缺少运行结果"
         return "done", None
     if not alive(snapshot, record["wrapper_pid"], record["wrapper_lstart"]):
@@ -509,6 +521,30 @@ def file_preview(path):
             return stream.read(PREVIEW_LIMIT).decode("utf-8", errors="ignore")
     except FileNotFoundError:
         return None
+
+
+def superseded_run(record, snapshot, limit):
+    """An earlier run whose output directory a later run reused: its files now
+    belong to the later run, so only the registry record speaks for it."""
+    state, reason = record["state"], "运行目录已被后续运行复用"
+    if state == "running":
+        if not alive(snapshot, record["wrapper_pid"], record["wrapper_lstart"]):
+            state = "orphaned"
+    elif state == "done" and record["exit_code"] != 0:
+        state = "failed"
+    run = dict(id=record["run_id"], kind=record["kind"], title=record["title"], subtype=record["mode"],
+               model=record["model"], effort=record.get("effort"), state=state, state_reason=reason,
+               session=record.get("claude_session"), terminal=record.get("hc_terminal"),
+               background=True, started_at=record["started_at"], ended_at=record["ended_at"],
+               last_event_at=record["ended_at"], steps=None, current=None,
+               exit_code=record["exit_code"], workdir=record["workdir"], run_dir=record["run_dir"],
+               paths=dict(prompt=None, final=None, stderr=None, events=None), resume_cmd=None)
+    if limit is not None:
+        run.update(sandbox=record["sandbox"], mode=record["mode"],
+                   external_session=record.get("external_session"),
+                   review_target=record["review_target"], resume_of=record["resume_of"],
+                   tokens=None, timeline=[], stderr_tail="", final_preview=None, prompt_preview=None)
+    return run
 
 
 def external_run(record, snapshot, clock, thresholds, limit):
@@ -603,11 +639,14 @@ def inventory(clock, thresholds, cutoff=None, terminal=None, sid=None, wanted=No
     for path in (root / "sessions").glob("*.json"):
         record = read_json(path)
         sessions[record["session_id"]] = record
-    external = []
+    external, newest = [], {}
     for path in (root / "runs").glob("*.json"):
+        record = read_json(path)
+        key = record["run_dir"]
+        if key not in newest or (record["started_at"], record["run_id"]) > newest[key]:
+            newest[key] = (record["started_at"], record["run_id"])
         if wanted is not None and path.stem != wanted:
             continue
-        record = read_json(path)
         if ((terminal is None or record.get("hc_terminal") == terminal)
                 and (sid is None or record.get("claude_session") == sid)):
             external.append(record)
@@ -622,7 +661,9 @@ def inventory(clock, thresholds, cutoff=None, terminal=None, sid=None, wanted=No
             directories.setdefault(directory.resolve(), (directory, None))
     pids = [r["wrapper_pid"] for r in external if r["state"] == "running"]
     snapshot = processes(pids + [s["claude_pid"] for s in sessions.values()])
-    runs = [external_run(r, snapshot, clock, thresholds, limit) for r in external]
+    runs = [external_run(r, snapshot, clock, thresholds, limit)
+            if newest[r["run_dir"]][1] == r["run_id"] else superseded_run(r, snapshot, limit)
+            for r in external]
     if wanted is None or wanted.startswith("claude-"):
         for directory, session in directories.values():
             session_id = session["session_id"] if session else directory.parent.name
