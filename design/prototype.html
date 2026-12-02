@@ -1,0 +1,218 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>Agent 运行 · 设计稿 v1</title>
+<style>
+  :root {
+    --bg:#111214; --chrome:#17181b; --surface:#1d1f23; --raised:#24262b; --hover:#2a2d33;
+    --border:#2e3137; --fg:#e8e8ea; --muted:#a3a6ad; --dim:#6f737b;
+    --working:#e0a33a; --done:#6fae6b; --blocked:#e0605c; --idle:#7d8590; --accent:#6aa5ff;
+    --claude:#d97757; --codex:#e8e8ea; --gemini:#7aa2f7;
+  }
+  * { box-sizing:border-box; }
+  body { margin:0; background:#0b0c0d; color:var(--fg); font:13px/1.45 -apple-system,"PingFang SC",system-ui,sans-serif; padding:24px; }
+  h1 { font-size:16px; margin:0 0 4px; } h2 { font-size:13px; color:var(--muted); font-weight:500; margin:28px 0 8px; }
+  p.note { color:var(--muted); margin:0 0 16px; max-width:900px; }
+  .row { display:flex; gap:24px; align-items:flex-start; flex-wrap:wrap; }
+  .mono { font-family:"SF Mono",Menlo,monospace; font-size:12px; }
+  /* window frame */
+  .win { background:var(--bg); border:1px solid var(--border); border-radius:10px; overflow:hidden; display:flex; height:640px; }
+  .term { flex:1; min-width:420px; padding:12px 14px; color:var(--muted); background:var(--bg); }
+  .term .line { white-space:pre; }
+  .panel { width:380px; background:var(--chrome); border-left:1px solid var(--border); display:flex; flex-direction:column; }
+  .ph { display:flex; align-items:center; gap:8px; padding:10px 12px 8px; }
+  .ph .t { font-weight:600; flex:1; }
+  .seg { display:flex; background:var(--surface); border-radius:6px; padding:2px; }
+  .seg span { padding:2px 8px; border-radius:4px; color:var(--muted); font-size:12px; cursor:pointer; }
+  .seg span.on { background:var(--raised); color:var(--fg); }
+  .ib { color:var(--muted); cursor:pointer; padding:2px 4px; border-radius:4px; }
+  .ib:hover { background:var(--hover); color:var(--fg); }
+  .sum { display:flex; gap:12px; padding:0 12px 8px; font-size:12px; color:var(--muted); border-bottom:1px solid var(--border); }
+  .sum b { font-weight:600; }
+  .list { overflow:auto; flex:1 1 52%; }
+  .grp { display:flex; align-items:center; gap:6px; padding:8px 12px 4px; color:var(--dim); font-size:11.5px; }
+  .grp .name { color:var(--muted); }
+  .grp .jump { margin-left:auto; color:var(--dim); cursor:pointer; }
+  .grp .jump:hover { color:var(--accent); }
+  .item { padding:6px 12px 7px 12px; border-left:2px solid transparent; cursor:pointer; }
+  .item:hover { background:var(--hover); }
+  .item.sel { background:var(--raised); border-left-color:var(--accent); }
+  .l1 { display:flex; align-items:center; gap:6px; }
+  .dot { width:8px; height:8px; border-radius:50%; flex:none; }
+  .s-running .dot { background:var(--working); box-shadow:0 0 0 3px #e0a33a22; }
+  .s-reconnecting .dot, .s-quiet .dot { background:var(--working); opacity:.55; }
+  .s-stalled .dot { background:var(--blocked); }
+  .s-done .dot { background:var(--done); }
+  .s-failed .dot, .s-orphaned .dot { background:var(--blocked); }
+  .s-killed .dot { background:var(--idle); }
+  .kind { font-size:10.5px; padding:0 5px; border-radius:3px; border:1px solid var(--border); flex:none; }
+  .k-claude { color:var(--claude); } .k-codex { color:var(--codex); } .k-gemini { color:var(--gemini); }
+  .title { flex:1; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  .el { color:var(--muted); font-size:12px; font-variant-numeric:tabular-nums; flex:none; }
+  .l2 { display:flex; gap:6px; padding-left:14px; margin-top:2px; color:var(--dim); font-size:12px; }
+  .l2 .cur { flex:1; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  .l2 .fresh { flex:none; font-variant-numeric:tabular-nums; }
+  .warn { color:var(--working); } .bad { color:var(--blocked); } .ok { color:var(--done); }
+  .more { padding:6px 12px; color:var(--dim); font-size:12px; cursor:pointer; }
+  .split { height:5px; border-top:1px solid var(--border); cursor:row-resize; }
+  .det { flex:1 1 48%; display:flex; flex-direction:column; min-height:0; }
+  .dh { padding:8px 12px 6px; }
+  .dh .l1 .title { font-weight:600; }
+  .meta { color:var(--dim); font-size:11.5px; margin-top:3px; }
+  .tabs { display:flex; gap:2px; padding:0 8px; border-bottom:1px solid var(--border); }
+  .tabs span { padding:5px 8px; color:var(--muted); font-size:12px; cursor:pointer; border-bottom:2px solid transparent; }
+  .tabs span.on { color:var(--fg); border-bottom-color:var(--accent); }
+  .tl { flex:1; overflow:auto; padding:6px 0; }
+  .st { display:flex; gap:8px; padding:3px 12px; font-size:12px; }
+  .st .ic { width:12px; flex:none; text-align:center; }
+  .st .tx { flex:1; white-space:pre-wrap; word-break:break-all; }
+  .st .du { color:var(--dim); flex:none; font-variant-numeric:tabular-nums; }
+  .st.cmd .tx { font-family:"SF Mono",Menlo,monospace; font-size:11.5px; }
+  .st .dt { display:block; color:var(--dim); }
+  .acts { display:flex; gap:6px; padding:8px 12px; border-top:1px solid var(--border); flex-wrap:wrap; }
+  .btn { background:var(--surface); border:1px solid var(--border); color:var(--fg); border-radius:5px; padding:3px 8px; font-size:12px; cursor:pointer; }
+  .btn:hover { background:var(--hover); }
+  .legend { display:grid; grid-template-columns:repeat(4, minmax(190px,1fr)); gap:6px 18px; max-width:900px; }
+  .legend div { display:flex; gap:8px; align-items:center; }
+  /* full tab */
+  .full { display:flex; height:520px; background:var(--chrome); border:1px solid var(--border); border-radius:10px; overflow:hidden; }
+  .full .left { width:330px; border-right:1px solid var(--border); display:flex; flex-direction:column; }
+  .full .right { flex:1; display:flex; flex-direction:column; min-width:0; }
+  .md { padding:12px 18px; overflow:auto; color:var(--fg); }
+  .md h3 { font-size:14px; margin:4px 0 8px; } .md li { margin:3px 0; }
+  .empty { padding:28px 16px; color:var(--muted); text-align:center; }
+  .empty .h { color:var(--fg); margin-bottom:4px; }
+  .small { width:380px; height:200px; }
+</style>
+</head>
+<body>
+<h1>Agent 运行 · Herdr 右侧面板 · 设计稿 v1</h1>
+<p class="note">静态原型，只用于确定结构、交互和文案。真实面板用 Herdr 的 gpui-kit 原生绘制，颜色取 Herdr 主题（working / done / blocked / idle）。数据来自 <span class="mono">agent-runs ls/show --json</span>（见 docs/SPEC.md）。</p>
+
+<h2>A. 停靠形态：左边是 Claude Code 终端，右边是面板（默认跟随聚焦终端）</h2>
+<div class="win">
+  <div class="term mono">
+    <div class="line">⏺ 派活给 Codex（后端）与 Gemini（方案），我同时写前端。</div>
+    <div class="line">  ⎿ Bash(codex-run … -T "后端：agent-runs CLI") running in background</div>
+    <div class="line">  ⎿ Bash(agy-run --mode plan … -T "方案：监控界面") running in background</div>
+    <div class="line">⏺ Explore(找 hooks 配置) …</div>
+  </div>
+  <div class="panel">
+    <div class="ph">
+      <span class="t">Agent 运行</span>
+      <div class="seg"><span class="on" title="只看当前聚焦终端里的 Claude 会话派出的 agent">本终端</span><span title="所有 Claude 会话">全部</span></div>
+      <span class="ib" title="展开为整页标签">⤢</span>
+    </div>
+    <div class="sum"><span><b class="warn">2</b> 运行中</span><span><b class="bad">1</b> 疑似卡住</span><span><b class="ok">1</b> 已完成</span><span><b class="bad">1</b> 失败</span></div>
+    <div class="list">
+      <div class="grp"><span class="name">my-project</span><span>· t2x · 会话 34341b8f</span><span class="jump" title="聚焦这个 Claude 终端">跳转 ↗</span></div>
+      <div class="item s-running sel">
+        <div class="l1"><span class="dot"></span><span class="kind k-gemini">Gemini</span><span class="title">方案：监控界面</span><span class="el">8:12</span></div>
+        <div class="l2"><span class="cur">步骤 14 · read_file herdr.d.ts</span><span class="fresh">20 秒前</span></div>
+      </div>
+      <div class="item s-running">
+        <div class="l1"><span class="dot"></span><span class="kind k-codex">Codex</span><span class="title">后端：agent-runs CLI</span><span class="el">23:05</span></div>
+        <div class="l2"><span class="cur mono">$ python3 -m unittest discover -s tests</span><span class="fresh">5 秒前</span></div>
+      </div>
+      <div class="item s-stalled">
+        <div class="l1"><span class="dot"></span><span class="kind k-codex">Codex</span><span class="title">审查 main</span><span class="el">31:40</span></div>
+        <div class="l2"><span class="cur bad">疑似卡住 · 12 分钟无新事件</span><span class="fresh">12 分前</span></div>
+      </div>
+      <div class="item s-done">
+        <div class="l1"><span class="dot"></span><span class="kind k-claude">Claude</span><span class="title">Explore · 找 hooks 配置</span><span class="el">1:03</span></div>
+        <div class="l2"><span class="cur">已完成 · 11 步</span><span class="fresh">3 分前</span></div>
+      </div>
+      <div class="item s-failed">
+        <div class="l1"><span class="dot"></span><span class="kind k-codex">Codex</span><span class="title">修复 decode 回归</span><span class="el">6:48</span></div>
+        <div class="l2"><span class="cur bad">失败 · exit 1</span><span class="fresh">9 分前</span></div>
+      </div>
+      <div class="more">更早 6 项 ▸</div>
+    </div>
+    <div class="split" title="拖动调整上下比例"></div>
+    <div class="det">
+      <div class="dh">
+        <div class="l1 s-running"><span class="dot"></span><span class="kind k-gemini">Gemini</span><span class="title">方案：监控界面</span><span class="ib" title="在浮窗中打开">⧉</span></div>
+        <div class="meta">gemini-4-neon-xhigh · plan · 运行 8:12 · 14 步 · 31k tokens</div>
+      </div>
+      <div class="tabs"><span class="on">动态</span><span>简报</span><span>结果</span><span>stderr</span></div>
+      <div class="tl">
+        <div class="st"><span class="ic warn">◐</span><span class="tx">read_file herdr.d.ts</span><span class="du">进行中</span></div>
+        <div class="st"><span class="ic ok">✓</span><span class="tx">read_file mods/agents/main.js</span><span class="du">0.4s</span></div>
+        <div class="st"><span class="ic ok">✓</span><span class="tx">回复 · 先对比两个宿主的能力边界，再决定数据层……</span><span class="du">15.1s</span></div>
+        <div class="st"><span class="ic ok">✓</span><span class="tx">read_file brief.md</span><span class="du">0.2s</span></div>
+        <div class="st"><span class="ic" style="color:var(--dim)">·</span><span class="tx" style="color:var(--dim)">用户输入</span><span class="du"></span></div>
+      </div>
+      <div class="acts"><span class="btn">打开目录</span><span class="btn">复制路径</span><span class="btn">复制续接命令</span></div>
+    </div>
+  </div>
+</div>
+
+<h2>B. 详情的另外几页（以失败的 Codex 为例）</h2>
+<div class="row">
+  <div class="panel" style="height:300px;border:1px solid var(--border);border-radius:10px;">
+    <div class="dh">
+      <div class="l1 s-failed"><span class="dot"></span><span class="kind k-codex">Codex</span><span class="title">修复 decode 回归</span></div>
+      <div class="meta">gpt-6.2-astra · max · workspace-write · 运行 6:48 · exit 1</div>
+    </div>
+    <div class="tabs"><span>动态</span><span>简报</span><span>结果</span><span class="on">stderr</span></div>
+    <div class="tl mono" style="padding:8px 12px;color:var(--muted);white-space:pre-wrap">codex-run: model=gpt-6.2-astra effort=max sandbox=workspace-write …
+ERROR: unexpected status 502 Bad Gateway
+Reconnecting... 5/5</div>
+  </div>
+  <div class="panel" style="height:300px;border:1px solid var(--border);border-radius:10px;">
+    <div class="dh">
+      <div class="l1 s-done"><span class="dot"></span><span class="kind k-claude">Claude</span><span class="title">Explore · 找 hooks 配置</span></div>
+      <div class="meta">claude-haiku-5-5 · 后台 · 运行 1:03 · 11 步 · 18k tokens</div>
+    </div>
+    <div class="tabs"><span>动态</span><span>简报</span><span class="on">结果</span><span>stderr</span></div>
+    <div class="md"><h3>结论</h3><ul><li>SessionStart hook 在 ~/.claude/settings.json …</li><li>…</li></ul></div>
+  </div>
+  <div class="panel small" style="border:1px solid var(--border);border-radius:10px;">
+    <div class="ph"><span class="t">Agent 运行</span><div class="seg"><span class="on">本终端</span><span>全部</span></div></div>
+    <div class="empty"><div class="h">这个终端还没有派出 agent</div>Claude 调用子代理、codex-run 或 agy-run 后会出现在这里。<br>切到「全部」可看其他会话。</div>
+  </div>
+</div>
+
+<h2>C. 整页标签（点 ⤢）：左列表，右详情，适合读长方案和审查报告</h2>
+<div class="full">
+  <div class="left">
+    <div class="ph"><span class="t">Agent 运行</span><div class="seg"><span>本终端</span><span class="on">全部</span></div><span class="ib" title="收回侧栏">⤡</span></div>
+    <div class="sum"><span><b class="warn">2</b> 运行中</span><span><b class="ok">4</b> 已完成</span></div>
+    <div class="list">
+      <div class="grp"><span class="name">my-project</span><span>· t2x</span></div>
+      <div class="item s-running"><div class="l1"><span class="dot"></span><span class="kind k-codex">Codex</span><span class="title">后端：agent-runs CLI</span><span class="el">23:05</span></div></div>
+      <div class="item s-done sel"><div class="l1"><span class="dot"></span><span class="kind k-gemini">Gemini</span><span class="title">方案：监控界面</span><span class="el">9:12</span></div></div>
+      <div class="grp"><span class="name">md-init</span><span>· t31</span></div>
+      <div class="item s-running"><div class="l1"><span class="dot"></span><span class="kind k-claude">Claude</span><span class="title">general-purpose · 跑 LAMMPS 预检</span><span class="el">4:40</span></div></div>
+      <div class="grp"><span class="name">未关联终端的会话</span></div>
+      <div class="item s-orphaned"><div class="l1"><span class="dot"></span><span class="kind k-claude">Claude</span><span class="title">实现分层能量已知库验收</span><span class="el">—</span></div>
+        <div class="l2"><span class="cur bad">异常中断 · 会话已结束，子代理未完成</span></div></div>
+    </div>
+  </div>
+  <div class="right">
+    <div class="dh"><div class="l1 s-done"><span class="dot"></span><span class="kind k-gemini">Gemini</span><span class="title">方案：监控界面</span></div>
+      <div class="meta">gemini-4-neon-xhigh · plan · 运行 9:12 · 47 步 · 已完成</div></div>
+    <div class="tabs"><span>动态</span><span>简报</span><span class="on">结果</span><span>stderr</span></div>
+    <div class="md"><h3>子代理 / 外部 Agent 工作情况查看界面架构方案</h3><p>1. 需求拆解：用户真正要看到什么……</p><p>2. 宿主选择……</p></div>
+    <div class="acts"><span class="btn">打开目录</span><span class="btn">复制路径</span><span class="btn">复制续接命令</span><span class="btn">跳转主控 ↗</span></div>
+  </div>
+</div>
+
+<h2>D. 状态与文案</h2>
+<div class="legend">
+  <div class="s-running"><span class="dot"></span>运行中 — 3 分钟内有新事件</div>
+  <div class="s-reconnecting"><span class="dot"></span>重连中 — Reconnecting n/5</div>
+  <div class="s-quiet"><span class="dot"></span>静默 — 3–10 分钟无新事件</div>
+  <div class="s-stalled"><span class="dot"></span>疑似卡住 — 超过 10 分钟无事件，或重连超过 3 分钟</div>
+  <div class="s-done"><span class="dot"></span>已完成</div>
+  <div class="s-failed"><span class="dot"></span>失败 — exit ≠ 0 / 无最终答复</div>
+  <div class="s-killed"><span class="dot"></span>已停止 — 收到 SIGTERM 等</div>
+  <div class="s-orphaned"><span class="dot"></span>异常中断 — 进程不在了，但没登记结束</div>
+</div>
+<p class="note" style="margin-top:14px">
+通知：转为已完成、失败、已停止、异常中断，或进入疑似卡住时弹 toast，点 toast 打开面板并选中该项。Dock 角标显示当前疑似卡住的数量。<br>
+交互：单击行选中并在下方显示详情；点组标题的「跳转 ↗」聚焦该 Claude 终端；⧉ 把详情钉成浮窗；⤢ 展开整页。时长列运行中按秒走，结束后定格。
+</p>
+</body>
+</html>
