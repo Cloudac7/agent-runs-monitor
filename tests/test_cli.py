@@ -163,6 +163,40 @@ class CliTests(RunCase):
         self.assertIsNone(runs["broken"]["steps"])
         self.assertNotEqual(runs["fine"]["current"]["kind"], "error")
 
+    def test_reused_output_directory_belongs_to_the_latest_run(self):
+        first = self.external("first", started_at=self.now - 5000, ended_at=self.now - 4000)
+        self.put("runs", "retry", dict(first, run_id="retry", started_at=self.now - 3000,
+                                       state="failed", exit_code=1))
+        runs = {r["id"]: r for r in self.data("ls")["runs"]}
+        self.assertEqual((runs["retry"]["state"], runs["retry"]["state_reason"]), ("failed", "退出码 1"))
+        self.assertEqual((runs["first"]["state"], runs["first"]["state_reason"]),
+                         ("done", "运行目录已被后续运行复用"))
+        self.assertIsNone(runs["first"]["paths"]["final"])
+        detail = self.data("show", "first")
+        self.assertEqual((detail["timeline"], detail["final_preview"]), ([], None))
+
+    def test_long_logs_keep_session_id_and_agy_result(self):
+        for kind, fixture in (("codex", "codex.jsonl"), ("agy", "agy.jsonl")):
+            record = self.external(kind + "-long", kind=kind, fixture=fixture,
+                                   state="running", ended_at=None, exit_code=None)
+            events = Path(record["run_dir"]) / "events.jsonl"
+            session = self.data("show", kind + "-long")["external_session"]
+            self.assertIsNotNone(session)
+            lines = events.read_text().splitlines(True)
+            filler = json.dumps(dict(type="noise", text="x" * 1000)) + "\n"
+            events.write_text(lines[0] + filler * 300 + "".join(lines[1:]))
+            run, = [r for r in self.data("ls")["runs"] if r["id"] == kind + "-long"]
+            self.assertIn(shlex.quote(session), run["resume_cmd"])
+        record = self.external("agy-big", kind="agy", fixture="agy.jsonl")
+        events = Path(record["run_dir"]) / "events.jsonl"
+        lines = events.read_text().splitlines(True)
+        result = json.loads(lines[-1])
+        self.assertEqual(result["event"], "result")
+        result["result"]["response"] = "y" * 300_000
+        events.write_text("".join(lines[:-1]) + json.dumps(result) + "\n")
+        run, = [r for r in self.data("ls")["runs"] if r["id"] == "agy-big"]
+        self.assertEqual(run["state"], "done")
+
     def test_external_states_liveness_mtime_and_one_ps_call(self):
         states = {}
         for ident, age in (("active", 0), ("quiet", 240), ("stale", 660),

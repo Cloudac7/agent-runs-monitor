@@ -31,9 +31,17 @@ install() {
   mkdir -p "$BACKUP" "$BIN" "$HOME/.cache/agent-runs/_registry/runs" "$HOME/.cache/agent-runs/_registry/sessions"
   echo "包装脚本："
   for s in codex-run agy-run; do
-    if [ -f "$SCRIPTS/$s" ] && [ ! -L "$SCRIPTS/$s" ]; then
-      cp -p "$SCRIPTS/$s" "$BACKUP/$s"
-      echo "  备份 $SCRIPTS/$s -> $BACKUP/$s"
+    # 第一次安装时记下原状：普通文件（复制一份）、软链（记目标）或不存在。
+    if [ ! -e "$BACKUP/$s" ] && [ ! -e "$BACKUP/$s.link" ] && [ ! -e "$BACKUP/$s.absent" ]; then
+      if [ -L "$SCRIPTS/$s" ]; then
+        readlink "$SCRIPTS/$s" > "$BACKUP/$s.link"
+        echo "  记下原软链 $SCRIPTS/$s -> $(cat "$BACKUP/$s.link")"
+      elif [ -f "$SCRIPTS/$s" ]; then
+        cp -p "$SCRIPTS/$s" "$BACKUP/$s"
+        echo "  备份 $SCRIPTS/$s -> $BACKUP/$s"
+      else
+        touch "$BACKUP/$s.absent"
+      fi
     fi
     link "$REPO/scripts/$s" "$SCRIPTS/$s"
   done
@@ -53,6 +61,10 @@ install() {
     echo "  跳过：${MODS} 不存在（没装 Herdr）"
   fi
   echo "SessionStart hook："
+  if [ ! -f "$SETTINGS" ]; then
+    echo '{}' > "$SETTINGS"
+    chmod 600 "$SETTINGS"
+  fi
   if jq -e --arg c "$HOOK_CMD" '[.hooks.SessionStart[]?.hooks[]?.command] | index($c)' "$SETTINGS" > /dev/null; then
     echo "  已登记"
   else
@@ -65,20 +77,31 @@ install() {
 uninstall() {
   echo "包装脚本："
   for s in codex-run agy-run; do
-    if [ -L "$SCRIPTS/$s" ] && [ -f "$BACKUP/$s" ]; then
+    # 只动本仓库装上的软链，按安装前的原状恢复。
+    [ "$(readlink "$SCRIPTS/$s" 2>/dev/null)" = "$REPO/scripts/$s" ] || continue
+    if [ -f "$BACKUP/$s" ]; then
       cp -p "$BACKUP/$s" "$SCRIPTS/$s.agent-runs-tmp.$$"
       mv -f "$SCRIPTS/$s.agent-runs-tmp.$$" "$SCRIPTS/$s"
       echo "  恢复 $SCRIPTS/$s"
+    elif [ -f "$BACKUP/$s.link" ]; then
+      link "$(cat "$BACKUP/$s.link")" "$SCRIPTS/$s"
+    elif [ -f "$BACKUP/$s.absent" ]; then
+      rm "$SCRIPTS/$s"
+      echo "  删除软链 ${SCRIPTS}/${s}（安装前不存在）"
     fi
+    rm -f "$BACKUP/$s" "$BACKUP/$s.link" "$BACKUP/$s.absent"
   done
   if [ -L "$BIN/agent-runs" ]; then rm "$BIN/agent-runs"; echo "  删除软链 $BIN/agent-runs"; fi
-  if [ -f "$MODS/agent-runs/mod.json" ]; then
+  if [ -L "$MODS/agent-runs" ]; then
+    rm "$MODS/agent-runs"
+    echo "  删除软链 $MODS/agent-runs"
+  elif [ -f "$MODS/agent-runs/mod.json" ]; then
     # 只删本 mod 的文件和 Herdr 为它生成的类型文件，目录里有别的东西就留下。
     rm -f "$MODS/agent-runs/"{mod.json,main.js,gpui-kit.d.ts,jsconfig.json}
     rmdir "$MODS/agent-runs" 2>/dev/null && echo "  删除 $MODS/agent-runs"
   fi
   echo "SessionStart hook："
-  write_settings --arg c "$HOOK_CMD" '.hooks.SessionStart |= ([.[]? | .hooks |= map(select(.command != $c)) | select((.hooks | length) > 0)]) | if .hooks.SessionStart == [] then del(.hooks.SessionStart) else . end'
+  [ -f "$SETTINGS" ] && write_settings --arg c "$HOOK_CMD" '.hooks.SessionStart |= ([.[]? | .hooks |= map(select(.command != $c)) | select((.hooks | length) > 0)]) | if .hooks.SessionStart == [] then del(.hooks.SessionStart) else . end | if .hooks == {} then del(.hooks) else . end'
   echo "  已移除（登记目录 ~/.cache/agent-runs/_registry 保留）"
 }
 

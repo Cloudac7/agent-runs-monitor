@@ -249,11 +249,11 @@ Claude 子代理：
 ## 3. Herdr 面板（`herdr/agent-runs/`）
 
 - 只调用 CLI：`exec(<home>/.local/bin/agent-runs, ["ls","--json", ...])`、`show`。不直接解析事件文件。
-- 刷新：有未结束的 run 时每 2.5 s 一次 `ls`；全部结束时 10 s；另 `watchFolder(_registry)` 触发即刷。窗口不可见时暂停。所有 IO 在 `cx.spawn` 里，`render` 只读内存状态；`checking()` 时不启动任何 IO。
+- 刷新：有未结束的 run 时每 2.5 s 一次 `ls`；全部结束时 10 s；另 `watchFolder(_registry)` 触发即刷（runs 与 sessions 都在其下）；刷新进行中再有请求则结束后补一次。窗口不可见时定时和监听都暂停。所有 IO 在 `cx.spawn` 里，`render` 只读内存状态；`checking()` 时不启动任何 IO。
 - 范围：默认"本终端"——聚焦终端的 `HC` 地址（`focused().terminal`）；聚焦不在终端上时保留上一个。可切"全部"。
 - 列表：顶部状态汇总；按会话分组；未结束的在前；已结束的折叠为"更早 (n)"。
 - 详情：动态（时间线）/ 简报 / 结果 / stderr 四页；动作：跳转主控终端、打开目录、复制路径、复制续接命令；可展开成整页标签。
-- 通知：某 run 从未结束变为 done/failed/killed/orphaned，或进入 stalled，弹 `notify()`；Dock 角标显示当前处于 stalled 的数量（恢复或结束后自动消失）；失败类只用 toast 提示。
+- 通知：面板看到某 run 从未结束变为 done/failed/orphaned，或进入 stalled，弹 `notify()`。不通知：前台 Claude 子代理（主控本来就在等它）、killed（主动停止的）、30 s 内就结束的。首次加载不补发历史通知；多个面板副本之间同一事件只发一次；同一 run 恢复后再次卡住会再提醒。点通知在新标签里钉住该 run。Dock 角标显示当前处于 stalled 的数量（恢复或结束后自动消失）；失败类只用 toast 提示。
 
 ## 4. 验收（P1）
 

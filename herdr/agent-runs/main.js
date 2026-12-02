@@ -4,7 +4,7 @@
 
 import { View, div } from "gpui-kit";
 import { h_flex, v_flex, TextView } from "gpui-base";
-import { checking, closeOverlay, exec, focused, home, nextCommand, notify, openOverlay, props, run, setBadge, setShared, settings, shared, theme, watchFolder, window } from "herdr";
+import { checking, closeOverlay, exec, focused, home, notify, openOverlay, props, run, setBadge, setShared, settings, shared, theme, watchFolder, window } from "herdr";
 
 const MOD = "agent-runs";
 const PAGE_NAME = "Agent 运行";
@@ -84,6 +84,11 @@ function stepText(kind, text) {
   return text;
 }
 
+// 已结束的时刻；异常中断的没有结束时间，用最近活动或开始时间代替。
+function endAt(r) {
+  return r.ended_at ?? r.last_event_at ?? r.started_at;
+}
+
 // 选中时默认打开的页：运行中看动态，完成看结果，失败类的外部 agent 看日志。
 function defaultTab(r) {
   if (!r || LIVE.has(r.state)) return "timeline";
@@ -112,6 +117,8 @@ export default class AgentRuns extends View {
     this.copied = null; // 刚复制的按钮 id，显示"已复制 ✓"
     this.prev = null; // id -> state，判断通知用
     this.busy = false;
+    this.again = false;
+    this.detailSeq = 0;
     this.size = null;
     if (this.pin) this.select(this.pin, null);
     if (checking()) return;
@@ -121,29 +128,14 @@ export default class AgentRuns extends View {
       if (this.mode !== "pin") {
         cx.spawn(async (cx) => {
           for (;;) {
-            await watchFolder(`${registry()}/runs`);
-            await this.refresh(cx);
+            await watchFolder(registry());
+            if (window()?.visible !== false) await this.refresh(cx);
           }
         });
       }
       for (;;) {
         if (window()?.visible !== false) await this.refresh(cx);
         await cx.sleep(this.anyLive() ? FAST_MS : SLOW_MS);
-      }
-    });
-    cx.spawn(async (cx) => {
-      for (;;) {
-        const c = await nextCommand();
-        if (c === "reveal" && this.mode !== "pin") {
-          const id = shared(`${MOD}.reveal`);
-          if (id) {
-            this.scope = "all";
-            this.filter = null;
-            this.select(id, this.find(id));
-            await this.refresh(cx);
-          }
-        }
-        cx.notify();
       }
     });
   }
@@ -171,20 +163,15 @@ export default class AgentRuns extends View {
   }
 
   async refresh(cx) {
-    if (this.busy) return;
+    // 进行中又有请求（切换历史、目录变化）：本次结束后再读一遍。
+    if (this.busy) { this.again = true; return; }
     this.busy = true;
     cx.notify();
     try {
-      if (this.mode !== "pin") {
-        const r = await exec(cli(), this.history ? ["ls", "--json", "--all"] : ["ls", "--json"], { timeout: 15000 });
-        if (r.code !== 0) this.error = r.stderr.trim() || `agent-runs 退出码 ${r.code}`;
-        else {
-          this.data = JSON.parse(r.stdout);
-          this.error = null;
-          this.announce();
-        }
-      }
-      if (this.sel) await this.loadDetail(this.sel);
+      do {
+        this.again = false;
+        await this.load();
+      } while (this.again);
     } catch (e) {
       // exec 只在程序起不来时拒绝：多半是还没装。
       this.error = /ENOENT|not found|No such file|cannot start|failed to spawn/i.test(String(e?.message ?? e)) ? "missing" : String(e?.message ?? e);
@@ -194,12 +181,31 @@ export default class AgentRuns extends View {
     }
   }
 
+  async load() {
+    if (this.mode !== "pin") {
+      const r = await exec(cli(), this.history ? ["ls", "--json", "--all"] : ["ls", "--json"], { timeout: 15000 });
+      if (r.code !== 0) this.error = r.stderr.trim() || `agent-runs 退出码 ${r.code}`;
+      else {
+        this.data = JSON.parse(r.stdout);
+        this.error = null;
+        this.announce();
+      }
+    }
+    if (this.sel) await this.loadDetail(this.sel);
+  }
+
   async loadDetail(id) {
     const have = this.detailFor === id && this.detail;
     // 已结束且状态没变：详情不会再变。
     if (have && !LIVE.has(this.detail.state) && (!this.find(id) || this.find(id).state === this.detail.state)) return;
-    const r = await exec(cli(), ["show", id, "--json", "--events", "200"], { timeout: 15000 });
-    if (this.sel !== id) return;
+    const seq = ++this.detailSeq; // 只接受最新一次请求的结果
+    let r;
+    try {
+      r = await exec(cli(), ["show", id, "--json", "--events", "200"], { timeout: 15000 });
+    } catch (e) {
+      r = { code: -1, stderr: String(e?.message ?? e) };
+    }
+    if (this.sel !== id || seq !== this.detailSeq) return;
     const first = this.detailFor !== id;
     this.detailFor = id;
     if (r.code === 0) {
@@ -226,16 +232,17 @@ export default class AgentRuns extends View {
         if (r.kind === "claude" && !r.background) continue;
         if (r.state === "killed") continue;
         if (ended && r.ended_at && r.ended_at - r.started_at < NOTIFY_MIN_MS) continue;
-        const key = `${r.id}:${r.state}`;
+        // 卡住按"进入卡住时的最近活动时间"区分：恢复后再次卡住会再提醒。
+        const key = `${r.id}:${r.state}:${r.state === "stalled" ? r.last_event_at : ""}`;
         const sent = shared(`${MOD}.notified`) ?? [];
         if (sent.includes(key)) continue;
         setShared(`${MOD}.notified`, [...sent.slice(-50), key]);
-        setShared(`${MOD}.reveal`, r.id);
         notify({
           title: `${kindOf(r.kind).label} ${stateOf(r.state).label}：${r.title}`,
           body: r.state_reason ?? undefined,
           level: r.state === "done" ? "success" : r.state === "stalled" ? "warning" : "error",
-          action: { name: `${MOD}.reveal` },
+          // mod 命令收不到参数，所以点击时用新标签钉住这一项。
+          action: { name: "tab.new", args: { name: r.title || kindOf(r.kind).label, mod: MOD, props: { pin: r.id } } },
         });
       }
     }
@@ -361,7 +368,7 @@ export default class AgentRuns extends View {
     const bucket = BUCKETS.find((b) => b.key === this.filter);
     const picked = bucket ? runs.filter((r) => bucket.has(r.state)) : runs;
     const live = picked.filter((r) => LIVE.has(r.state)).sort((a, b) => URGENCY[a.state] - URGENCY[b.state] || a.started_at - b.started_at);
-    const ended = picked.filter((r) => !LIVE.has(r.state)).sort((a, b) => (b.ended_at ?? 0) - (a.ended_at ?? 0));
+    const ended = picked.filter((r) => !LIVE.has(r.state)).sort((a, b) => endAt(b) - endAt(a));
     const keep = this.showOld || bucket ? ended : ended.slice(0, RECENT_DONE);
     const hidden = ended.length - keep.length;
     const sessions = new Map((this.data.sessions ?? []).map((s) => [s.session_id, s]));
@@ -440,7 +447,7 @@ export default class AgentRuns extends View {
     const now = this.data?.now ?? Date.now();
     const sel = this.sel === r.id;
     const st = this.status(t, r);
-    const fresh = !st.fresh ? "" : LIVE.has(r.state) ? (r.last_event_at ? ago(now - r.last_event_at) : "") : r.ended_at ? ago(now - r.ended_at) : "";
+    const fresh = !st.fresh ? "" : LIVE.has(r.state) ? (r.last_event_at ? ago(now - r.last_event_at) : "") : ago(now - endAt(r));
     const tag = this.subtypeTag(t, r);
     return v_flex().id(`ar-r-${r.id}`).px(12).py(5).gap(1).cursor_pointer().border_l(2)
       .border_color(sel ? t.accent : r.state === "stalled" ? t.blocked : t.chrome)
@@ -456,7 +463,7 @@ export default class AgentRuns extends View {
         .child(this.badge(t, r.kind))
         .child(div().flex_1().min_w(0).truncate().child(r.title))
         .when(Boolean(tag), (el) => el.child(tag))
-        .child(div().flex_none().text_size(12).text_color(t.muted).child(dur((r.ended_at ?? now) - r.started_at))))
+        .child(div().flex_none().text_size(12).text_color(t.muted).child(dur((LIVE.has(r.state) ? now : endAt(r)) - r.started_at))))
       .child(h_flex().pl(18).gap(6).text_size(12)
         .child(div().flex_1().min_w(0).truncate().text_color(st.color).when(Boolean(st.mono), (el) => el.font_family(this.mono())).child(st.text))
         .when(Boolean(fresh), (el) => el.child(div().flex_none().text_color(r.state === "quiet" ? t.working : t.dim).child(fresh))));
@@ -490,12 +497,12 @@ export default class AgentRuns extends View {
     const statusLine = [
       s.label,
       r.state_reason,
-      live ? (r.last_event_at ? `最近活动 ${ago(now - r.last_event_at)}` : null) : r.ended_at ? `${ago(now - r.ended_at)}结束` : null,
+      live ? (r.last_event_at ? `最近活动 ${ago(now - r.last_event_at)}` : null) : `${ago(now - endAt(r))}结束`,
     ].filter(Boolean).join(" · ");
     const meta = [
       r.model,
       r.kind === "claude" ? (r.background ? "后台子代理" : "前台子代理") : [r.mode, r.effort, r.sandbox].filter(Boolean).join(" · ") || null,
-      `${live ? "已运行" : "耗时"} ${dur((r.ended_at ?? now) - r.started_at)}`,
+      `${live ? "已运行" : "耗时"} ${dur((LIVE.has(r.state) ? now : endAt(r)) - r.started_at)}`,
       r.steps != null ? `${r.steps} 步` : null,
       r.tokens ? `${kilo((r.tokens.input ?? 0) + (r.tokens.output ?? 0))} tokens` : null,
     ].filter(Boolean).join(" · ");
