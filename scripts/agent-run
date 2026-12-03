@@ -47,12 +47,22 @@ runners() { # 合并后的声明
 
 if [ "${1:-}" = "--list" ]; then
   ALL="$(runners)" || { echo "agent-run: 无法解析 runners.json（${RUNNERS_BUILTIN} 或 ${RUNNERS_USER}）" >&2; exit 2; }
-  LIST="$(jq -r 'to_entries[] | [.key, (.value.command | if type == "array" then .[0] // "" else "" end),
-                                 (.value.description // "" | tostring)] | @tsv' <<< "$ALL")" ||
+  # 一条写坏的声明只影响它自己；是否已安装与启动前一样，带着它声明的 env 查找
+  LIST="$(jq -r 'to_entries[] | (.value | if type == "object" then . else {} end) as $r
+                 | [.key, ($r.command | if type == "array" then .[0] // "" else "" end),
+                    ($r.description // "" | tostring)] | @tsv' <<< "$ALL")" ||
     { echo "agent-run: runners.json 的结构不对（应是 runner 名到声明的对象）" >&2; exit 2; }
   while IFS=$'\t' read -r name bin description; do
     [ -n "$name" ] || continue
-    if [ -n "$bin" ] && command -v "$bin" >/dev/null 2>&1; then state="已安装"; else state="未安装"; fi
+    ENVS=()
+    while IFS= read -r -d '' pair; do ENVS+=("$pair"); done < <(jq -j --arg n "$name" '
+      .[$n] | (if type == "object" then .env else null end) | if type == "object" then . else {} end
+      | to_entries[] | select(.value | type == "string") | "\(.key)=\(.value)", "\u0000"' <<< "$ALL")
+    if [ -n "$bin" ] && env ${ENVS[@]+"${ENVS[@]}"} /bin/sh -c 'command -v "$1"' sh "$bin" >/dev/null 2>&1; then
+      state="已安装"
+    else
+      state="未安装"
+    fi
     printf '%s\t%s\t%s\n' "$name" "$state" "$description"
   done <<< "$LIST"
   exit 0
@@ -167,9 +177,12 @@ WORKDIR="$(cd "$WORKDIR" && pwd)"
 
 PROMPT="${PROMPT_ARGS[*]}"
 if [ -n "$PROMPT_FILE" ]; then
-  if [ "$PROMPT_FILE" = "-" ]; then FILE_TEXT="$(cat)"; else
+  # 读不了（无权限等）就停下：简报里常写着范围与约束，缺了它不能开跑
+  if [ "$PROMPT_FILE" = "-" ]; then
+    FILE_TEXT="$(cat)" || { echo "agent-run: 读不了标准输入里的提示" >&2; exit 2; }
+  else
     [ -f "$PROMPT_FILE" ] || { echo "agent-run: 找不到提示文件 $PROMPT_FILE" >&2; exit 2; }
-    FILE_TEXT="$(cat "$PROMPT_FILE")"
+    FILE_TEXT="$(cat "$PROMPT_FILE")" || { echo "agent-run: 读不了提示文件 ${PROMPT_FILE}" >&2; exit 2; }
   fi
   if [ -n "$PROMPT" ]; then PROMPT="$PROMPT
 
@@ -205,7 +218,8 @@ while IFS= read -r -d '' arg; do CMD+=("$arg"); done < <(jq -j '.argv[] | (., "\
 
 if [ "$DRYRUN" = 1 ]; then
   echo "cd $(printf '%q' "$WORKDIR") &&"
-  printf '%q ' "${CMD[@]}"; echo
+  printf '%q ' "${CMD[@]}"
+  if [ "$(jq -r '.stdin' <<< "$PLAN")" = true ]; then echo "< $(printf '%q' "$OUTDIR/prompt.md")"; else echo; fi
   exit 0
 fi
 

@@ -1060,7 +1060,10 @@ class OpenCodeLog(EventLog):
         self.final_parts, self.final = [], None  # text before a tool call was not the reply
         if status == "running":
             end = None
-        self.add_step(part.get("id") or part.get("partID"), kind, text, status,
+        # partID is the part's own; a call id may repeat in a later message
+        # (some providers number calls per message, as functions.bash:0).
+        key = part.get("partID") or (part.get("id") and (part.get("messageID"), part.get("id")))
+        self.add_step(key, kind, text, status,
                       at=self.placed(start, end),
                       duration=(end - start) / 1000 if status != "running" and start is not None
                       and end is not None else None,
@@ -1252,8 +1255,12 @@ def idle_state(age, thresholds):
 
 def record_parser(record):
     """How a run's events.jsonl is read: the parser agent-run recorded, else
-    the one of its kind (codex, agy, claude)."""
-    return record.get("parser") or record["kind"]
+    the one of its kind (codex, agy, claude). Other kinds without a parser are
+    custom runners of earlier versions (one may well be called opencode): the
+    compatible reading (GenericLog)."""
+    if record.get("parser"):
+        return record["parser"]
+    return record["kind"] if record["kind"] in ("codex", "agy", "claude") else None
 
 
 def ended_state(record, failure, status, has_final, status_known):

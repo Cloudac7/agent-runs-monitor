@@ -987,12 +987,22 @@ class MultiHostTests(RunCase):
         # One declared "text": every line is model output, JSON or not.
         self.external("plain", "toolx", fixture="opencode.jsonl", parser="text", resumable=False)
         (self.artifacts / "plain/events.jsonl").write_text('Working...\n\n{"type": "step", "kind": "command"}\nAll done.\n')
-        # A run of an unknown kind without a parser, from a custom runner of an earlier version:
-        # step lines as before, and three identical failing commands are a loop.
-        self.external("legacy", "toolx", fixture="opencode.jsonl", state="running", exit_code=None, ended_at=None)
+        # Runs of another kind without a parser, from custom runners of an earlier version (one
+        # could be called opencode): step lines as before, and three identical failing commands are a loop.
         step = dict(type="step", kind="command", text="make test", status="error", detail="exit 2")
-        (self.artifacts / "legacy/events.jsonl").write_text(
-            "Working...\n" + "".join(json.dumps(step) + "\n" for _ in range(3)))
+        for ident, kind in (("legacy", "toolx"), ("legacy-oc", "opencode")):
+            self.external(ident, kind, fixture="opencode.jsonl", state="running", exit_code=None, ended_at=None)
+            (self.artifacts / ident / "events.jsonl").write_text(
+                "Working...\n" + "".join(json.dumps(step) + "\n" for _ in range(3)))
+        # A provider that numbers calls per message reuses the call id: each part is its own step.
+        failing = json.loads(cut[3])
+        loop = []
+        for n in range(3):
+            failing["part"].update(id="functions.bash:0", partID="prt_loop%d" % n, messageID="msg_loop%d" % n)
+            loop.append(json.dumps(failing) + "\n")
+        self.external("oc-loop", "opencode", fixture="opencode.jsonl", parser="opencode", resumable=True,
+                      state="running", exit_code=None, ended_at=None)
+        (self.artifacts / "oc-loop/events.jsonl").write_text(cut[0] + "".join(loop))
         listed = {r["id"]: r for r in self.data("ls")["runs"]}
         for ident, (_, _, outcome) in cases.items():
             with self.subTest(run=ident):
@@ -1007,9 +1017,15 @@ class MultiHostTests(RunCase):
                          [("message", "Working..."), ("message", '{"type": "step", "kind": "command"}'),
                           ("message", "All done.")])
         self.assertIsNone(shown["resume_cmd"])
-        shown = self.data("show", "legacy")
+        for ident in ("legacy", "legacy-oc"):
+            shown = self.data("show", ident)
+            self.assertEqual([(s["kind"], s["text"], s["status"]) for s in shown["timeline"]],
+                             [("message", "Working...", "ok")] + [("command", "make test", "error")] * 3)
+            self.assertEqual((shown["state"], shown["state_reason"]), ("stalled", "连续 3 次重复失败：make test"))
+            self.assertIsNone(shown["resume_cmd"])
+        shown = self.data("show", "oc-loop")
         self.assertEqual([(s["kind"], s["text"], s["status"]) for s in shown["timeline"]],
-                         [("message", "Working...", "ok")] + [("command", "make test", "error")] * 3)
+                         [("command", "make test", "error")] * 3)
         self.assertEqual((shown["state"], shown["state_reason"]), ("stalled", "连续 3 次重复失败：make test"))
         # Steps first seen finished begin at their own start, not a duration earlier.
         shown = self.data("show", "oc-stop")
@@ -1485,6 +1501,8 @@ class MultiHostTests(RunCase):
 
     def start_held_codex_run(self, **env):
         gate = self.base / "hold-gate"
+        # Its agent waits on the gate: opening it at the end lets the agent finish if still there.
+        self.addCleanup(gate.touch)
         proc = subprocess.Popen([str(self.tools / "codex-run"), "-C", str(self.work), "Hold run"],
                                 cwd=self.work, env=dict(self.env, STUB_GATE=str(gate), **env),
                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -1494,9 +1512,6 @@ class MultiHostTests(RunCase):
             for path in (self.registry / "runs").glob("codex-*.json"):
                 record = json.loads(path.read_text())
                 if record.get("child_pid"):
-                    # Its agent waits on a gate nobody opens: it must not outlive the test.
-                    self.addCleanup(subprocess.run, ["kill", "-9", str(record["child_pid"])],
-                                    stderr=subprocess.DEVNULL)
                     return proc, record
             time.sleep(0.02)
         self.fail("codex-run did not register child_pid")
