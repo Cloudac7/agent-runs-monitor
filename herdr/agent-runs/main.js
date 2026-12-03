@@ -1,9 +1,9 @@
 // Agent 运行：Claude / Gemini / Codex 会话的内置子代理与外部调用（codex-run、agy-run、claude-run）实时情况。
-// 数据只来自 `agent-runs ls|show --json`（见 docs/SPEC.md）；本 mod 不解析事件文件。
+// 数据只来自 `agent-runs ls|show|stop --json`（见 docs/SPEC.md）；本 mod 不解析事件文件。
 // 三种形态：右侧停靠（dock）、整页标签（page，props.expanded）、钉出的单项浮窗（pin，props.pin）。
 
 import { View, div, svg } from "gpui-kit";
-import { h_flex, v_flex, ScrollHandle, TextView } from "gpui-base";
+import { h_flex, v_flex, ScrollHandle, TextView, InputState, Input } from "gpui-base";
 import { checking, closeOverlay, exec, focused, home, notify, openOverlay, props, run, setBadge, setShared, settings, shared, theme, watchFolder, window } from "herdr";
 
 const MOD = "agent-runs";
@@ -40,6 +40,12 @@ const KIND = {
   codex: { label: "Codex", color: null },
   agy: { label: "Gemini", color: "#7aa2f7" },
 };
+// 连续出现的已完成只读/检索工具合并成折叠组，减少长动态刷屏；运行中与报错永不折叠。
+const READ_TOOLS = new Set([
+  "read", "read_file", "view_file", "view_file_outline", "view_code_item",
+  "grep", "grep_search", "glob", "find_by_name", "list_dir", "ls",
+  "web_search", "websearch", "webfetch", "image_view", "search", "inspect", "list",
+]);
 const kindOf = (k) => KIND[k] ?? { label: String(k), color: null };
 const stateOf = (s) => STATE[s] ?? { label: String(s), tone: "idle", glyph: "?" };
 const isSubagent = (r) => r.source === "subagent";
@@ -73,17 +79,53 @@ function hms(ms) {
   const d = new Date(ms);
   return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
 }
-const kilo = (n) => (n >= 1000 ? `${Math.round(n / 1000)}k` : String(n));
+const kilo = (n) => (n >= 1000000 ? `${(n / 1000000).toFixed(1)}M` : n >= 1000 ? `${Math.round(n / 1000)}k` : String(n));
 const shortSid = (sid) => (sid ? String(sid).slice(0, 8) : "");
 const base = (p) => String(p ?? "").replace(/\/+$/, "").split("/").pop();
 const lines = (s) => String(s ?? "").replace(/\s+$/, "").split("\n");
 
-// 一步的显示文字：命令带 $，文本输出与思考带前缀。
+// 一步的显示文字：命令带 $，文本输出与思考带前缀，空文本给明确占位。
 function stepText(kind, text) {
   if (kind === "command") return `$ ${text}`;
-  if (kind === "message") return `输出 · ${text}`;
-  if (kind === "reasoning") return `思考 · ${text}`;
+  if (kind === "message") return String(text ?? "").trim() ? `输出 · ${text}` : "输出 · （无文本输出）";
+  if (kind === "reasoning") return `思考 · ${String(text ?? "").trim() || "（推理）"}`;
   return text;
+}
+
+function isReadTool(s) {
+  if (s.kind !== "tool" || s.status !== "ok") return false;
+  const name = String(s.text ?? "").trim().split(/\s+/)[0].toLowerCase();
+  return READ_TOOLS.has(name);
+}
+
+// 把连续 >=2 条已完成的只读/检索工具步合并成一个折叠组。
+function groupTimeline(steps) {
+  const out = [];
+  let buf = [];
+  const flush = () => {
+    if (buf.length >= 2) out.push({ type: "group", key: `g-${buf[0].i}-${buf[buf.length - 1].i}`, steps: buf });
+    else for (const s of buf) out.push({ type: "step", step: s });
+    buf = [];
+  };
+  for (const s of steps) {
+    if (isReadTool(s)) buf.push(s);
+    else { flush(); out.push({ type: "step", step: s }); }
+  }
+  flush();
+  return out;
+}
+
+function loadPrefs() {
+  try {
+    const raw = JSON.parse(localStorage.getItem(`${MOD}.prefs`) ?? "{}");
+    return {
+      pinned: Array.isArray(raw.pinned) ? raw.pinned : [],
+      hidden: Array.isArray(raw.hidden) ? raw.hidden : [],
+      names: raw.names && typeof raw.names === "object" ? raw.names : {},
+    };
+  } catch {
+    return { pinned: [], hidden: [], names: {} };
+  }
 }
 
 // 已结束的时刻；异常中断的没有结束时间，用最近活动或开始时间代替。
@@ -106,6 +148,7 @@ export default class AgentRuns extends View {
     // 整页标签打开时焦点在自己身上，没有可跟随的终端：默认看全部。
     this.scope = this.mode === "page" ? "all" : localStorage.getItem(`${MOD}.scope`) ?? "terminal";
     this.history = false; // true：ls --all
+    this.showHidden = false; // 显示面板侧隐藏的运行
     this.filter = null; // 汇总条上点选的状态桶
     this.term = null; // 跟随的终端地址（聚焦离开终端时保留上一个）
     this.data = null; // ls --json
@@ -123,6 +166,15 @@ export default class AgentRuns extends View {
     this.detailSeq = 0;
     this.stepScroll = ScrollHandle.new(); // 动态页：从旧到新，停在最新一步
     this.size = null;
+    this.prefs = loadPrefs(); // 本地非破坏性管理：置顶 / 隐藏 / 别名
+    this.openGroups = new Set(); // 已展开的只读工具组 key
+    this.openReasoning = new Set(); // 已展开的思考块 key
+    this.renaming = null; // 正在行内改名的 run id
+    this.renameInput = null;
+    this.confirmStop = null; // 二次确认停止的 run id
+    this.stopping = null; // 正在执行 agent-runs stop 的 run id
+    this.stopForce = null; // SIGTERM 超时后等待强制 KILL 的 run id
+    this.stopError = null;
     if (this.pin) this.select(this.pin, null);
     if (checking()) return;
 
@@ -143,6 +195,74 @@ export default class AgentRuns extends View {
     });
   }
 
+  savePrefs() {
+    localStorage.setItem(`${MOD}.prefs`, JSON.stringify(this.prefs));
+  }
+
+  isPinned(id) {
+    return this.prefs.pinned.includes(id);
+  }
+
+  isHidden(id) {
+    return this.prefs.hidden.includes(id);
+  }
+
+  titleOf(r) {
+    return this.prefs.names[r.id] || r.title;
+  }
+
+  togglePin(id, cx) {
+    this.prefs.pinned = this.isPinned(id)
+      ? this.prefs.pinned.filter((x) => x !== id)
+      : [id, ...this.prefs.pinned.slice(0, 99)];
+    this.savePrefs();
+    cx.notify();
+  }
+
+  toggleHide(id, cx) {
+    const hiding = !this.isHidden(id);
+    this.prefs.hidden = hiding
+      ? [id, ...this.prefs.hidden.slice(0, 199)]
+      : this.prefs.hidden.filter((x) => x !== id);
+    this.savePrefs();
+    if (hiding && !this.showHidden && this.sel === id && this.mode !== "pin") this.closeDetail(cx);
+    else cx.notify();
+  }
+
+  unhideAll(cx) {
+    this.prefs.hidden = [];
+    this.showHidden = false;
+    this.savePrefs();
+    cx.notify();
+  }
+
+  releaseRename() {
+    if (this.renameInput) this.renameInput.release();
+    this.renameInput = null;
+    this.renaming = null;
+  }
+
+  startRename(r, cx) {
+    this.releaseRename();
+    const cur = this.titleOf(r);
+    this.renaming = r.id;
+    this.renameInput = InputState.new({ value: cur, placeholder: r.title });
+    if (cur) this.renameInput.set_selected_range({ start: 0, end: cur.length });
+    this.renameInput.on("submit", (_e, cx) => this.commitRename(r, cx));
+    this.renameInput.focus();
+    cx.notify();
+  }
+
+  commitRename(r, cx) {
+    if (!this.renameInput || this.renaming !== r.id) return;
+    const next = this.renameInput.value().trim().slice(0, 60);
+    if (!next || next === r.title) delete this.prefs.names[r.id];
+    else this.prefs.names[r.id] = next;
+    this.savePrefs();
+    this.releaseRename();
+    cx.notify();
+  }
+
   anyLive() {
     if (this.mode === "pin") return !this.detail || LIVE.has(this.detail.state);
     return (this.data?.runs ?? []).some((r) => LIVE.has(r.state));
@@ -154,11 +274,17 @@ export default class AgentRuns extends View {
 
   select(id, listed) {
     if (this.sel === id) return;
+    this.releaseRename();
     this.sel = id;
     this.tab = defaultTab(listed);
     this.detail = null;
     this.detailFor = null;
     this.detailError = null;
+    this.openGroups.clear();
+    this.openReasoning.clear();
+    this.confirmStop = null;
+    this.stopForce = null;
+    this.stopError = null;
   }
 
   refreshNow(cx) {
@@ -201,12 +327,13 @@ export default class AgentRuns extends View {
     return h.offset().y + h.viewport_size().height >= h.content_size().height - 1;
   }
 
-  // 动态页最后一个子元素就是最新一步（截断提示在最上面）。
+  // 动态页最后一个子元素就是最新一步/组（截断提示在最上面）。
   toLatestStep() {
     const r = this.detail;
     if (this.tab !== "timeline" || !r?.timeline?.length) return;
+    const entries = groupTimeline(r.timeline);
     const more = r.steps != null && r.steps > r.timeline.length;
-    this.stepScroll.scroll_to_item(r.timeline.length - 1 + (more ? 1 : 0));
+    this.stepScroll.scroll_to_item(entries.length - 1 + (more ? 1 : 0));
   }
 
   async loadDetail(id) {
@@ -239,6 +366,44 @@ export default class AgentRuns extends View {
     }
   }
 
+  requestStop(id, cx) {
+    this.confirmStop = id;
+    this.stopError = null;
+    cx.notify();
+    cx.spawn(async (cx) => {
+      await cx.sleep(4000);
+      if (this.confirmStop === id) { this.confirmStop = null; cx.notify(); }
+    });
+  }
+
+  stopRun(id, force, cx) {
+    this.confirmStop = null;
+    this.stopForce = null;
+    this.stopError = null;
+    this.stopping = id;
+    cx.notify();
+    cx.spawn(async (cx) => {
+      const args = force ? ["stop", id, "--force", "--timeout", "0", "--json"] : ["stop", id, "--json"];
+      try {
+        const res = await exec(cli(), args, { timeout: 15000 });
+        if (this.stopping === id) this.stopping = null;
+        let payload = null;
+        try { payload = JSON.parse(res.stdout); } catch {}
+        if (res.code === 1 && !force) {
+          this.stopForce = id;
+          this.stopError = payload?.message ?? "已发送 SIGTERM，进程仍在退出中，可点“强制终止”";
+        } else if (res.code !== 0) {
+          this.stopError = payload?.message || res.stderr.trim() || `停止失败（退出码 ${res.code}）`;
+        }
+      } catch (e) {
+        if (this.stopping === id) this.stopping = null;
+        this.stopError = String(e?.message ?? e);
+      }
+      await this.refresh(cx);
+      cx.notify();
+    });
+  }
+
   // 运行结束或进入疑似卡住时发通知；同一事件在多个副本间只发一次。
   // 不通知：前台内置子代理（主控本来就在等它）、主动停止的、30 秒内就结束的。
   // Dock 角标为当前疑似卡住的数量。
@@ -258,13 +423,14 @@ export default class AgentRuns extends View {
         const sent = shared(`${MOD}.notified`) ?? [];
         if (sent.includes(key)) continue;
         setShared(`${MOD}.notified`, [...sent.slice(-50), key]);
+        const title = this.titleOf(r);
         notify({
           // 标题如"Codex已完成"；正文一行（通知只显示正文第一行）：运行标题 · 原因。
           title: `${kindOf(r.kind).label}${stateOf(r.state).label}`,
-          body: [r.title, r.state_reason].filter(Boolean).join(" · ") || undefined,
+          body: [title, r.state_reason].filter(Boolean).join(" · ") || undefined,
           level: r.state === "done" ? "success" : r.state === "stalled" ? "warning" : "error",
           // mod 命令收不到参数，所以点击时用新标签钉住这一项。
-          action: { name: "tab.new", args: { name: r.title || kindOf(r.kind).label, mod: MOD, props: { pin: r.id, tab: true } } },
+          action: { name: "tab.new", args: { name: title || kindOf(r.kind).label, mod: MOD, props: { pin: r.id, tab: true } } },
         });
       }
     }
@@ -273,9 +439,14 @@ export default class AgentRuns extends View {
     setBadge(stalled ? String(stalled) : null);
   }
 
-  scoped() {
+  rawScoped() {
     const runs = this.data?.runs ?? [];
     return this.scope === "all" ? runs : runs.filter((r) => this.term && r.terminal === this.term);
+  }
+
+  scoped() {
+    const runs = this.rawScoped();
+    return this.showHidden ? runs : runs.filter((r) => !this.isHidden(r.id));
   }
 
   // ---- 绘制 ----
@@ -299,8 +470,8 @@ export default class AgentRuns extends View {
       .when(Boolean(this.sel), (el) => el.child(v_flex().h(Math.round(h * 0.56)).flex_none().min_h(0).border_t(1).border_color(t.border).child(this.detailView(t))));
   }
 
-  iconBtn(t, id, label, tip, fn) {
-    return div().id(id).px(5).rounded(4).text_color(t.muted).cursor_pointer()
+  iconBtn(t, id, label, tip, fn, color = null) {
+    return div().id(id).px(5).rounded(4).text_color(color ?? t.muted).cursor_pointer()
       .hover((s) => s.bg(t.hover).text_color(t.foreground)).tooltip(tip).on_click(fn).child(label);
   }
 
@@ -345,9 +516,11 @@ export default class AgentRuns extends View {
       .when(Boolean(action), (el) => el.child(this.button(t, `ar-hint-${action?.[0]}`, action[0], action[1])));
   }
 
-  button(t, id, label, fn, enabled = true, tip = null) {
-    return div().id(id).flex_none().px(8).py(2).rounded(5).border(1).border_color(t.border).text_size(12)
-      .text_color(enabled ? t.foreground : t.dim)
+  button(t, id, label, fn, enabled = true, tip = null, tone = null) {
+    return div().id(id).flex_none().px(8).py(2).rounded(5).border(1)
+      .border_color(tone ? t[tone] : t.border)
+      .text_size(12)
+      .text_color(enabled ? (tone ? t[tone] : t.foreground) : t.dim)
       .when(Boolean(tip), (el) => el.tooltip(tip))
       .when(enabled, (el) => el.cursor_pointer().hover((s) => s.bg(t.hover)).on_click(fn))
       .child(this.copied === id ? "已复制 ✓" : label);
@@ -375,14 +548,19 @@ export default class AgentRuns extends View {
     if (this.error && !this.data) return this.hint(t, "读取失败", this.error.slice(0, 300), ["重试", (_e, cx) => this.refreshNow(cx)]);
     if (!this.data) return this.hint(t, "读取中…");
     const all = this.data.runs;
+    const rawRuns = this.rawScoped();
+    const hiddenCount = rawRuns.filter((r) => this.isHidden(r.id)).length;
     const runs = this.scoped();
     if (runs.length === 0) {
+      if (hiddenCount > 0 && !this.showHidden) {
+        return this.hint(t, `当前范围的 ${hiddenCount} 项记录已隐藏`, "隐藏仅影响本面板视图，不删除底层日志。", ["显示已隐藏项", (_e, cx) => { this.showHidden = true; cx.notify(); }]);
+      }
       if (this.scope === "all") {
         return this.history
           ? this.hint(t, "没有任何 Agent 运行记录")
           : this.hint(t, "最近 24 小时没有 Agent 运行", null, ["显示全部历史", (_e, cx) => { this.history = true; this.refreshNow(cx); }]);
       }
-      const others = all.filter((r) => LIVE.has(r.state)).length;
+      const others = all.filter((r) => LIVE.has(r.state) && !this.isHidden(r.id)).length;
       const go = [others ? `查看全部（${others} 项运行中）` : "查看全部", (_e, cx) => this.toAll(cx)];
       return this.term
         ? this.hint(t, "这个终端暂无 Agent 运行记录", "Claude、Gemini（agy）、Codex 的子代理或外部调用（codex-run / agy-run / claude-run）运行后会出现在这里。", go)
@@ -390,20 +568,34 @@ export default class AgentRuns extends View {
     }
     const bucket = BUCKETS.find((b) => b.key === this.filter);
     const picked = bucket ? runs.filter((r) => bucket.has(r.state)) : runs;
-    const live = picked.filter((r) => LIVE.has(r.state)).sort((a, b) => URGENCY[a.state] - URGENCY[b.state] || a.started_at - b.started_at);
-    const ended = picked.filter((r) => !LIVE.has(r.state)).sort((a, b) => endAt(b) - endAt(a));
-    const keep = this.showOld || bucket ? ended : ended.slice(0, RECENT_DONE);
-    const hidden = ended.length - keep.length;
+    const pinRank = (r) => (this.isPinned(r.id) ? 0 : 1);
+    const live = picked.filter((r) => LIVE.has(r.state))
+      .sort((a, b) => pinRank(a) - pinRank(b) || URGENCY[a.state] - URGENCY[b.state] || a.started_at - b.started_at);
+    const ended = picked.filter((r) => !LIVE.has(r.state))
+      .sort((a, b) => pinRank(a) - pinRank(b) || endAt(b) - endAt(a));
+    // 置顶的已结束项永不折叠进"更早结束"。
+    const pinnedEnded = ended.filter((r) => this.isPinned(r.id));
+    const regularEnded = ended.filter((r) => !this.isPinned(r.id));
+    const keepRegular = this.showOld || bucket ? regularEnded : regularEnded.slice(0, RECENT_DONE);
+    const keep = [...pinnedEnded, ...keepRegular];
+    const hiddenOld = regularEnded.length - keepRegular.length;
     const sessions = new Map((this.data.sessions ?? []).map((s) => [s.session_id, s]));
     const groups = [];
     for (const r of [...live, ...keep]) {
       const key = r.session ?? `t:${r.terminal ?? ""}`;
       let g = groups.find((x) => x.key === key);
-      if (!g) groups.push((g = { key, session: sessions.get(r.session) ?? null, sid: r.session, terminal: r.terminal, runs: [] }));
+      if (!g) groups.push((g = { key, session: sessions.get(r.session) ?? null, sid: r.session, terminal: r.terminal, runs: [], pinned: false }));
+      if (this.isPinned(r.id)) g.pinned = true;
       g.runs.push(r);
     }
-    // 整体视图里，聚焦终端所在的组排最前；其余按组内最紧急的一项（live 已排在前面）。
-    if (this.scope === "all" && this.term) groups.sort((a, b) => (b.terminal === this.term) - (a.terminal === this.term));
+    // 整体视图里，聚焦终端所在的组排最前，其次含置顶项的组；其余按组内最紧急的一项。
+    groups.sort((a, b) => {
+      if (this.scope === "all" && this.term) {
+        const focusedDiff = (b.terminal === this.term) - (a.terminal === this.term);
+        if (focusedDiff) return focusedDiff;
+      }
+      return (b.pinned ? 1 : 0) - (a.pinned ? 1 : 0);
+    });
     const rows = [];
     for (const g of groups) {
       rows.push(this.groupHeader(t, g));
@@ -412,16 +604,22 @@ export default class AgentRuns extends View {
         rows.push(this.row(t, r));
       });
     }
-    if (hidden > 0 || (this.showOld && !bucket && ended.length > RECENT_DONE)) {
+    if (hiddenOld > 0 || (this.showOld && !bucket && regularEnded.length > RECENT_DONE)) {
       rows.push(div().id("ar-more").px(12).py(6).text_size(12).text_color(t.dim).cursor_pointer().hover((s) => s.text_color(t.foreground))
         .on_click((_e, cx) => { this.showOld = !this.showOld; cx.notify(); })
-        .child(this.showOld ? "收起更早结束的 ▾" : `更早结束的 ${hidden} 项 ▸`));
+        .child(this.showOld ? "收起更早结束的 ▾" : `更早结束的 ${hiddenOld} 项 ▸`));
     }
-    rows.push(h_flex().px(12).pt(6).gap(6).text_size(11.5).text_color(t.dim)
+    rows.push(h_flex().px(12).pt(6).gap(6).flex_wrap().text_size(11.5).text_color(t.dim)
       .child(this.history ? "显示全部历史" : "显示运行中及最近 24 小时")
       .child(div().id("ar-hist").cursor_pointer().text_color(t.muted).hover((s) => s.text_color(t.accent))
         .on_click((_e, cx) => { this.history = !this.history; this.refreshNow(cx); })
-        .child(this.history ? "只看最近 24 小时" : "显示全部历史")));
+        .child(this.history ? "只看最近 24 小时" : "显示全部历史"))
+      .when(hiddenCount > 0, (el) => el.child("·")
+        .child(div().id("ar-hidden-toggle").cursor_pointer().text_color(t.muted).hover((s) => s.text_color(t.accent))
+          .on_click((_e, cx) => { this.showHidden = !this.showHidden; cx.notify(); })
+          .child(this.showHidden ? "收起已隐藏" : `已隐藏 ${hiddenCount} 项`))
+        .when(this.showHidden, (el2) => el2.child(div().id("ar-unhide-all").cursor_pointer().text_color(t.muted).hover((s) => s.text_color(t.accent))
+          .on_click((_e, cx) => this.unhideAll(cx)).child("全部恢复")))));
     if (this.error) rows.push(div().px(12).py(6).text_size(11.5).text_color(t.blocked).whitespace_normal().child(`刷新失败，列表停在上次结果：${this.error.slice(0, 160)}`));
     return v_flex().id("ar-list").flex_1().min_h(0).pb(8).overflow_y_scrollbar().children(rows);
   }
@@ -470,12 +668,15 @@ export default class AgentRuns extends View {
   row(t, r) {
     const now = this.data?.now ?? Date.now();
     const sel = this.sel === r.id;
+    const pinned = this.isPinned(r.id);
+    const hidden = this.isHidden(r.id);
     const st = this.status(t, r);
     const fresh = !st.fresh ? "" : LIVE.has(r.state) ? (r.last_event_at ? ago(now - r.last_event_at) : "") : ago(now - endAt(r));
     const tag = this.subtypeTag(t, r);
     return v_flex().id(`ar-r-${r.id}`).px(12).py(5).gap(1).cursor_pointer().border_l(2)
-      .border_color(sel ? t.accent : r.state === "stalled" ? t.blocked : t.chrome)
+      .border_color(sel ? t.accent : r.state === "stalled" ? t.blocked : pinned ? t.working : t.chrome)
       .when(sel, (el) => el.bg(t.selected ?? t.raised))
+      .when(hidden, (el) => el.opacity(0.6))
       .hover((s) => s.bg(t.hover))
       .on_click((_e, cx) => {
         this.select(r.id, r);
@@ -485,7 +686,9 @@ export default class AgentRuns extends View {
       .child(h_flex().gap(6).items_center()
         .child(this.glyph(t, r.state))
         .child(this.badge(t, r.kind))
-        .child(div().flex_1().min_w(0).truncate().child(r.title))
+        .when(pinned, (el) => el.child(div().flex_none().text_size(10.5).text_color(t.accent).child("★")))
+        .child(div().flex_1().min_w(0).truncate().child(this.titleOf(r)))
+        .when(hidden, (el) => el.child(div().flex_none().text_size(10).text_color(t.dim).child("已隐藏")))
         .when(Boolean(tag), (el) => el.child(tag))
         .child(div().flex_none().text_size(12).text_color(t.muted).child(dur((LIVE.has(r.state) ? now : endAt(r)) - r.started_at))))
       .child(h_flex().pl(18).gap(6).text_size(12)
@@ -498,13 +701,40 @@ export default class AgentRuns extends View {
   }
 
   closeDetail(cx) {
+    this.releaseRename();
     if (this.mode === "pin") closeOverlay(props()?.overlay);
     else {
       this.sel = null;
       this.detail = null;
       this.detailFor = null;
+      this.confirmStop = null;
+      this.stopForce = null;
+      this.stopError = null;
       cx.notify();
     }
+  }
+
+  // 详情头部遥测条：耗时/步数、输入与缓存命中率、输出与估算速度（TPS）、推理 token。
+  telemetryStrip(t, r, now, live) {
+    const pill = (label, val, sub, subTone = null) => h_flex().px(7).py(2).gap(4).rounded(5).bg(t.surface).border(1).border_color(t.border).items_center().text_size(11)
+      .child(div().text_color(t.dim).child(label))
+      .child(div().font_semibold().text_color(t.foreground).child(val))
+      .when(Boolean(sub), (el) => el.child(div().text_color(subTone ? t[subTone] : t.muted).child(sub)));
+    const elapsed = dur((live ? now : endAt(r)) - r.started_at);
+    const items = [pill(live ? "已运行" : "耗时", elapsed, r.steps != null ? `${r.steps} 步` : null)];
+    if (r.tokens) {
+      const inp = r.tokens.input ?? 0;
+      const out = r.tokens.output ?? 0;
+      const cached = r.tokens.cached ?? 0;
+      const reasoning = r.tokens.reasoning ?? 0;
+      const totalIn = r.kind === "codex" ? inp : inp + cached;
+      const hit = r.telemetry?.cache_hit_pct;
+      const tps = r.telemetry?.output_tps;
+      items.push(pill("输入", kilo(totalIn), hit != null ? `缓存 ${Math.round(hit)}%` : null, hit >= 50 ? "done" : null));
+      items.push(pill("输出", kilo(out), tps != null ? `${tps} tok/s` : null));
+      if (reasoning > 0) items.push(pill("推理", kilo(reasoning), null));
+    }
+    return h_flex().pt(2).gap(5).flex_wrap().children(items);
   }
 
   detailView(t) {
@@ -518,36 +748,45 @@ export default class AgentRuns extends View {
     const now = this.data?.now ?? Date.now();
     const live = LIVE.has(r.state);
     const s = stateOf(r.state);
+    const pinned = this.isPinned(r.id);
+    const hidden = this.isHidden(r.id);
     const statusLine = [
       s.label,
       r.state_reason,
       live ? (r.last_event_at ? `最近活动 ${ago(now - r.last_event_at)}` : null) : `${ago(now - endAt(r))}结束`,
     ].filter(Boolean).join(" · ");
-    const meta = [
+    const specLine = [
       r.model,
       isSubagent(r)
         ? [r.background ? "后台子代理" : "前台子代理", r.effort].filter(Boolean).join(" · ")
         : [r.mode, r.effort, r.sandbox].filter(Boolean).join(" · ") || null,
-      `${live ? "已运行" : "耗时"} ${dur((LIVE.has(r.state) ? now : endAt(r)) - r.started_at)}`,
-      r.steps != null ? `${r.steps} 步` : null,
-      r.tokens ? `${kilo((r.tokens.input ?? 0) + (r.tokens.output ?? 0))} tokens` : null,
     ].filter(Boolean).join(" · ");
     const tabs = [["timeline", "动态", null], ["brief", "简报", null], ["result", "结果", null], ...(isSubagent(r) ? [] : [["log", "日志", "stderr"]])];
     if (!tabs.some(([k]) => k === this.tab)) this.tab = "timeline";
     const tag = this.subtypeTag(t, r);
+    const titleRow = this.renaming === r.id && this.renameInput
+      ? h_flex().gap(6).items_center().on_key_down((e, cx) => { if (e.key === "escape") { this.releaseRename(); cx.notify(); cx.stop_propagation(); } })
+        .child(Input.new(this.renameInput).flex_1().min_w(0).h(26).px(8).rounded(6).border_1().border_color(t.accent).bg(t.background).text_size(12.5).text_color(t.foreground))
+        .child(this.button(t, "ar-rn-ok", "保存", (_e, cx) => this.commitRename(r, cx)))
+        .child(this.button(t, "ar-rn-no", "取消", (_e, cx) => { this.releaseRename(); cx.notify(); }))
+      : h_flex().gap(5).items_center()
+        .child(this.glyph(t, r.state))
+        .child(this.badge(t, r.kind))
+        .child(div().flex_1().min_w(0).truncate().font_semibold().child(this.titleOf(r)))
+        .when(Boolean(tag), (el) => el.child(tag))
+        .child(this.iconBtn(t, "ar-star", pinned ? "★" : "☆", pinned ? "取消置顶" : "置顶到列表顶部", (_e, cx) => this.togglePin(r.id, cx), pinned ? t.accent : null))
+        .child(this.iconBtn(t, "ar-rename", "✎", "重命名（仅本面板显示）", (_e, cx) => this.startRename(r, cx)))
+        .child(this.iconBtn(t, "ar-hide", hidden ? "◉" : "⊘", hidden ? "恢复在列表显示" : "从列表隐藏（不删日志）", (_e, cx) => this.toggleHide(r.id, cx)))
+        .when(this.mode !== "pin", (el) => el.child(this.iconBtn(t, "ar-pin", "⧉", "钉成浮窗（只显示这一项）", () =>
+          openOverlay({ mod: MOD, kind: "window", key: `${MOD}-${r.id}`, width: 560, height: 600, props: { pin: r.id } }))))
+        // 钉在标签页里（点通知打开的）时由标签自己的 ✕ 关闭。
+        .when(!props()?.tab, (el) => el.child(this.iconBtn(t, "ar-dclose", "✕", this.mode === "pin" ? "关闭浮窗" : "关闭详情", (_e, cx) => { cx.stop_propagation(); this.closeDetail(cx); })));
     return v_flex().flex_1().min_h(0)
       .child(v_flex().flex_none().px(12).pt(8).pb(6).gap(3)
-        .child(h_flex().gap(6).items_center()
-          .child(this.glyph(t, r.state))
-          .child(this.badge(t, r.kind))
-          .child(div().flex_1().min_w(0).truncate().font_semibold().child(r.title))
-          .when(Boolean(tag), (el) => el.child(tag))
-          .when(this.mode !== "pin", (el) => el.child(this.iconBtn(t, "ar-pin", "⧉", "钉成浮窗（只显示这一项）", () =>
-            openOverlay({ mod: MOD, kind: "window", key: `${MOD}-${r.id}`, width: 560, height: 600, props: { pin: r.id } }))))
-          // 钉在标签页里（点通知打开的）时由标签自己的 ✕ 关闭。
-          .when(!props()?.tab, (el) => el.child(this.iconBtn(t, "ar-dclose", "✕", this.mode === "pin" ? "关闭浮窗" : "关闭详情", (_e, cx) => { cx.stop_propagation(); this.closeDetail(cx); }))))
+        .child(titleRow)
         .child(div().text_size(12).text_color(live && r.state !== "stalled" ? t.muted : t[s.tone]).whitespace_normal().child(statusLine))
-        .child(div().text_size(11.5).text_color(t.dim).whitespace_normal().child(meta)))
+        .when(Boolean(specLine), (el) => el.child(div().text_size(11.5).text_color(t.dim).whitespace_normal().child(specLine)))
+        .child(this.telemetryStrip(t, r, now, live)))
       .child(h_flex().flex_none().px(8).gap(2).border_b(1).border_color(t.border)
         .children(tabs.map(([k, label, tip]) => div().id(`ar-tab-${k}`).px(8).py(4).text_size(12).cursor_pointer().border_b(2)
           .border_color(this.tab === k ? t.accent : t.chrome)
@@ -557,6 +796,7 @@ export default class AgentRuns extends View {
           .on_click((_e, cx) => { this.tab = k; this.toLatestStep(); cx.notify(); })
           .child(label))))
       .child(this.tabBody(t, r))
+      .when(Boolean(this.stopError), (el) => el.child(div().px(12).py(4).text_size(11.5).text_color(t.blocked).whitespace_normal().child(this.stopError)))
       .child(this.actions(t, r));
   }
 
@@ -566,10 +806,11 @@ export default class AgentRuns extends View {
     if (this.tab === "timeline") {
       const steps = r.timeline ?? []; // 从旧到新
       if (steps.length === 0) return area.child(this.hint(t, live ? "还没有步骤" : "没有记录到步骤"));
+      const entries = groupTimeline(steps);
       const more = r.steps != null && r.steps > steps.length;
       return area.py(4).track_scroll(this.stepScroll)
         .when(more, (el) => el.child(div().px(12).py(6).text_size(11.5).text_color(t.dim).child(`只显示最近 ${steps.length} 步（共 ${r.steps} 步），更早的见运行目录里的事件文件`)))
-        .children(steps.map((s) => this.stepRow(t, s)));
+        .children(entries.map((entry) => entry.type === "group" ? this.toolGroupCard(t, entry) : this.stepItem(t, entry.step)));
     }
     if (this.tab === "brief") {
       return r.prompt_preview
@@ -587,30 +828,93 @@ export default class AgentRuns extends View {
       : area.child(this.hint(t, "日志为空"));
   }
 
-  stepRow(t, s) {
+  toolGroupCard(t, g) {
+    const open = this.openGroups.has(g.key);
+    const counts = new Map();
+    let totalDur = 0, hasDur = false;
+    for (const s of g.steps) {
+      const name = String(s.text ?? "").trim().split(/\s+/)[0] || "tool";
+      counts.set(name, (counts.get(name) ?? 0) + 1);
+      if (s.duration_s != null) { totalDur += s.duration_s; hasDur = true; }
+    }
+    const summary = [...counts.entries()].slice(0, 3).map(([k, n]) => n > 1 ? `${k} ×${n}` : k).join(" · ");
+    const firstAt = g.steps.find((s) => s.at)?.at ?? null;
+    const right = [firstAt ? hms(firstAt) : null, hasDur ? secs(totalDur) : null].filter(Boolean).join(" · ");
+    return v_flex().id(`ar-${g.key}`).mx(10).my(2).rounded(6).border(1).border_color(t.border).bg(t.surface)
+      .child(h_flex().px(8).py(4).gap(6).items_center().text_size(11.5).cursor_pointer().hover((s) => s.bg(t.hover))
+        .on_click((_e, cx) => { if (open) this.openGroups.delete(g.key); else this.openGroups.add(g.key); cx.notify(); })
+        .child(div().w(10).flex_none().text_color(t.dim).child(open ? "▾" : "▸"))
+        .child(div().flex_none().text_color(t.done).child("✓"))
+        .child(div().flex_none().text_color(t.muted).child(`${g.steps.length} 项查看/检索`))
+        .child(div().flex_1().min_w(0).truncate().text_color(t.dim).child(summary))
+        .when(Boolean(right), (el) => el.child(div().flex_none().text_color(t.dim).child(right))))
+      .when(open, (el) => el.child(v_flex().pb(3).border_t(1).border_color(t.border).children(g.steps.map((s) => this.stepRow(t, s, true)))));
+  }
+
+  reasoningCard(t, s) {
+    const key = `r-${s.i}`;
+    const open = this.openReasoning.has(key);
+    const body = String(s.text ?? "").trim() || "（推理）";
+    const preview = body.replace(/\s+/g, " ");
+    const right = [s.at ? hms(s.at) : null, s.status === "running" ? "进行中" : secs(s.duration_s)].filter(Boolean).join(" · ");
+    return v_flex().id(`ar-s-${s.i}`).mx(10).my(2).rounded(6).border_l(2).border_color(t.border).bg(t.surface)
+      .child(h_flex().px(8).py(4).gap(6).items_center().text_size(11.5).cursor_pointer().hover((s) => s.bg(t.hover))
+        .on_click((_e, cx) => { if (open) this.openReasoning.delete(key); else this.openReasoning.add(key); cx.notify(); })
+        .child(div().w(10).flex_none().text_color(t.dim).child(open ? "▾" : "▸"))
+        .child(div().flex_none().text_color(t.muted).child("思考"))
+        .when(!open, (el) => el.child(div().flex_1().min_w(0).truncate().text_color(t.dim).child(preview)))
+        .when(open, (el) => el.child(div().flex_1()))
+        .when(Boolean(right), (el) => el.child(div().flex_none().text_color(t.dim).child(right))))
+      .when(open, (el) => el.child(div().px(10).pb(6).text_size(11.5).text_color(t.muted).whitespace_normal().child(body)));
+  }
+
+  stepItem(t, s) {
+    if (s.kind === "reasoning") return this.reasoningCard(t, s);
+    return this.stepRow(t, s, false);
+  }
+
+  stepRow(t, s, nested = false) {
     const icon = s.status === "running" ? "◐" : s.status === "error" ? "✗" : s.kind === "other" ? "·" : "✓";
     const tone = s.status === "running" ? t.working : s.status === "error" ? t.blocked : s.kind === "other" ? t.dim : t.done;
     const right = [s.at ? hms(s.at) : null, s.status === "running" ? "进行中" : secs(s.duration_s)].filter(Boolean).join(" · ");
+    const emptyMsg = s.kind === "message" && !String(s.text ?? "").trim();
     const text = lines(stepText(s.kind, s.text)).slice(0, 6).join("\n");
-    return h_flex().id(`ar-s-${s.i}`).px(12).py(2).gap(8).items_start().text_size(12)
+    return h_flex().id(`ar-s-${s.i}`).px(nested ? 10 : 12).py(2).gap(8).items_start().text_size(12)
       .child(div().w(12).flex_none().text_color(tone).child(icon))
       .child(v_flex().flex_1().min_w(0)
-        .child(div().whitespace_normal().text_color(s.kind === "other" ? t.dim : s.status === "error" ? t.blocked : t.foreground)
+        .child(div().whitespace_normal().text_color(s.kind === "other" || emptyMsg ? t.dim : s.status === "error" ? t.blocked : t.foreground)
           .when(s.kind === "command", (el) => el.font_family(this.mono()).text_size(11.5)).child(text))
         .when(Boolean(s.detail), (el) => el.child(div().text_color(t.dim).whitespace_normal().child(s.detail))))
       .when(Boolean(right), (el) => el.child(div().flex_none().text_color(t.dim).child(right)));
   }
 
-  // 第一个按钮随当前页：打开简报 / 结果 / 日志文件。
+  // 底部操作栏：运行中外部 run 提供二次确认停止；第一个常规按钮随当前页变化。
   actions(t, r) {
+    const live = LIVE.has(r.state);
+    const canStop = live && !isSubagent(r);
     const file = { brief: [r.paths?.prompt, "打开简报文件"], result: [r.paths?.final, "打开结果文件"], log: [r.paths?.stderr, "打开日志文件"] }[this.tab];
     const fileOk = Boolean(file?.[0]) && (this.tab !== "result" || Boolean(r.final_preview)) && (this.tab !== "brief" || Boolean(r.prompt_preview));
+    const stopBtns = [];
+    if (canStop) {
+      if (this.stopping === r.id) {
+        stopBtns.push(this.button(t, "ar-stopping", "正在停止…", null, false));
+      } else if (this.stopForce === r.id) {
+        stopBtns.push(this.button(t, "ar-stop-kill", "强制终止 (KILL)", (_e, cx) => this.stopRun(r.id, true, cx), true, "发送 SIGKILL 强制结束进程树", "blocked"));
+        stopBtns.push(this.button(t, "ar-stop-cancel", "取消", (_e, cx) => { this.stopForce = null; this.stopError = null; cx.notify(); }));
+      } else if (this.confirmStop === r.id) {
+        stopBtns.push(this.button(t, "ar-stop-ok", "确认停止？", (_e, cx) => this.stopRun(r.id, false, cx), true, "发送 SIGTERM 终止该外部运行", "blocked"));
+        stopBtns.push(this.button(t, "ar-stop-no", "取消", (_e, cx) => { this.confirmStop = null; cx.notify(); }));
+      } else {
+        stopBtns.push(this.button(t, "ar-stop", "停止", (_e, cx) => this.requestStop(r.id, cx), true, "停止当前运行中的外部 Agent", "blocked"));
+      }
+    }
     return h_flex().flex_none().px(12).py(8).gap(6).flex_wrap().border_t(1).border_color(t.border)
+      .children(stopBtns)
       .when(fileOk, (el) => el.child(this.button(t, "ar-file", file[1], () => { exec("open", [file[0]]); })))
       .child(this.button(t, "ar-open", "打开运行目录", () => { exec("open", [r.run_dir]); }))
       .child(this.button(t, "ar-copy", "复制目录路径", (_e, cx) => this.copy(cx, "ar-copy", r.run_dir)))
       .when(!isSubagent(r), (el) => el.child(this.button(t, "ar-resume", "复制续接命令", (_e, cx) => this.copy(cx, "ar-resume", r.resume_cmd), Boolean(r.resume_cmd),
-        r.resume_cmd ? (LIVE.has(r.state) ? "运行中续接会与当前运行冲突，等它结束再用" : null) : "还没有可续接的会话 id")))
+        r.resume_cmd ? (live ? "运行中续接会与当前运行冲突，等它结束再用" : null) : "还没有可续接的会话 id")))
       .when(Boolean(r.terminal), (el) => el.child(this.button(t, "ar-goto", "跳转终端 ↗", () => run("pane.focus", { terminal: r.terminal }))));
   }
 }

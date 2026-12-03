@@ -1,4 +1,4 @@
-# agent-runs-monitor 规格（v1：P1 数据层 + P2 Herdr 面板）
+# agent-runs-monitor 规格（v1.1：P1 数据层 + P2/P3 Herdr 面板）
 
 目标：在 Herdr 右侧面板里看到 Claude Code、Gemini（`agy`）、Codex CLI 三类主控会话派出的所有 agent 的实时情况：
 包括三端各自的内置子代理，以及通过包装脚本调起的外部 agent（`codex-run`、`agy-run`、`claude-run`）。
@@ -58,7 +58,7 @@ _registry/
   "started_at": 1796204400000,
   "ended_at": null,
   "exit_code": null,
-  "signal": null,                       // "TERM" | "INT" | "HUP" | null
+  "signal": null,                       // "TERM" | "INT" | "HUP" | "KILL" | null
   "final_bytes": null,                  // 结束时 final.md 的字节数（运行目录可能被后续运行复用）
   "result_status": null,                // agy / claude 结束时 result 事件的状态；codex 为 null
   "external_session": null,             // 结束时从 session.txt 回填
@@ -121,6 +121,7 @@ hook 永远退出 0；Claude / Codex hook 不向 stdout 输出，`agy-*` hook �
 agent-runs ls   [--json] [--terminal T] [--session SID] [--since DUR | --all]
                 [--quiet-after S] [--stall-after S] [--reconnect-stall S]
 agent-runs show <id> [--json] [--events N]
+agent-runs stop <id> [--force] [--timeout S] [--json]
 agent-runs hook session-start          # Claude SessionStart（读 stdin，stdout 为空）
 agent-runs hook ping                   # Claude SubagentStart/Stop、Codex SubagentStop
 agent-runs hook agy-session-start      # agy SessionStart（读 stdin，stdout 输出 {}）
@@ -133,6 +134,7 @@ agent-runs hook codex-session-start    # Codex SessionStart（读 stdin，stdout
 - 阈值缺省：`--quiet-after 180`、`--stall-after 600`、`--reconnect-stall 180`（秒）。
 - 无 `--json` 时打印人读的表格（宽度随意，供 Claude 主控和人在终端里看）。
 - `show` 的 id 不存在：stderr 报错，退出码 3。
+- `stop <id>`：只停止登记在 `runs/<id>.json` 中的外部 run。先用 `ps` 核验 `wrapper_pid` 与 `wrapper_lstart`，防 PID 复用误杀。默认发送 `SIGTERM` 并等待最多 `--timeout` 秒（缺省 5）；退出返回 0，超时未退出返回 1（`已发送 SIGTERM，进程仍在退出中`）。带 `--force` 时，若 `--timeout 0` 直接升级，否则等待超时后复核 `lstart`，对同进程组的 `child_pid` 与 `wrapper_pid` 发 `SIGKILL` 并原子回填 `state=killed`、`signal=KILL`、`exit_code=137`。已结束或进程已不在的 run 幂等返回 0（`stopped: false`）；内置子代理拒绝停止并返回退出码 2；找不到 id 返回退出码 3。
 - 排序：未结束的在前（按 started_at 升序），已结束的在后（按 ended_at 降序）。
 - 性能：`ls` 每个事件文件只从尾部读（≤256 KiB）；尾部没有会话 id 时另读首行（≤64 KiB）；20 条记录、单个 events.jsonl 2 MiB 时 `ls --json` < 200 ms（本机）。
 
@@ -195,6 +197,7 @@ agent-runs hook codex-session-start    # Codex SessionStart（读 stdin，stdout
   "workdir": "/abs", "sandbox": "workspace-write", "mode": "exec",
   "external_session": "...", "review_target": null, "resume_of": null,
   "tokens": {"input": 42000, "output": 3100, "cached": 30000, "reasoning": 900},  // 汇总不到为 null
+  "telemetry": {"duration_s": 60.0, "cache_hit_pct": 71.4, "output_tps": 51.7},  // 衍生遥测指标
   "steps": 37,                                       // show 做全量统计
   "timeline": [ Step, ... ],                         // 最近 N 步（--events，缺省 200），时间正序
   "stderr_tail": "...最后 40 行...",                  // 无文件为 ""
@@ -202,6 +205,8 @@ agent-runs hook codex-session-start    # Codex SessionStart（读 stdin，stdout
   "prompt_preview": "...简报前 64 KiB..."            // 外部 agent：prompt.md；Claude：transcript 第一条 user 消息的文本；无则 null
 }
 ```
+
+`telemetry`：`duration_s` 为总耗时秒数（保留 1 位小数）；`cache_hit_pct` 为缓存命中百分比（Codex 的 `input_tokens` 已含 `cached_input_tokens`，按 `cached / input` 计算；Claude 与 `agy` 为分离计数，按 `cached / (input + cached)` 计算；无 token 时为 null）；`output_tps` 在 `duration_s >= 1.0` 且 `output > 0` 时按 `output / duration_s` 估算平均输出速率，否则 null。
 
 `Step`：
 
@@ -258,13 +263,14 @@ agent-runs hook codex-session-start    # Codex SessionStart（读 stdin，stdout
 - 存活：
   - 最近事件是含 `Reconnecting` 的 `error`：距该事件文件 mtime 超过 `reconnect_stall` → `stalled`（reason "重连超过 N 分钟"），否则 `reconnecting`；
   - 否则按 `now - last_event_at`：`< quiet_after` → `running`；`< stall_after` → `quiet`；否则 `stalled`。
+  - 若当前处于 `running` 或 `quiet`，进一步检查最近 12 步中的动作步骤（`command | tool | error`，排除 `Reconnecting` 错误，跳过穿插的 `message`/`reasoning`）：若末尾连续出现 `>= 3` 次规范化文本相同的失败步骤，判为 `stalled`（reason `"连续 N 次重复失败：<摘要>"`）。
 - 不存活 → `orphaned`（reason "进程已不在，未登记结束"）。
 - 登记为 `done`：`exit_code==0`，且（agy）`result.status` 为 SUCCESS /（外部 claude）为 success、`final.md` 非空 → `done`；final.md 为空 → `failed`（reason "没有最终答复"）。
 - 登记为 `failed` → `failed`（reason "退出码 N"）；`killed` → `killed`（reason "收到 SIGTERM" 等）。
 
 内置子代理（Claude / Codex / agy）：
 - 正常完成 → `done`；Codex turn 失败 → `failed`；Codex `interrupted` 或 agy `killed` → `killed`。
-- 未结束：所属会话（或父外部 run）查活失败 → `orphaned`；否则按最近活动时间套用 running/quiet/stalled；**无登记会话且无法确认存活**且超 `stall_after` → `orphaned`。
+- 未结束：所属会话（或父外部 run）查活失败 → `orphaned`；否则按最近活动时间套用 running/quiet/stalled（`running`/`quiet` 同样执行上述连续 `>= 3` 次重复失败检测）；**无登记会话且无法确认存活**且超 `stall_after` → `orphaned`。
 
 `state` 全集：`running | reconnecting | quiet | stalled | done | failed | killed | orphaned`。
 
@@ -275,6 +281,7 @@ agent-runs hook codex-session-start    # Codex SessionStart（读 stdin，stdout
 | quiet / stalled（无新事件） | `N 分钟无新事件` |
 | reconnecting | `第 3/5 次重连`（取 Reconnecting 消息里的 n/m） |
 | stalled（重连过久） | `重连超过 N 分钟` |
+| stalled（重复失败） | `连续 N 次重复失败：<摘要>` |
 | failed（exit≠0） | `退出码 N` |
 | failed（无最终答复） | `没有最终答复` |
 | failed（agy result 非成功） | `结果状态 <status>` |
@@ -285,11 +292,11 @@ agent-runs hook codex-session-start    # Codex SessionStart（读 stdin，stdout
 
 ## 3. Herdr 面板（`herdr/agent-runs/`）
 
-- 只调用 CLI：`exec(<home>/.local/bin/agent-runs, ["ls","--json", ...])`、`show`。不直接解析事件文件。
+- 只调用 CLI：`exec(<home>/.local/bin/agent-runs, ["ls","--json", ...])`、`show`、`stop`。不直接解析事件文件。
 - 刷新：有未结束的 run 时每 2.5 s 一次 `ls`；全部结束时 10 s；另 `watchFolder(_registry)` 触发即刷（runs 与 sessions 都在其下）；刷新进行中再有请求则结束后补一次。窗口不可见时定时和监听都暂停。所有 IO 在 `cx.spawn` 里，`render` 只读内存状态；`checking()` 时不启动任何 IO。
 - 范围：默认"本终端"——聚焦终端的 `HC` 地址（`focused().terminal`）；聚焦不在终端上时保留上一个。可切"全部"。
-- 列表：顶部状态汇总；按会话分组（分组标题带主控类型 Claude/Gemini/Codex 与终端）；未结束的在前；已结束的折叠为"更早 (n)"。
-- 详情：动态（时间线，从旧到新，每步右侧为"开始时刻 · 耗时"；打开或停在底部时跟随最新一步）/ 简报 / 结果 / stderr（仅外部 run 显示）四页；动作：跳转终端、打开目录、复制路径、复制续接命令（仅外部 run 显示）；可展开成整页标签。
+- 列表：顶部状态汇总；按会话分组（分组标题带主控类型 Claude/Gemini/Codex 与终端）；未结束的在前；已结束的折叠为"更早 (n)"。支持仅限本面板视图的非破坏性管理（存入 `localStorage` `agent-runs.prefs`，不改底层日志）：置顶（`★`，置顶的已结束项永不折叠）、隐藏（`⊘`，底栏可切换显示/全部恢复）、行内重命名（`✎`）。
+- 详情：头部带衍生遥测条（耗时/步数、输入与缓存命中率、输出与估算 `tok/s`、推理 token）；动态（时间线，从旧到新，连续 `>=2` 条已完成的只读/检索工具步折叠为卡片，运行中与报错永不折叠；`reasoning` 思考步可展开/折叠；空文本 `message` 显示 `（无文本输出）`；每步右侧为"开始时刻 · 耗时"，打开或停在底部时跟随最新一步）/ 简报 / 结果 / stderr（仅外部 run 显示）四页；动作：运行中外部 run 提供二次确认的“停止”按钮（`SIGTERM` 超时后显示“强制终止 (KILL)”按钮，传 `--force --timeout 0`）、跳转终端、打开目录、复制路径、复制续接命令（仅外部 run 显示）；可展开成整页标签。
 - 通知：面板看到某 run 从未结束变为 done/failed/orphaned，或进入 stalled，弹 `notify()`：标题为"<类型><状态>"（如"Codex已完成"），正文一行为"<运行标题> · <状态原因>"（Herdr 通知只显示正文第一行）。不通知：前台内置子代理（主控本来就在等它）、killed（主动停止的）、30 s 内就结束的。首次加载不补发历史通知；多个面板副本之间同一事件只发一次；同一 run 恢复后再次卡住会再提醒。点通知在新标签里钉住该 run。Dock 角标显示当前处于 stalled 的数量（恢复或结束后自动消失）；失败类只用 toast 提示。
 
 ## 4. 验收（P1）

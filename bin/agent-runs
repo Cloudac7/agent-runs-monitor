@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import re
 import shlex
+import signal
 import sqlite3
 import subprocess
 import sys
@@ -377,6 +378,49 @@ class EventLog:
         step = self.display_step(self.current)
         return dict(kind=step["kind"], text=re.sub(r"\r\n|[\r\n]", " ", step["text"])[:160])
 
+    def recent_steps(self, count=12):
+        return [self.display_step(s) for s in list(self.steps.values())[-count:]]
+
+
+def thrashing_reason(steps):
+    """Detect >=3 consecutive identical failing command/tool/error steps."""
+    actions = [s for s in steps
+               if s["kind"] in ("command", "tool", "error")
+               and not (s["kind"] == "error" and "Reconnecting" in s["text"])]
+    if len(actions) < 3 or actions[-1]["status"] != "error":
+        return None
+    sig = re.sub(r"\s+", " ", actions[-1]["text"].strip())[:100]
+    if not sig:
+        return None
+    streak = 0
+    for step in reversed(actions):
+        if step["status"] != "error":
+            break
+        if re.sub(r"\s+", " ", step["text"].strip())[:100] != sig:
+            break
+        streak += 1
+    if streak >= 3:
+        return "连续 %d 次重复失败：%s" % (streak, sig[:60])
+    return None
+
+
+def compute_telemetry(kind, tokens, started_at, ended_at, clock):
+    end = ended_at if ended_at is not None else clock
+    duration_s = round(max(0.0, (end - started_at) / 1000.0), 1)
+    cache_hit_pct = None
+    output_tps = None
+    if tokens:
+        cached = tokens.get("cached") or 0
+        inp = tokens.get("input") or 0
+        out = tokens.get("output") or 0
+        # Codex input_tokens includes cached_input_tokens; Claude/agy keep them separate.
+        total_in = inp if kind == "codex" else inp + cached
+        if total_in > 0:
+            cache_hit_pct = round(100.0 * min(cached, total_in) / total_in, 1)
+        if duration_s >= 1.0 and out > 0:
+            output_tps = round(out / duration_s, 1)
+    return dict(duration_s=duration_s, cache_hit_pct=cache_hit_pct, output_tps=output_tps)
+
 
 class CodexLog(EventLog):
     reconnect = None
@@ -384,20 +428,58 @@ class CodexLog(EventLog):
     step_or_metadata = re.compile(rb'"(?:item\.(?:started|completed)|error|turn\.failed|thread\.started)"')
 
     def partial_events(self, lines):
-        # Only the last item and subsequent events affect current/reconnecting.
-        # Keep earlier session and failure records for resume and exit status.
+        # Keep the last step (plus up to 12 trailing failing steps for thrashing
+        # detection) and earlier session/failure metadata.
         recent = []
-        found_step = False
+        done = False
+        err_steps = 0
+        err_ids = set()
+        skips = 0
         for line in reversed(lines):
-            if found_step and b'"thread.started"' not in line and b'"turn.failed"' not in line:
+            if done and b'"thread.started"' not in line and b'"turn.failed"' not in line:
                 continue
-            if recent and not found_step and not self.step_or_metadata.search(line):
+            if recent and not done and not self.step_or_metadata.search(line):
                 continue
             event = self.decode(line)
-            if event is not None:
-                recent.append(event)
-                if event.get("type") in ("item.started", "item.completed", "error", "turn.failed"):
-                    found_step = True
+            if event is None:
+                continue
+            recent.append(event)
+            tag = event.get("type")
+            if tag == "error":
+                if "Reconnecting" in event.get("message", ""):
+                    if err_steps == 0 and skips == 0:
+                        done = True
+                else:
+                    err_steps += 1
+                    if err_steps >= 12:
+                        done = True
+            elif tag == "turn.failed":
+                err_steps += 1
+                if err_steps >= 12:
+                    done = True
+            elif tag in ("item.started", "item.completed"):
+                item = event.get("item")
+                if not isinstance(item, dict):
+                    done = True
+                    continue
+                itype, iid = item.get("type"), item.get("id")
+                if itype == "command_execution":
+                    if tag == "item.completed" and item.get("exit_code") not in (None, 0):
+                        err_steps += 1
+                        if iid is not None:
+                            err_ids.add(iid)
+                        if err_steps >= 12:
+                            done = True
+                    elif tag == "item.started" and iid in err_ids:
+                        continue
+                    else:
+                        done = True
+                elif itype in ("agent_message", "reasoning"):
+                    skips += 1
+                    if skips >= 12:
+                        done = True
+                else:
+                    done = True
         return reversed(recent)
 
     def feed(self, event):
@@ -449,15 +531,46 @@ class AgyLog(EventLog):
         # Stream updates may repeat the same step thousands of times. Keep
         # the final snapshot, reconstructing only its displayed message prefix.
         last = None
-        for line in reversed(lines):
+        last_pos = -1
+        for pos in range(len(lines) - 1, -1, -1):
+            line = lines[pos]
             if b'"step_update"' in line:
                 event = self.decode(line)
                 if event and event.get("event") == "step_update":
                     last = event
+                    last_pos = pos
                     break
         index = last["step_update"]["step_index"] if last else -1
         message = last is not None and last["step_update"]["step_type"] == "agent_response"
+        last_state = last["step_update"]["state"] if last else ""
+        tail_by_idx = {}
+        if last is not None and index > 0 and (message or "ERROR" in last_state or "FAIL" in last_state):
+            floor = max(0, index - 12)
+            for pos in range(last_pos - 1, -1, -1):
+                line = lines[pos]
+                if b'"step_update"' not in line:
+                    continue
+                field = self.index_field.search(line)
+                if field and line.find(b'"step_index"', field.end()) == -1:
+                    hint = int(field[1])
+                    if hint >= index or hint in tail_by_idx:
+                        continue
+                    if hint < floor:
+                        break
+                event = self.decode(line)
+                if event is None or event.get("event") != "step_update":
+                    continue
+                si = event["step_update"]["step_index"]
+                if si < floor:
+                    break
+                if si < index and si not in tail_by_idx:
+                    tail_by_idx[si] = event
+                    st = event["step_update"]
+                    if st.get("tool_name") and "ERROR" not in st["state"] and "FAIL" not in st["state"]:
+                        break
         self.last_index = index
+        for si in sorted(tail_by_idx):
+            yield tail_by_idx[si]
         for line in lines:
             if b'"step_update"' in line:
                 field = self.index_field.search(line)
@@ -531,6 +644,9 @@ class AgyLog(EventLog):
 
     def timeline(self, limit):
         return [self.steps[i] for i in sorted(self.steps)[-limit:]] if limit else []
+
+    def recent_steps(self, count=12):
+        return [self.steps[i] for i in sorted(self.steps)[-count:]]
 
 
 class ClaudeLog(EventLog):
@@ -996,7 +1112,7 @@ def head_external_session(record):
     return head.external_session
 
 
-def superseded_run(record, snapshot, limit):
+def superseded_run(record, snapshot, clock, limit):
     """An earlier run whose output directory a later run reused: its files now
     belong to the later run, so only the registry record speaks for it."""
     state, reason = record["state"], "运行目录已被后续运行复用"
@@ -1023,7 +1139,9 @@ def superseded_run(record, snapshot, limit):
         run.update(sandbox=record["sandbox"], mode=record["mode"],
                    external_session=ext_session,
                    review_target=record["review_target"], resume_of=record["resume_of"],
-                   tokens=None, timeline=[], stderr_tail="", final_preview=None, prompt_preview=None)
+                   tokens=None, telemetry=compute_telemetry(record["kind"], None, record["started_at"],
+                                                            record["ended_at"], clock),
+                   timeline=[], stderr_tail="", final_preview=None, prompt_preview=None)
     return run, ext_session
 
 
@@ -1039,6 +1157,10 @@ def external_run(record, snapshot, clock, thresholds, limit):
     final_stat = file_stat(paths["final"])
     state, reason = external_state(record, log, last, event_time, final_stat and final_stat.st_size,
                                    clock, thresholds, snapshot)
+    if state in ("running", "quiet"):
+        thrash = thrashing_reason(log.recent_steps())
+        if thrash:
+            state, reason = "stalled", thrash
     ext_session = record.get("external_session") or log.external_session
     resume_cmd = resume_command(kind, record["workdir"], ext_session)
     run = dict(id=record["run_id"], kind=kind, source="external", title=record["title"],
@@ -1052,7 +1174,9 @@ def external_run(record, snapshot, clock, thresholds, limit):
     if limit is not None:
         run.update(sandbox=record["sandbox"], mode=record["mode"],
                    external_session=ext_session, review_target=record["review_target"],
-                   resume_of=record["resume_of"], tokens=log.tokens, timeline=log.timeline(limit),
+                   resume_of=record["resume_of"], tokens=log.tokens,
+                   telemetry=compute_telemetry(kind, log.tokens, record["started_at"], record["ended_at"], clock),
+                   timeline=log.timeline(limit),
                    stderr_tail=stderr_tail(paths["stderr"]), final_preview=file_preview(paths["final"]),
                    prompt_preview=file_preview(paths["prompt"]))
     return run, ext_session
@@ -1086,6 +1210,10 @@ def claude_run(meta_path, sid, session, snapshot, clock, thresholds, limit, cuto
         state, reason = idle_state(age, thresholds)
         if session is None and age >= thresholds["stall_after"] * 1000:
             state, reason = "orphaned", "所属会话已结束，子代理未完成"
+        elif state in ("running", "quiet"):
+            thrash = thrashing_reason(log.recent_steps())
+            if thrash:
+                state, reason = "stalled", thrash
     agent_id = meta_path.name[len("agent-"):-len(".meta.json")]
     run = dict(id="claude-" + agent_id, kind="claude", source="subagent", title=meta["description"],
                subtype=meta["agentType"], model=meta.get("model"), effort=None,
@@ -1100,6 +1228,7 @@ def claude_run(meta_path, sid, session, snapshot, clock, thresholds, limit, cuto
         preview = truncate_preview(log.last_text) if state == "done" else None
         run.update(sandbox=None, mode=None,
                    external_session=None, review_target=None, resume_of=None, tokens=log.tokens,
+                   telemetry=compute_telemetry("claude", log.tokens, started, ended, clock),
                    timeline=log.timeline(limit), stderr_tail="", final_preview=preview,
                    prompt_preview=truncate_preview(log.prompt))
     return run
@@ -1328,7 +1457,7 @@ def codex_subagents(codex_home, sessions, ext_parents, snapshot, clock, threshol
                 continue
 
             turn = None
-            step_count, last_item, items = 0, None, []
+            step_count, last_item, fetched = 0, None, []
             if history_con is not None:
                 turn = history_con.execute("""
                     SELECT status, error_json, started_at, completed_at, final_agent_item_id
@@ -1336,19 +1465,15 @@ def codex_subagents(codex_home, sessions, ext_parents, snapshot, clock, threshol
                 """, (tid,)).fetchone()
                 step_count = history_con.execute(
                     "SELECT COUNT(*) FROM thread_items WHERE thread_id = ?", (tid,)).fetchone()[0]
-                if limit is not None and limit > 0:
-                    items = history_con.execute("""
-                        SELECT item_type, item_json, created_at_ms, started_at_ms, completed_at_ms
-                        FROM thread_items WHERE thread_id = ? ORDER BY rollout_ordinal DESC LIMIT ?
-                    """, (tid, limit)).fetchall()
-                    items.reverse()
-                    if items:
-                        last_item = items[-1]
-                else:
-                    last_item = history_con.execute("""
-                        SELECT item_type, item_json, created_at_ms, started_at_ms, completed_at_ms
-                        FROM thread_items WHERE thread_id = ? ORDER BY rollout_ordinal DESC LIMIT 1
-                    """, (tid,)).fetchone()
+                turn_is_live = turn is None or turn["status"] not in ("completed", "failed", "interrupted")
+                fetch = max(limit or 0, 12 if turn_is_live else 1)
+                fetched = history_con.execute("""
+                    SELECT item_type, item_json, created_at_ms, started_at_ms, completed_at_ms
+                    FROM thread_items WHERE thread_id = ? ORDER BY rollout_ordinal DESC LIMIT ?
+                """, (tid, fetch)).fetchall()
+                fetched.reverse()
+                if fetched:
+                    last_item = fetched[-1]
 
             started = row["created_ms"]
             updated = row["updated_ms"]
@@ -1357,6 +1482,20 @@ def codex_subagents(codex_home, sessions, ext_parents, snapshot, clock, threshol
                 last_item_ms = max(t for t in (last_item["completed_at_ms"], last_item["started_at_ms"],
                                                last_item["created_at_ms"]) if t is not None)
             last_event = max((t for t in (updated, last_item_ms) if t is not None), default=started)
+
+            current = None
+            timeline = []
+            recent_steps = []
+            if fetched:
+                base_i = max(0, step_count - len(fetched))
+                all_steps = [codex_item_step(base_i + idx, it["item_type"], it["item_json"],
+                                             it["created_at_ms"], it["started_at_ms"], it["completed_at_ms"])
+                             for idx, it in enumerate(fetched)]
+                recent_steps = all_steps[-12:]
+                if limit is not None and limit > 0:
+                    timeline = all_steps[-limit:]
+                step = all_steps[-1]
+                current = dict(kind=step["kind"], text=re.sub(r"\r\n|[\r\n]", " ", step["text"])[:160])
 
             ended = None
             turn_status = turn["status"] if turn is not None else None
@@ -1378,27 +1517,16 @@ def codex_subagents(codex_home, sessions, ext_parents, snapshot, clock, threshol
                     state, reason = idle_state(age, thresholds)
                     if parent_alive is None and age >= thresholds["stall_after"] * 1000:
                         state, reason = "orphaned", "所属会话已结束，子代理未完成"
+                    elif state in ("running", "quiet"):
+                        thrash = thrashing_reason(recent_steps)
+                        if thrash:
+                            state, reason = "stalled", thrash
 
             agent_path = row["agent_path"] or ""
             path_label = agent_path[len("/root/"):] if agent_path.startswith("/root/") else agent_path.lstrip("/")
             title = (row["title"].strip() or path_label or (row["agent_nickname"] or "")
                      or extract_title(row["first_user_message"] or "") or tid[:8])[:60]
             subtype = row["agent_role"] or (row["agent_nickname"] if row["agent_nickname"] != title else None)
-
-            current = None
-            timeline = []
-            if limit is not None and items:
-                base_i = step_count - len(items)
-                timeline = [codex_item_step(base_i + idx, it["item_type"], it["item_json"],
-                                            it["created_at_ms"], it["started_at_ms"], it["completed_at_ms"])
-                            for idx, it in enumerate(items)]
-                step = timeline[-1]
-                current = dict(kind=step["kind"], text=re.sub(r"\r\n|[\r\n]", " ", step["text"])[:160])
-            elif last_item is not None:
-                step = codex_item_step(max(0, step_count - 1), last_item["item_type"], last_item["item_json"],
-                                       last_item["created_at_ms"], last_item["started_at_ms"],
-                                       last_item["completed_at_ms"])
-                current = dict(kind=step["kind"], text=re.sub(r"\r\n|[\r\n]", " ", step["text"])[:160])
 
             rollout = Path(row["rollout_path"]) if row["rollout_path"] else None
             rollout_exists = rollout is not None and rollout.exists()
@@ -1440,7 +1568,9 @@ def codex_subagents(codex_home, sessions, ext_parents, snapshot, clock, threshol
                 if tokens is None and row["tokens_used"]:
                     tokens = dict(input=row["tokens_used"], output=0, cached=0, reasoning=0)
                 run.update(sandbox=None, mode=None, external_session=None, review_target=None,
-                           resume_of=None, tokens=tokens, timeline=timeline, stderr_tail="",
+                           resume_of=None, tokens=tokens,
+                           telemetry=compute_telemetry("codex", tokens, started, ended, clock),
+                           timeline=timeline, stderr_tail="",
                            final_preview=final_preview, prompt_preview=truncate_preview(prompt))
             results.append(run)
         return results
@@ -1549,6 +1679,10 @@ def agy_subagents(agy_home, sessions, ext_parents, snapshot, clock, thresholds,
                 state, reason = idle_state(age, thresholds)
                 if parent_alive is None and age >= thresholds["stall_after"] * 1000:
                     state, reason = "orphaned", "所属会话已结束，子代理未完成"
+                elif state in ("running", "quiet"):
+                    thrash = thrashing_reason(log.recent_steps())
+                    if thrash:
+                        state, reason = "stalled", thrash
 
             workdir = None
             if row["workspace_uris"]:
@@ -1575,7 +1709,9 @@ def agy_subagents(agy_home, sessions, ext_parents, snapshot, clock, thresholds,
             if limit is not None:
                 final_text = log.last_text or log.last_response
                 run.update(sandbox=None, mode=None, external_session=None, review_target=None,
-                           resume_of=None, tokens=log.tokens, timeline=log.timeline(limit),
+                           resume_of=None, tokens=log.tokens,
+                           telemetry=compute_telemetry("agy", log.tokens, started, ended, clock),
+                           timeline=log.timeline(limit),
                            stderr_tail="",
                            final_preview=truncate_preview(final_text) if state == "done" else None,
                            prompt_preview=truncate_preview(log.prompt))
@@ -1640,7 +1776,7 @@ def inventory(clock, thresholds, cutoff=None, terminal=None, sid=None, wanted=No
         if newest[os.path.realpath(record["run_dir"])][1] == record["run_id"]:
             run, ext_sid = external_run(record, snapshot, clock, thresholds, limit)
         else:
-            run, ext_sid = superseded_run(record, snapshot, limit)
+            run, ext_sid = superseded_run(record, snapshot, clock, limit)
         run["terminal"] = run_terminal(record, sessions)
         runs.append(run)
         if ext_sid and record["kind"] in ("codex", "agy"):
@@ -1711,6 +1847,91 @@ def nonnegative(text):
     return value
 
 
+def write_json_atomic(path, payload):
+    tmp = tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False)
+    try:
+        with tmp:
+            json.dump(payload, tmp, ensure_ascii=False)
+            tmp.write("\n")
+        os.replace(tmp.name, path)
+    finally:
+        Path(tmp.name).unlink(missing_ok=True)
+
+
+def wait_pid_exit(pid, timeout_s, record_path=None):
+    deadline = time.monotonic() + timeout_s
+    while True:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True
+        except PermissionError:
+            return False
+        if record_path is not None and read_json(record_path)["state"] != "running":
+            # Wrapper finished recording its exit (process may briefly linger or be zombie).
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.05)
+
+
+def stop_run(ident, force=False, timeout_s=5):
+    if not ident or Path(ident).name != ident or ident in (".", ".."):
+        return 3, dict(id=ident, stopped=False, state=None, signal=None, message="找不到 " + ident)
+    path = registry_root() / "runs" / (ident + ".json")
+    if not path.exists():
+        found = inventory(now_ms(), DEFAULT_THRESHOLDS, wanted=ident, limit=0)["runs"]
+        if found:
+            return 2, dict(id=ident, stopped=False, state=found[0]["state"], signal=None,
+                           message="内置子代理不支持直接停止，请在所属主控会话里中断")
+        return 3, dict(id=ident, stopped=False, state=None, signal=None, message="找不到 " + ident)
+    record = read_json(path)
+    if record["state"] != "running":
+        return 0, dict(id=ident, stopped=False, state=record["state"], signal=record.get("signal"),
+                       message="已结束")
+    pid, lstart = record["wrapper_pid"], record["wrapper_lstart"]
+    if not alive(processes([pid]), pid, lstart):
+        latest = read_json(path)
+        state = latest["state"] if latest["state"] != "running" else "orphaned"
+        msg = "已结束" if latest["state"] != "running" else "进程已不在"
+        return 0, dict(id=ident, stopped=False, state=state, signal=latest.get("signal"), message=msg)
+    if not (force and timeout_s == 0):
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except ProcessLookupError:
+            latest = read_json(path)
+            sig = latest.get("signal") or ("TERM" if latest["state"] == "killed" else None)
+            return 0, dict(id=ident, stopped=True, state=latest["state"], signal=sig, message="已停止")
+        if wait_pid_exit(pid, timeout_s, path):
+            latest = read_json(path)
+            sig = latest.get("signal") or ("TERM" if latest["state"] == "killed" else None)
+            return 0, dict(id=ident, stopped=True, state=latest["state"], signal=sig, message="已停止")
+        if not force:
+            return 1, dict(id=ident, stopped=False, state="running", signal="TERM",
+                           message="已发送 SIGTERM，进程仍在退出中")
+    # Re-verify PID lstart before SIGKILL so a recycled PID is never touched.
+    if alive(processes([pid]), pid, lstart):
+        latest = read_json(path)
+        child = latest.get("child_pid")
+        pgid = latest.get("pgid")
+        if child is not None and pgid is not None:
+            try:
+                if os.getpgid(child) == pgid:
+                    os.kill(child, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        wait_pid_exit(pid, 0.5)
+    latest = read_json(path)
+    if latest["state"] == "running":
+        latest.update(state="killed", signal="KILL", exit_code=137, ended_at=now_ms())
+        write_json_atomic(path, latest)
+    return 0, dict(id=ident, stopped=True, state=latest["state"], signal="KILL", message="已强制终止")
+
+
 def print_table(runs):
     print("ID\t类型\t状态\t标题\t最近一步")
     for run in runs:
@@ -1735,6 +1956,11 @@ def main():
     show.add_argument("id")
     show.add_argument("--json", action="store_true")
     show.add_argument("--events", type=nonnegative, default=200)
+    stop = commands.add_parser("stop")
+    stop.add_argument("id")
+    stop.add_argument("--force", action="store_true")
+    stop.add_argument("--timeout", type=nonnegative, default=5)
+    stop.add_argument("--json", action="store_true")
     hook = commands.add_parser("hook")
     hook.add_argument("event", choices=["session-start", "ping", "agy-session-start", "agy-ping", "codex-session-start"])
     args = parser.parse_args()
@@ -1755,6 +1981,15 @@ def main():
         if args.event.startswith("agy-"):
             print("{}")
         return 0
+    if args.command == "stop":
+        code, result = stop_run(args.id, force=args.force, timeout_s=args.timeout)
+        if args.json:
+            print(json.dumps(result, ensure_ascii=False))
+        elif code in (2, 3):
+            print("agent-runs: " + result["message"], file=sys.stderr)
+        else:
+            print("%s\t%s\t%s" % (result["id"], result["state"], result["message"]))
+        return code
     clock = now_ms()
     if args.command == "ls":
         thresholds = {k: getattr(args, k) for k in DEFAULT_THRESHOLDS}
