@@ -1170,6 +1170,80 @@ class MultiHostTests(RunCase):
         self.assertEqual(by_id["codex-reconn"]["state"], "reconnecting")
         self.assertEqual(by_id["codex-done-err"]["state"], "done")
 
+    def test_repeated_failures_in_long_transcripts_agree_between_ls_and_show(self):
+        # Transcripts past the 256 KiB tail budget: ls reads only the tail, show reads it all.
+        def claude_pair(tid, name, error, content, description="run tests"):
+            return [{"type": "assistant", "timestamp": "2026-12-03T01:00:00Z",
+                     "message": {"content": [{"type": "tool_use", "id": tid, "name": name,
+                                              "input": {"description": description, "file_path": "/f"}}]}},
+                    {"type": "user", "timestamp": "2026-12-03T01:00:01Z",
+                     "message": {"content": [{"type": "tool_result", "tool_use_id": tid,
+                                              "is_error": error, "content": content}]}}]
+
+        earlier = [e for i in range(150) for e in claude_pair("ok-%d" % i, "Read", False, "x" * 2000)]
+        failing = [e for i in range(3) for e in claude_pair("bad-%d" % i, "Bash", True, "fail")]
+        # Same failures, each followed by a successful edit: not a loop.
+        mixed = [e for i in range(3) for e in claude_pair("bad-%d" % i, "Bash", True, "fail")
+                 + claude_pair("edit-%d" % i, "Edit", False, "ok", "fix")]
+
+        self.session("s-long")
+        for ident, events in (("loop", earlier + failing), ("mixed", earlier + mixed)):
+            log = self.agent("s-long", ident, finished=False)
+            log.write_text("".join(json.dumps(e) + "\n" for e in events))
+            self.assertGreater(log.stat().st_size, 256 * 1024)
+
+        self.external("claude-ext-loop", "claude", state="running", exit_code=None, ended_at=None)
+        init = {"type": "system", "subtype": "init", "session_id": "ext-session", "model": "claude-sample"}
+        stream = [init] + [dict(e, session_id="ext-session") for e in earlier + failing]
+        (self.artifacts / "claude-ext-loop/events.jsonl").write_text("".join(json.dumps(e) + "\n" for e in stream))
+
+        self.put("sessions", "agy-host-long", dict(
+            schema=1, host="agy", session_id="agy-host-long", cwd=str(self.work),
+            pid=os.getpid(), lstart=LSTART, hc_terminal="t5",
+            started_at=self.now - 10000, updated_at=self.now))
+        con = self.make_agy_db()
+        recent_iso = time.strftime("%Y-%m-%d %H:%M:%S+00:00", time.gmtime(self.now / 1000))
+        con.execute("INSERT INTO conversation_summaries VALUES (" + ",".join("?" * 14) + ")",
+                    ("agy-long", "", "", 6, recent_iso, json.dumps(["file://" + str(self.work)]),
+                     "CASCADE_RUN_STATUS_RUNNING", "", "p", "research", "agy-host-long", 1, 1, 0))
+        con.commit()
+        con.close()
+        tdir = self.agy_home / "brain/agy-long/.system_generated/logs"
+        tdir.mkdir(parents=True)
+        lines = [{"type": "USER_INPUT", "created_at": "2026-12-03T00:59:00Z",
+                  "content": "<USER_REQUEST>Find the bug</USER_REQUEST>"}]
+        for idx in range(150):
+            lines.append({"type": "PLANNER_RESPONSE", "created_at": "2026-12-03T01:00:00Z",
+                          "tool_calls": [{"name": "view_file", "args": {"Path": '"/f%d"' % idx}}]})
+            lines.append({"type": "GENERIC", "status": "DONE", "created_at": "2026-12-03T01:00:00Z",
+                          "content": "x" * 2000})
+        lines.append({"type": "USER_INPUT", "created_at": "2026-12-03T01:00:00Z", "content": "Keep going"})
+        for idx in range(3):
+            lines.append({"type": "PLANNER_RESPONSE", "created_at": "2026-12-03T01:00:01Z",
+                          "tool_calls": [{"name": "read_file", "args": {"Path": '"/missing.txt"'}}]})
+            lines.append({"type": "GENERIC", "status": "ERROR", "created_at": "2026-12-03T01:00:01Z",
+                          "content": "not found"})
+        transcript = tdir / "transcript.jsonl"
+        transcript.write_text("".join(json.dumps(e) + "\n" for e in lines))
+        self.assertGreater(transcript.stat().st_size, 256 * 1024)
+
+        listed = {r["id"]: r for r in self.data("ls")["runs"]}
+        expected = {
+            "claude-loop": ("stalled", "连续 3 次重复失败：Bash run tests"),
+            "claude-mixed": ("running", None),
+            "claude-ext-loop": ("stalled", "连续 3 次重复失败：Bash run tests"),
+            "agy-sub-agy-long": ("stalled", "连续 3 次重复失败：read_file /missing.txt"),
+        }
+        for rid, outcome in expected.items():
+            with self.subTest(run=rid):
+                shown = self.data("show", rid)
+                for run in (listed[rid], shown):
+                    self.assertEqual((run["state"], run["state_reason"]), outcome)
+                self.assertEqual(listed[rid]["current"], shown["current"])
+                self.assertEqual(listed[rid]["title"], shown["title"])
+        # No title in the database: both take it from the brief on the first line.
+        self.assertEqual(listed["agy-sub-agy-long"]["title"], "Find the bug")
+
     def test_stop_command_graceful_force_safety_and_errors(self):
         # 1. Graceful stop of a live codex-run wrapper via SIGTERM.
         gate = self.base / "stop-gate"

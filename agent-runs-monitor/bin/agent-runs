@@ -24,6 +24,7 @@ PREVIEW_LIMIT = 64 * 1024
 HEAD_LIMIT = 64 * 1024  # first event of a log, for its session id
 FINISHED = {"done", "failed", "killed", "orphaned"}
 DEFAULT_THRESHOLDS = {"quiet_after": 180, "stall_after": 600, "reconnect_stall": 180}
+RECENT_STEPS = 12  # the repeated-failure check looks at this many latest steps
 
 
 def now_ms():
@@ -387,7 +388,7 @@ class EventLog:
         step = self.display_step(self.current)
         return dict(kind=step["kind"], text=re.sub(r"\r\n|[\r\n]", " ", step["text"])[:160])
 
-    def recent_steps(self, count=12):
+    def recent_steps(self, count=RECENT_STEPS):
         return [self.display_step(s) for s in list(self.steps.values())[-count:]]
 
 
@@ -437,7 +438,7 @@ class CodexLog(EventLog):
     step_or_metadata = re.compile(rb'"(?:item\.(?:started|completed)|error|turn\.failed|thread\.started)"')
 
     def partial_events(self, lines):
-        # Keep the last step (plus up to 12 trailing failing steps for thrashing
+        # Keep the last step (plus up to RECENT_STEPS trailing failing steps for thrashing
         # detection) and earlier session/failure metadata.
         recent = []
         done = False
@@ -460,11 +461,11 @@ class CodexLog(EventLog):
                         done = True
                 else:
                     err_steps += 1
-                    if err_steps >= 12:
+                    if err_steps >= RECENT_STEPS:
                         done = True
             elif tag == "turn.failed":
                 err_steps += 1
-                if err_steps >= 12:
+                if err_steps >= RECENT_STEPS:
                     done = True
             elif tag in ("item.started", "item.completed"):
                 item = event.get("item")
@@ -477,7 +478,7 @@ class CodexLog(EventLog):
                         err_steps += 1
                         if iid is not None:
                             err_ids.add(iid)
-                        if err_steps >= 12:
+                        if err_steps >= RECENT_STEPS:
                             done = True
                     elif tag == "item.started" and iid in err_ids:
                         continue
@@ -485,7 +486,7 @@ class CodexLog(EventLog):
                         done = True
                 elif itype in ("agent_message", "reasoning"):
                     skips += 1
-                    if skips >= 12:
+                    if skips >= RECENT_STEPS:
                         done = True
                 else:
                     done = True
@@ -554,7 +555,7 @@ class AgyLog(EventLog):
         last_state = last["step_update"]["state"] if last else ""
         tail_by_idx = {}
         if last is not None and index > 0 and (message or "ERROR" in last_state or "FAIL" in last_state):
-            floor = max(0, index - 12)
+            floor = max(0, index - RECENT_STEPS)
             for pos in range(last_pos - 1, -1, -1):
                 line = lines[pos]
                 if b'"step_update"' not in line:
@@ -654,7 +655,7 @@ class AgyLog(EventLog):
     def timeline(self, limit):
         return [self.steps[i] for i in sorted(self.steps)[-limit:]] if limit else []
 
-    def recent_steps(self, count=12):
+    def recent_steps(self, count=RECENT_STEPS):
         return [self.steps[i] for i in sorted(self.steps)[-count:]]
 
 
@@ -670,31 +671,39 @@ class ClaudeLog(EventLog):
         # every one carrying the whole message's usage.
         self.counted = set()
 
+    @staticmethod
+    def steps_back(event, pending):
+        """Steps an assistant or user record adds, read from the end: a tool result
+        waits in pending for its tool use, which can be in an earlier turn."""
+        content = event["message"].get("content", [])
+        if event["type"] == "user":
+            if isinstance(content, list):
+                pending.update(b["tool_use_id"] for b in content if b["type"] == "tool_result")
+            return 0
+        if isinstance(content, str):
+            return 1
+        count = 0
+        for block in content:
+            if block["type"] == "tool_use":
+                pending.discard(block["id"])
+                count += 1
+            elif block["type"] == "text":
+                count += 1
+        return count
+
     def partial_events(self, lines):
-        # Beyond the last assistant step only tool results can change current.
-        # Read back to their matching tool uses, which can be in an earlier turn.
+        # Back far enough for the last RECENT_STEPS steps, each with its result,
+        # so ls sees the same latest steps as a full read.
         recent = []
         pending = set()
-        found_step = False
+        steps = 0
         for line in reversed(lines):
             event = self.decode(line)
             if event is None or event.get("type") not in ("assistant", "user"):
                 continue
             recent.append(event)
-            content = event["message"].get("content", [])
-            if event["type"] == "assistant":
-                if isinstance(content, str):
-                    found_step = True
-                else:
-                    for block in content:
-                        if block["type"] == "tool_use":
-                            pending.discard(block["id"])
-                            found_step = True
-                        elif block["type"] == "text":
-                            found_step = True
-            elif not found_step and isinstance(content, list):
-                pending.update(b["tool_use_id"] for b in content if b["type"] == "tool_result")
-            if found_step and not pending:
+            steps += self.steps_back(event, pending)
+            if steps >= RECENT_STEPS and not pending:
                 break
         return reversed(recent)
 
@@ -747,11 +756,13 @@ class ClaudeStreamLog(ClaudeLog):
     """Output of `claude -p --output-format stream-json --verbose`."""
 
     def partial_events(self, lines):
+        # As for subagents, plus every init and result record in the tail.
         recent = []
         pending = set()
-        found_step = False
+        steps = 0
         for line in reversed(lines):
-            if found_step and not pending and b'"system"' not in line and b'"result"' not in line:
+            enough = steps >= RECENT_STEPS and not pending
+            if enough and b'"system"' not in line and b'"result"' not in line:
                 continue
             event = self.decode(line)
             if event is None:
@@ -759,25 +770,9 @@ class ClaudeStreamLog(ClaudeLog):
             tag = event.get("type")
             if tag in ("system", "result"):
                 recent.append(event)
-                continue
-            if found_step and not pending:
-                continue
-            if tag not in ("assistant", "user"):
-                continue
-            recent.append(event)
-            content = event["message"].get("content", [])
-            if tag == "assistant":
-                if isinstance(content, str):
-                    found_step = True
-                else:
-                    for block in content:
-                        if block["type"] == "tool_use":
-                            pending.discard(block["id"])
-                            found_step = True
-                        elif block["type"] == "text":
-                            found_step = True
-            elif not found_step and isinstance(content, list):
-                pending.update(b["tool_use_id"] for b in content if b["type"] == "tool_result")
+            elif not enough and tag in ("assistant", "user"):
+                recent.append(event)
+                steps += self.steps_back(event, pending)
         return reversed(recent)
 
     def feed(self, event):
@@ -849,24 +844,26 @@ class AgyTranscriptLog(EventLog):
         super().__init__()
         self.pending_tools = deque()
 
+    @staticmethod
+    def response_steps(event):
+        """Steps feed() makes of a PLANNER_RESPONSE."""
+        calls = event.get("tool_calls") or []
+        return len(calls) + (1 if event.get("content") or (not calls and event.get("thinking")) else 0)
+
     def partial_events(self, lines):
+        # Back to a planner response, so the GENERIC results after it pair with
+        # its calls, far enough for the last RECENT_STEPS steps.
         recent = []
-        found_step = False
+        steps = 0
         for line in reversed(lines):
             event = self.decode(line)
             if event is None:
                 continue
-            tag = event.get("type")
-            if tag == "PLANNER_RESPONSE":
-                recent.append(event)
-                if event.get("tool_calls") or event.get("content") or event.get("thinking"):
-                    found_step = True
-            elif tag == "GENERIC" and not found_step:
-                recent.append(event)
-            elif tag in ("SYSTEM_MESSAGE", "USER_INPUT") and not found_step:
-                recent.append(event)
-            if found_step:
-                break
+            recent.append(event)
+            if event.get("type") == "PLANNER_RESPONSE":
+                steps += self.response_steps(event)
+                if steps >= RECENT_STEPS:
+                    break
         return reversed(recent)
 
     def feed(self, event):
@@ -1051,7 +1048,7 @@ def parse_log(path, kind, full, external=None):
             log.external_session = head.external_session
             if log.model is None:
                 log.model = head.model
-        elif not log.complete and not external and kind == "agy" and log.prompt is None:
+        elif not log.complete and not external and kind == "agy":
             # First line carries the subagent prompt (for title) and start timestamp.
             stream.seek(0)
             head = AgyTranscriptLog()
@@ -1517,7 +1514,7 @@ def codex_subagents(codex_home, sessions, ext_parents, snapshot, clock, threshol
                 step_count = history_con.execute(
                     "SELECT COUNT(*) FROM thread_items WHERE thread_id = ?", (tid,)).fetchone()[0]
                 turn_is_live = turn is None or turn["status"] not in ("completed", "failed", "interrupted")
-                fetch = max(limit or 0, 12 if turn_is_live else 1)
+                fetch = max(limit or 0, RECENT_STEPS if turn_is_live else 1)
                 fetched = history_con.execute("""
                     SELECT item_type, item_json, created_at_ms, started_at_ms, completed_at_ms
                     FROM thread_items WHERE thread_id = ? ORDER BY rollout_ordinal DESC LIMIT ?
@@ -1542,7 +1539,7 @@ def codex_subagents(codex_home, sessions, ext_parents, snapshot, clock, threshol
                 all_steps = [codex_item_step(base_i + idx, it["item_type"], it["item_json"],
                                              it["created_at_ms"], it["started_at_ms"], it["completed_at_ms"])
                              for idx, it in enumerate(fetched)]
-                recent_steps = all_steps[-12:]
+                recent_steps = all_steps[-RECENT_STEPS:]
                 if limit is not None and limit > 0:
                     timeline = all_steps[-limit:]
                 step = all_steps[-1]

@@ -136,7 +136,7 @@ agent-runs hook codex-session-start    # Codex SessionStart（读 stdin，stdout
 - `show` 的 id 不存在：stderr 报错，退出码 3。
 - `stop <id>`：只停止登记在 `runs/<id>.json` 中的外部 run。先用 `ps` 核验 `wrapper_pid` 与 `wrapper_lstart`，防 PID 复用误杀。默认发送 `SIGTERM` 并等待最多 `--timeout` 秒（缺省 5）；退出返回 0，超时未退出返回 1（`已发送 SIGTERM，进程仍在退出中`）。带 `--force` 时，若 `--timeout 0` 直接升级，否则等待超时后复核 `lstart`，对包装脚本及其全部后代进程（agent、agent 自己起的进程、打时间戳的旁路进程；取自同一次 `ps -axo pid,ppid` 快照）发 `SIGKILL` 并原子回填 `state=killed`、`signal=KILL`、`exit_code=137`。已结束或进程已不在的 run 幂等返回 0（`stopped: false`）；内置子代理拒绝停止并返回退出码 2；找不到 id 返回退出码 3。
 - 排序：未结束的在前（按 started_at 升序），已结束的在后（按 ended_at 降序）。
-- 性能：`ls` 每个事件文件只从尾部读（≤256 KiB）；尾部没有会话 id 时另读首行（≤64 KiB）；20 条记录、单个 events.jsonl 2 MiB 时 `ls --json` < 200 ms（本机）。
+- 性能：`ls` 每个事件文件只从尾部读（≤256 KiB）；尾部没有会话 id 时另读首行（≤64 KiB）；尾部里只解析到足以得出最近 12 步（连同它们的结果）为止，使 `ls` 的状态（含重复失败判定）与读全文件的 `show` 一致；20 条记录、单个 events.jsonl 2 MiB 时 `ls --json` < 200 ms（本机）。
 
 ### 2.1 `ls --json` 输出
 
