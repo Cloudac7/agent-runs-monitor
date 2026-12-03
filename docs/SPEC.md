@@ -147,7 +147,7 @@ hook 永远退出 0；Claude / Codex hook 不向 stdout 输出，`agy-*` hook �
 }
 ```
 
-声明了 `effort_in_model` 时，`-e high` 须与 `-m` 一起给，拼成 `-m provider/model#high`；`-m` 已带分隔符时不能再给 `-e`。登记的 `model`、`effort` 是拆开的两项：`-m provider/model#high` 与 `-m provider/model -e high` 都记作 `provider/model` 与 `high`。
+声明了 `effort_in_model` 时，`-e high` 须与 `-m` 一起给，拼成 `-m provider/model#high`；`-m` 已带分隔符时不能再给 `-e`，`-e` 本身也不能含分隔符（`-e '#high'` 会拼出 `##`）。登记的 `model`、`effort` 是拆开的两项：`-m provider/model#high` 与 `-m provider/model -e high` 都记作 `provider/model` 与 `high`。
 
 命令行按 `command` + `model` + `effort` + 所选 mode + `resume`/`resume_last` + `-a` 的参数 + `prompt` 拼出。启动前在 `-C` 目录、带着声明的 `env` 查找 `command[0]`（`env` 可改 `PATH`，命令也可以是 `./tool`），找不到时退出码 127。`--dry-run` 与续接提示里的路径、会话 id 按 shell 转义；提示从标准输入给时，`--dry-run` 在命令后显示 `< prompt.md` 的重定向。结束后包装脚本调用 `agent-runs digest <parser> events.jsonl` 取会话 id、最终答复（写入 final.md）、结果状态和错误，与列表用同一套解析；CLI 知道 run 实际所用的模型与强度时（opencode，见 2.4），也一并取回，写进登记的 `model`、`effort`，并记 `"model_actual": true`。
 
@@ -160,7 +160,7 @@ agent-runs ls   [--json] [--terminal T] [--session SID] [--since DUR | --all]
                 [--quiet-after S] [--stall-after S] [--reconnect-stall S]
 agent-runs show <id> [--json] [--events N]
 agent-runs stop <id> [--force] [--timeout S] [--json]
-agent-runs digest <claude|opencode|text> <events.jsonl>   # agent-run 用：{"session","final","status","error","model","effort"}
+agent-runs digest <claude|opencode|text> <events.jsonl> [--session-db PATH]   # agent-run 用：{"session","final","status","error","model","effort"}
 agent-runs hook session-start          # Claude SessionStart（读 stdin，stdout 为空）
 agent-runs hook ping                   # Claude SubagentStart/Stop、Codex SubagentStop
 agent-runs hook agy-session-start      # agy SessionStart（读 stdin，stdout 输出 {}）
@@ -299,7 +299,7 @@ agent-runs hook codex-session-start    # Codex SessionStart（读 stdin，stdout
 - `text` → message（同时累积为最终答复：最后一次工具调用之后的文本；工具调用会清掉此前的文本，之后没有文本则没有最终答复）；`reasoning` → reasoning；耗时取 `part.time`。
 - `step_finish` → 累加 tokens（`tokens.input`、`output`、`cache.read`→cached、`reasoning`），`reason` 记为结果状态，结束时不是 `stop` 判 failed。
 - `error`（如模型不可用）→ error 步骤，并使已结束的 run 判 failed（原因为错误消息）。
-- 模型与强度：事件里没有，取 opencode 自己的会话库 `$XDG_DATA_HOME/opencode/opencode.db`（缺省 `~/.local/share/opencode/opencode.db`，与 opencode 一致），只读。会话最近一条回复（`session_message` 里 `type` 为 `assistant` 的行，`data.model` = `{"id","providerID","variant"}`，opencode 2.2.5）给出 `providerID/id` 与强度 `variant`；没有 variant 时为 `"default"`。运行中、以及没有经包装脚本收尾的（如被停止的）run，每次列表都查一次（整次列表共用一个连接）；正常结束时包装脚本已把结果写进登记（`model_actual`），不再查。查不到（没有库、表结构不同、还没有回复）时用登记里按 `-m` 记下的值，不报警告。这样没给 `-m` 时 opencode 用的默认模型、plan agent 另配的模型也能如实显示。
+- 模型与强度：事件里没有，取 opencode 自己的会话库，只读。库的位置：包装脚本启动前在 `-C` 目录、带着 runner 声明的 `env` 运行 `opencode debug paths`，取其中 `db` 一行记进登记的 `session_db`（runner 的 env 可能设了 `XDG_DATA_HOME` 或 `OPENCODE_DB`；`:memory:` 表示没有库可查）；没有这项时按 opencode 2.2.5 的规则从 CLI 自己的环境找：`$XDG_DATA_HOME/opencode/`（缺省 `~/.local/share/opencode/`）下的 `$OPENCODE_DB`（绝对路径则照用），缺省 `opencode.db`。查的是本次 run 事件里最后提到的那条回复（`part.messageID`），即 `session_message` 里 `id` 为它、`type` 为 `assistant` 的行，`data.model` = `{"id","providerID","variant"}`，给出 `providerID/id` 与强度 `variant`；没有 variant 时为 `"default"`。按回复而不是按会话查：续接同一会话的后一次 run 换了模型，前一次 run 仍显示它自己用的。运行中、以及没有经包装脚本收尾的（如被停止的）run，每次列表都查（整次列表每个库共用一个连接，等锁最多 0.2 s；出过一次库级错误，如被锁住或表结构不同，本次列表余下的 run 就不再查）；正常结束时包装脚本已把结果写进登记（`model_actual`），不再查。查不到（没有库、表结构不同、还没有回复）时用登记里按 `-m` 记下的值，不报警告。这样没给 `-m` 时 opencode 用的默认模型、plan agent 另配的模型也能如实显示。
 
 **纯文本（parser `text`）**
 - 每个非空行是一条 message 步骤（JSON 行也按文本）；最终答复为 stdout 全文；没有会话 id。

@@ -8,6 +8,11 @@ import sys
 import time
 
 kind = Path(sys.argv[0]).name
+if kind == "opencode" and sys.argv[1:3] == ["debug", "paths"]:  # where its database is, as opencode 2.2.5 says
+    data = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share") / "opencode"
+    db = os.environ.get("OPENCODE_DB") or "opencode.db"
+    print("data       %s\ndb         %s" % (data, db if db == ":memory:" else data / db))
+    sys.exit(0)
 fixture = Path(__file__).resolve().with_name(kind + ".jsonl")
 if "STUB_ARGV" in os.environ:  # the arguments the wrapper built
     Path(os.environ["STUB_ARGV"]).write_text(json.dumps(sys.argv[1:]))
