@@ -105,11 +105,13 @@ registry_end() {
 # Codex and agy events carry no times. A side process notes when each line
 # of events.jsonl arrives, as "<byte offset where the line ends> <epoch ms>"
 # in events.times; events.jsonl itself is left exactly as the agent wrote it.
-# It also stops once the wrapper is gone (killed with KILL), not only on TERM.
+# It also stops once the wrapper is gone (killed with KILL), not only on TERM:
+# the wrapper passes its own PID, so a wrapper killed before the helper first
+# looks still counts as gone.
 run_stamp_start() {
   /usr/bin/perl -MTime::HiRes=time,sleep -e '
-    my ($src, $dst) = @ARGV;
-    my ($stop, $offset, $buf, $parent) = (0, 0, "", getppid());
+    my ($src, $dst, $parent) = @ARGV;
+    my ($stop, $offset, $buf) = (0, 0, "");
     $SIG{TERM} = sub { $stop = 1 };
     open(my $in, "<", $src) or exit;
     open(my $out, ">", $dst) or exit;
@@ -131,7 +133,7 @@ run_stamp_start() {
         last;
       }
       sleep 0.2;
-    }' "$OUTDIR/events.jsonl" "$OUTDIR/events.times" &
+    }' "$OUTDIR/events.jsonl" "$OUTDIR/events.times" "$$" &
   run_stamper=$!
 }
 

@@ -22,12 +22,36 @@ CLAUDE_HOOKS=("SessionStart" "$BIN/agent-runs hook session-start"
 CODEX_HOOKS=("SessionStart" "$BIN/agent-runs hook codex-session-start"
              "SubagentStop" "$BIN/agent-runs hook ping")
 
-# 早先版本装过 MCP 服务端（bin/agent-runs-mcp），已移除：去掉指向它的软链。
-remove_mcp_link() {
-  if [ "$(readlink "$BIN/agent-runs-mcp" 2>/dev/null)" = "$REPO/bin/agent-runs-mcp" ]; then
-    rm "$BIN/agent-runs-mcp"
-    echo "  删除软链 $BIN/agent-runs-mcp（MCP 服务端已移除）"
+# 早先版本装过 MCP 服务端（bin/agent-runs-mcp，install.sh --mcp），已移除：去掉指向它的软链，
+# 以及它向 Claude / Gemini / Codex 登记的 agent-runs 服务。只删指向本项目的那一条，其他 MCP 配置不动。
+remove_old_mcp() {
+  local mcp="$BIN/agent-runs-mcp" file bak i target tmp
+  local json_files=("$HOME/.claude.json" "$HOME/.gemini/config/mcp_config.json") json_baks=(claude-mcp.json agy-mcp.json)
+  if [ "$(readlink "$mcp" 2>/dev/null)" = "$REPO/bin/agent-runs-mcp" ]; then
+    rm "$mcp"
+    echo "  删除软链 $mcp（MCP 服务端已移除）"
   fi
+  for i in 0 1; do
+    file=${json_files[i]} bak=${json_baks[i]}
+    if jq -e --arg c "$mcp" '.mcpServers["agent-runs"].command == $c' "$file" > /dev/null 2>&1; then
+      write_json "$file" 'del(.mcpServers["agent-runs"]) | if .mcpServers == {} then del(.mcpServers) else . end'
+      echo "  去掉 $file 里的 agent-runs MCP 登记"
+      # 文件是当初为登记新建的，删完又是空的：一并删掉
+      if [ -e "$BACKUP/$bak.absent" ] && jq -e '. == {}' "$file" > /dev/null 2>&1; then rm -f "$file"; fi
+    fi
+    rm -f "$BACKUP/$bak" "$BACKUP/$bak.absent"
+  done
+  file="$HOME/.codex/config.toml" bak=codex-config.toml
+  if grep -q '^# BEGIN agent-runs-monitor MCP$' "$file" 2>/dev/null; then
+    target="$(readlink -f "$file")"
+    tmp="$target.agent-runs-tmp.$$"
+    awk '/^# BEGIN agent-runs-monitor MCP$/{skip=1;next} /^# END agent-runs-monitor MCP$/{skip=0;next} !skip' "$target" > "$tmp"
+    chmod 600 "$tmp"
+    mv -f "$tmp" "$target"
+    echo "  去掉 $file 里的 agent-runs MCP 登记"
+    if [ -e "$BACKUP/$bak.absent" ] && ! grep -q '[^[:space:]]' "$file"; then rm -f "$file"; fi
+  fi
+  rm -f "$BACKUP/$bak" "$BACKUP/$bak.absent"
 }
 
 link() { # link <目标> <软链路径>
@@ -131,7 +155,7 @@ install() {
   done
   echo "CLI："
   link "$REPO/bin/agent-runs" "$BIN/agent-runs"
-  remove_mcp_link
+  remove_old_mcp
   echo "Herdr mod："
   if [ -d "$MODS" ]; then
     # Herdr 不识别软链的 mod 目录，所以复制文件；保存即热重载。
@@ -180,7 +204,7 @@ uninstall() {
     restore_slot "$SCRIPTS/$s" "$s" "$REPO/scripts/$s"
   done
   if [ -L "$BIN/agent-runs" ]; then rm "$BIN/agent-runs"; echo "  删除软链 $BIN/agent-runs"; fi
-  remove_mcp_link
+  remove_old_mcp
   if [ -L "$MODS/agent-runs" ]; then
     rm "$MODS/agent-runs"
     echo "  删除软链 $MODS/agent-runs"

@@ -505,14 +505,15 @@ class CliTests(RunCase):
             stream.write(use + log[-1] + result)
         row, = self.data("ls")["runs"]
         detail = self.data("show", "claude-large")
-        self.assertIsNone(row["steps"])
+        # The failed call at the start of the tail may continue a streak from before it,
+        # so ls reads back further, here to the whole transcript.
+        self.assertEqual(row["steps"], 2)
         self.assertEqual(detail["steps"], 2)
         self.assertEqual(row["current"], dict(kind="tool", text="Read sample.txt"))
         self.assertEqual(row["current"], detail["current"])
         self.assertEqual(detail["timeline"][0]["status"], "error")
         self.assertEqual(detail["started_at"], 1767254400123)
-        if hasattr(path.stat(), "st_birthtime"):
-            self.assertEqual(row["started_at"], int(path.stat().st_birthtime * 1000))
+        self.assertEqual(row["started_at"], detail["started_at"])
 
     def test_show_counts_full_log_and_defaults_to_last_200(self):
         self.external("many")
@@ -986,11 +987,33 @@ class MultiHostTests(RunCase):
         codex_hooks = json.loads((fake_home / ".codex/hooks.json").read_text())
         self.assertIn("codex-session-start", codex_hooks["hooks"]["SessionStart"][0]["hooks"][0]["command"])
 
-        # The MCP server is gone: a link an earlier version installed is removed, the option is refused.
+        # The MCP server is gone: what an earlier `install.sh --mcp` set up is removed (the link and
+        # the three hosts' entries for it, nothing else), and the option is refused.
+        mcp = str(fake_home / ".local/bin/agent-runs-mcp")
         (fake_home / ".local/bin/agent-runs-mcp").symlink_to(ROOT / "bin/agent-runs-mcp")
+        (fake_home / ".claude.json").write_text(json.dumps(dict(numStartups=3, mcpServers={
+            "agent-runs": dict(type="stdio", command=mcp, args=[]), "other": dict(command="other-mcp")})))
+        (fake_home / ".gemini/config/mcp_config.json").write_text(json.dumps(dict(mcpServers={
+            "agent-runs": dict(command=mcp, args=[])})))
+        backup = fake_home / ".claude/scripts/.agent-runs-backup"
+        (backup / "agy-mcp.json.absent").touch()
+        (backup / "claude-mcp.json").write_text("{}")
+        (fake_home / ".codex/config.toml").write_text(
+            'model = "x"\n\n# BEGIN agent-runs-monitor MCP\n[mcp_servers.agent-runs]\n'
+            'command = "%s"\nargs = []\n# END agent-runs-monitor MCP\n' % mcp)
         again = self.invoke([str(ROOT / "install.sh")], env=env)
         self.assertEqual(again.returncode, 0, again.stderr)
         self.assertFalse((fake_home / ".local/bin/agent-runs-mcp").is_symlink())
+        self.assertEqual(json.loads((fake_home / ".claude.json").read_text()),
+                         dict(numStartups=3, mcpServers={"other": dict(command="other-mcp")}))
+        self.assertFalse((fake_home / ".gemini/config/mcp_config.json").exists())
+        self.assertEqual((fake_home / ".codex/config.toml").read_text(), 'model = "x"\n\n')
+        self.assertEqual(sorted(p.name for p in backup.glob("*mcp*")), [])
+        # Another server of the same name is the user's own: left alone.
+        own = dict(mcpServers={"agent-runs": dict(command="/opt/agent-runs-mcp")})
+        (fake_home / ".gemini/config/mcp_config.json").write_text(json.dumps(own))
+        self.assertEqual(self.invoke([str(ROOT / "install.sh")], env=env).returncode, 0)
+        self.assertEqual(json.loads((fake_home / ".gemini/config/mcp_config.json").read_text()), own)
         self.assertEqual(self.invoke([str(ROOT / "install.sh"), "--mcp"], env=env).returncode, 2)
 
         uninst = self.invoke([str(ROOT / "install.sh"), "--uninstall"], env=env)
@@ -1000,7 +1023,8 @@ class MultiHostTests(RunCase):
                          str(fake_home / ".claude/scripts/codex-run"))
         self.assertFalse((fake_home / ".local/bin/claude-run").exists())
         self.assertFalse((fake_home / ".local/bin/agent-runs").exists())
-        self.assertFalse((fake_home / ".claude.json").exists())
+        self.assertEqual(json.loads((fake_home / ".claude.json").read_text()),
+                         dict(numStartups=3, mcpServers={"other": dict(command="other-mcp")}))
         self.assertFalse((fake_home / ".config/herdr-app/mods/agent-runs").exists())
         self.assertFalse((fake_home / ".gemini/config/hooks.json").exists())
         self.assertEqual(json.loads((fake_home / ".codex/hooks.json").read_text()), {})
@@ -1033,11 +1057,13 @@ class MultiHostTests(RunCase):
         self.assertEqual(empty_tel, dict(duration_s=5.0, cache_hit_pct=None, output_tps=None))
 
     def test_thrashing_detection_across_engines_and_truncated_logs(self):
-        # 1. External Codex >256 KiB log with 3 failing commands (interleaved with reasoning + trailing message).
+        # 1. External Codex >256 KiB log with 3 failing commands (interleaved with reasoning + trailing message),
+        #    after a command that worked: the tail alone decides, ls does not read back.
         self.external("codex-thrash", "codex", state="running", exit_code=None, ended_at=None)
         filler = (json.dumps({"type": "noise", "text": "x" * 1000}) + "\n").encode() * 300
         codex_events = [
             {"type": "thread.started", "thread_id": "t-thrash"},
+            {"type": "item.completed", "item": {"id": "c0", "type": "command_execution", "command": "ls", "exit_code": 0}},
             {"type": "item.started", "item": {"id": "c1", "type": "command_execution", "command": "/bin/zsh -lc 'pytest -q'"}},
             {"type": "item.completed", "item": {"id": "c1", "type": "command_execution", "command": "/bin/zsh -lc 'pytest -q'", "exit_code": 1}},
             {"type": "item.completed", "item": {"id": "r1", "type": "reasoning", "text": "retry"}},
@@ -1161,7 +1187,7 @@ class MultiHostTests(RunCase):
                 ignore = {"steps"} if rid == "codex-thrash" else set()
                 self.assertEqual({k: detail[k] for k in SUMMARY - ignore}, {k: by_id[rid][k] for k in SUMMARY - ignore})
         self.assertIsNone(by_id["codex-thrash"]["steps"])
-        self.assertEqual(self.data("show", "codex-thrash")["steps"], 5)
+        self.assertEqual(self.data("show", "codex-thrash")["steps"], 6)
         # show --events 2 on live Codex subagent must still detect thrashing consistently.
         short = self.data("show", "codex-sub-sub-thrash", "--events", "2")
         self.assertEqual((short["state"], short["state_reason"]), ("stalled", expected["codex-sub-sub-thrash"]))
@@ -1173,6 +1199,8 @@ class MultiHostTests(RunCase):
 
     def test_repeated_failures_in_long_transcripts_agree_between_ls_and_show(self):
         # Transcripts past the 256 KiB tail budget: ls reads only the tail, show reads it all.
+        # The failures each return about 100 KiB, so the first tail holds only two of them.
+        big = "fail " + "y" * 100 * 1024
         def claude_pair(tid, name, error, content, description="run tests"):
             return [{"type": "assistant", "timestamp": "2026-12-03T01:00:00Z",
                      "message": {"content": [{"type": "tool_use", "id": tid, "name": name,
@@ -1182,14 +1210,15 @@ class MultiHostTests(RunCase):
                                               "is_error": error, "content": content}]}}]
 
         earlier = [e for i in range(150) for e in claude_pair("ok-%d" % i, "Read", False, "x" * 2000)]
-        failing = [e for i in range(3) for e in claude_pair("bad-%d" % i, "Bash", True, "fail")]
+        failing = [e for i in range(3) for e in claude_pair("bad-%d" % i, "Bash", True, big)]
         # Same failures, each followed by a successful edit: not a loop.
         mixed = [e for i in range(3) for e in claude_pair("bad-%d" % i, "Bash", True, "fail")
                  + claude_pair("edit-%d" % i, "Edit", False, "ok", "fix")]
 
         self.session("s-long")
+        logs = {}
         for ident, events in (("loop", earlier + failing), ("mixed", earlier + mixed)):
-            log = self.agent("s-long", ident, finished=False)
+            log = logs[ident] = self.agent("s-long", ident, finished=False)
             log.write_text("".join(json.dumps(e) + "\n" for e in events))
             self.assertGreater(log.stat().st_size, 256 * 1024)
 
@@ -1223,7 +1252,7 @@ class MultiHostTests(RunCase):
             lines.append({"type": "PLANNER_RESPONSE", "created_at": "2026-12-03T01:00:01Z",
                           "tool_calls": [{"name": "read_file", "args": {"Path": '"/missing.txt"'}}]})
             lines.append({"type": "GENERIC", "status": "ERROR", "created_at": "2026-12-03T01:00:01Z",
-                          "content": "not found"})
+                          "content": "not found " + big})
         transcript = tdir / "transcript.jsonl"
         transcript.write_text("".join(json.dumps(e) + "\n" for e in lines))
         self.assertGreater(transcript.stat().st_size, 256 * 1024)
@@ -1244,6 +1273,10 @@ class MultiHostTests(RunCase):
                 self.assertEqual(listed[rid]["title"], shown["title"])
         # No title in the database: both take it from the brief on the first line.
         self.assertEqual(listed["agy-sub-agy-long"]["title"], "Find the bug")
+        # The mixed run is judged from the tail alone, which lacks the first timestamp:
+        # ls dates it by the file's creation.
+        if hasattr(logs["mixed"].stat(), "st_birthtime"):
+            self.assertEqual(listed["claude-mixed"]["started_at"], int(logs["mixed"].stat().st_birthtime * 1000))
 
     def test_unreadable_subagent_databases_only_drop_their_own_runs(self):
         # A Codex or agy upgrade that changes their database layout.
@@ -1263,9 +1296,30 @@ class MultiHostTests(RunCase):
         self.assertEqual(text.returncode, 0)
         self.assertIn("agent-runs: Codex 子代理读取失败", text.stderr)
         self.assertIn("codex-ok", text.stdout)
+        # The run asked for may be in the unreadable source: not "no such run" (exit 3).
         missing = self.cli("show", "codex-sub-anything", "--json")
-        self.assertEqual(missing.returncode, 3)
+        self.assertEqual(missing.returncode, 1)
         self.assertIn("Codex 子代理读取失败", missing.stderr)
+
+    def test_a_home_the_user_cannot_enter_only_drops_its_own_runs(self):
+        locked = self.base / "locked"
+        locked.mkdir()
+        env = dict(self.env, CODEX_HOME=str(locked / "codex"), ANTIGRAVITY_APP_DATA_DIR=str(locked / "agy"))
+        locked.chmod(0)
+        self.addCleanup(locked.chmod, 0o755)
+        self.external("codex-ok")
+        listing = self.cli("ls", "--json", env=env)
+        self.assertEqual(listing.returncode, 0, listing.stderr)
+        result = json.loads(listing.stdout)
+        self.assertEqual([r["id"] for r in result["runs"]], ["codex-ok"])
+        # Python 3.9's Path.exists() raises PermissionError there (a warning per source);
+        # newer ones answer False (the source looks empty).
+        if result["warnings"]:
+            self.assertEqual([w.split("：")[0] for w in result["warnings"]],
+                             ["Codex 子代理读取失败", "Gemini 子代理读取失败"])
+            self.assertIn("Permission denied", result["warnings"][0])
+        self.assertEqual(self.cli("show", "codex-sub-anything", env=env).returncode,
+                         1 if result["warnings"] else 3)
 
     def test_stop_command_graceful_force_safety_and_errors(self):
         # 1. Graceful stop of a live codex-run wrapper via SIGTERM.
@@ -1383,7 +1437,9 @@ class MultiHostTests(RunCase):
     def test_force_stop_kills_the_whole_tree(self):
         grandchild_file = self.base / "grandchild.pid"
         proc, record = self.start_held_codex_run(STUB_IGNORE_TERM="1", STUB_GRANDCHILD=str(grandchild_file))
+        deadline = time.monotonic() + 5.0
         while not grandchild_file.exists():
+            self.assertLess(time.monotonic(), deadline, "the agent did not start its own process")
             time.sleep(0.02)
         grandchild = int(grandchild_file.read_text())
         self.addCleanup(lambda: subprocess.run(["kill", "-9", str(grandchild)], stderr=subprocess.DEVNULL))
@@ -1395,6 +1451,23 @@ class MultiHostTests(RunCase):
         self.assertEqual(json.loads(result.stdout)["state"], "killed")
         self.assertEqual(proc.wait(timeout=5), -signal.SIGKILL)
         self.assertGone(record["child_pid"], grandchild, stamper[0])
+
+    def test_force_stop_kills_processes_started_during_the_stop(self):
+        workers = self.base / "workers.pid"
+        proc, record = self.start_held_codex_run(STUB_IGNORE_TERM="1", STUB_FORKER=str(workers))
+        deadline = time.monotonic() + 5.0
+        while not workers.exists():
+            self.assertLess(time.monotonic(), deadline, "the agent did not start its workers")
+            time.sleep(0.02)
+        self.addCleanup(lambda: [subprocess.run(["kill", "-9", pid], stderr=subprocess.DEVNULL)
+                                 for pid in workers.read_text().split()])
+
+        result = self.cli("stop", record["run_id"], "--force", "--timeout", "0", "--json")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(proc.wait(timeout=5), -signal.SIGKILL)
+        started = [int(pid) for pid in workers.read_text().split()]
+        self.assertGreater(len(started), 1)
+        self.assertGone(record["child_pid"], *started)
 
     def test_timestamp_helper_stops_when_the_wrapper_is_killed(self):
         proc, record = self.start_held_codex_run()

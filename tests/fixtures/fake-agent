@@ -24,7 +24,13 @@ if "STUB_IGNORE_TERM" in os.environ:
 if "STUB_GRANDCHILD" in os.environ:  # a process of the agent's own, e.g. a shell command it runs
     import subprocess
     grandchild = subprocess.Popen(["sleep", "60"])
-    Path(os.environ["STUB_GRANDCHILD"]).write_text(str(grandchild.pid))
+    published = Path(os.environ["STUB_GRANDCHILD"])
+    published.with_suffix(".tmp").write_text(str(grandchild.pid))
+    published.with_suffix(".tmp").rename(published)  # appears only once complete
+if "STUB_FORKER" in os.environ:  # a build tool that keeps starting workers
+    import subprocess
+    subprocess.Popen(["/bin/bash", "-c", 'while :; do sleep 60 & echo $! >> "$1"; sleep 0.005; done',
+                      "forker", os.environ["STUB_FORKER"]])
 print("Sample diagnostic.", file=sys.stderr)
 with Path(os.environ.get("STUB_EVENTS", fixture)).open() as events:
     for index, line in enumerate(events):
