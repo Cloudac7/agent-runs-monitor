@@ -186,7 +186,7 @@ def claude_code_sessions(config, known):
         project = re.sub(r"[^A-Za-z0-9]", "-", r["cwd"])
         sessions[r["sessionId"]] = dict(
             host="claude", session_id=r["sessionId"], hc_terminal=found.get(r["pid"]),
-            started_at=r["startedAt"], cwd=r["cwd"], claude_pid=r["pid"],
+            started_at=r["startedAt"], updated_at=r["startedAt"], cwd=r["cwd"], claude_pid=r["pid"],
             claude_lstart=time.strftime("%a %b %e %H:%M:%S %Y", time.localtime(start)),
             subagents_dir=str(config / "projects" / project / r["sessionId"] / "subagents"))
     return sessions
@@ -227,6 +227,9 @@ def write_session(sid, record):
 
 
 def session_start():
+    if os.environ.get("AGENT_RUNS_EXTERNAL"):
+        sys.stdin.read()
+        return
     data = json.load(sys.stdin)
     sid = data["session_id"]
     transcript = Path(data["transcript_path"])
@@ -239,6 +242,9 @@ def session_start():
 
 
 def agy_session_start():
+    if os.environ.get("AGENT_RUNS_EXTERNAL"):
+        sys.stdin.read()
+        return
     data = json.load(sys.stdin)
     sid = data["conversationId"]
     workspaces = data.get("workspacePaths") or []
@@ -252,6 +258,9 @@ def agy_session_start():
 
 
 def codex_session_start():
+    if os.environ.get("AGENT_RUNS_EXTERNAL"):
+        sys.stdin.read()
+        return
     data = json.load(sys.stdin)
     sid = data.get("session_id") or data.get("thread_id") or os.environ.get("CODEX_THREAD_ID")
     cwd = data.get("cwd") or os.getcwd()
@@ -1813,8 +1822,8 @@ def inventory(clock, thresholds, cutoff=None, terminal=None, sid=None, wanted=No
         runs.extend(codex_subagents(codex_home, sessions, ext_parents, snapshot, clock, thresholds,
                                     cutoff, terminal, sid, wanted, limit))
 
+    agy_home = Path(os.environ.get("ANTIGRAVITY_APP_DATA_DIR") or Path.home() / ".gemini/antigravity-cli")
     if wanted is None or wanted.startswith("agy-sub-"):
-        agy_home = Path(os.environ.get("ANTIGRAVITY_APP_DATA_DIR") or Path.home() / ".gemini/antigravity-cli")
         runs.extend(agy_subagents(agy_home, sessions, ext_parents, snapshot, clock, thresholds,
                                   cutoff, terminal, sid, wanted, limit))
 
@@ -1824,12 +1833,73 @@ def inventory(clock, thresholds, cutoff=None, terminal=None, sid=None, wanted=No
     runs.sort(key=lambda r: (r["state"] in FINISHED,
                              -(r["ended_at"] or r["last_event_at"] or r["started_at"])
                              if r["state"] in FINISHED else r["started_at"], r["id"]))
+
+    unreg_agy = {}
+    for r in runs:
+        rsid = r.get("session")
+        if rsid and rsid not in sessions:
+            unreg_agy.setdefault(rsid, []).append(r)
+    for cid, cruns in unreg_agy.items():
+        if presence_locked(agy_home / "presence" / (cid + ".lock")) is True:
+            term = next((r["terminal"] for r in cruns if r.get("terminal")), None)
+            wd = next((r["workdir"] for r in cruns if r.get("workdir")), "")
+            sessions[cid] = dict(
+                host="agy", session_id=cid, hc_terminal=term, cwd=wd,
+                started_at=min(r["started_at"] for r in cruns),
+                updated_at=max((r["last_event_at"] or r["started_at"]) for r in cruns),
+                _synthetic_alive=True,
+            )
+
+    def recency(s):
+        return (s.get("updated_at") or s["started_at"], s["started_at"], s["session_id"])
+
+    raw_alive = {
+        s["session_id"]: (True if s.get("_synthetic_alive")
+                          else alive(snapshot, session_pid(s), session_lstart(s)))
+        for s in sessions.values()
+    }
+    proc_winners = {}
+    for s in sessions.values():
+        s_id = s["session_id"]
+        pid = session_pid(s)
+        if raw_alive[s_id] and pid is not None:
+            key = (pid, (session_lstart(s) or "").strip(), s.get("hc_terminal"))
+            prev = proc_winners.get(key)
+            if prev is None or recency(s) > recency(prev):
+                proc_winners[key] = s
+    proc_winner_ids = {s["session_id"] for s in proc_winners.values()}
+    session_alive = {
+        s["session_id"]: (raw_alive[s["session_id"]]
+                          and (session_pid(s) is None or s["session_id"] in proc_winner_ids))
+        for s in sessions.values()
+    }
+    term_winners = {}
+    for s in sessions.values():
+        s_id = s["session_id"]
+        term = s.get("hc_terminal")
+        if session_alive[s_id] and term:
+            prev = term_winners.get(term)
+            if prev is None or recency(s) > recency(prev):
+                term_winners[term] = s
+    session_active = {
+        s["session_id"]: (session_alive[s["session_id"]]
+                          and (not s.get("hc_terminal")
+                               or term_winners.get(s["hc_terminal"], {}).get("session_id") == s["session_id"]))
+        for s in sessions.values()
+    }
+
     represented = {r["session"] for r in runs}
     groups = [dict(session_id=s["session_id"], host=session_host(s), hc_terminal=s.get("hc_terminal"),
-                   cwd=s["cwd"], project=Path(s["cwd"]).name,
-                   alive=alive(snapshot, session_pid(s), session_lstart(s)),
-                   started_at=s["started_at"])
-              for s in sessions.values() if s["session_id"] in represented]
+                   cwd=s["cwd"], project=Path(s["cwd"]).name if s["cwd"] else "",
+                   alive=session_alive[s["session_id"]],
+                   active=session_active[s["session_id"]],
+                   started_at=s["started_at"],
+                   updated_at=s.get("updated_at") or s["started_at"])
+              for s in sessions.values()
+              if (s["session_id"] in represented
+                  or (session_active[s["session_id"]]
+                      and (terminal is None or s.get("hc_terminal") == terminal)
+                      and (sid is None or s["session_id"] == sid)))]
     return dict(now=clock, thresholds=thresholds, sessions=groups, runs=runs)
 
 

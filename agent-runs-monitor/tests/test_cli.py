@@ -35,8 +35,8 @@ class CliTests(RunCase):
         self.assertEqual(result["thresholds"], dict(quiet_after=180, stall_after=600, reconnect_stall=180))
         self.assertGreaterEqual(result["now"], self.now)
         self.assertEqual(result["sessions"], [dict(session_id=sid, host="claude", hc_terminal="t1", cwd=str(self.work),
-                                                    project=self.work.name, alive=True,
-                                                    started_at=session["started_at"])])
+                                                    project=self.work.name, alive=True, active=True,
+                                                    started_at=session["started_at"], updated_at=session["updated_at"])])
         self.assertEqual({r["kind"] for r in result["runs"]}, {"codex", "agy", "claude"})
         for run in result["runs"]:
             kind = run["kind"]
@@ -1241,3 +1241,83 @@ class MultiHostTests(RunCase):
             miss = self.cli("stop", bad, "--json")
             self.assertEqual(miss.returncode, 3)
             self.assertFalse(json.loads(miss.stdout)["stopped"])
+
+    def test_session_switching_active_resolution_and_external_hook_guard(self):
+        # 1. Same process (pid, lstart, hc_terminal) switches from s1 (with a run) to empty s2.
+        self.session("s1", terminal="t1", started_at=self.now - 10000, updated_at=self.now - 5000)
+        self.external("run-s1", claude_session="s1", hc_terminal="t1")
+        self.session("s2", terminal="t1", started_at=self.now - 2000, updated_at=self.now - 1000)
+        by_sid = {s["session_id"]: s for s in self.data("ls")["sessions"]}
+        self.assertEqual((by_sid["s1"]["alive"], by_sid["s1"]["active"]), (False, False))
+        self.assertEqual((by_sid["s2"]["alive"], by_sid["s2"]["active"]), (True, True))
+
+        # 2. Resuming s1 makes s1 newer -> s1 becomes alive+active, empty s2 drops out, represented s2 is alive=False, active=False.
+        self.session("s1", terminal="t1", started_at=self.now - 10000, updated_at=self.now)
+        by_sid = {s["session_id"]: s for s in self.data("ls")["sessions"]}
+        self.assertEqual((by_sid["s1"]["alive"], by_sid["s1"]["active"]), (True, True))
+        self.assertNotIn("s2", by_sid)
+        self.external("run-s2", claude_session="s2", hc_terminal="t1")
+        by_sid = {s["session_id"]: s for s in self.data("ls")["sessions"]}
+        self.assertEqual((by_sid["s2"]["alive"], by_sid["s2"]["active"]), (False, False))
+
+        # 3. Pre-hook agy session with presence lock + same-terminal active tiebreak vs registered session.
+        con = self.make_agy_db()
+        recent_iso = time.strftime("%Y-%m-%d %H:%M:%S+00:00", time.gmtime(self.now / 1000))
+        con.execute("INSERT INTO conversation_summaries VALUES (" + ",".join("?" * 14) + ")",
+                    ("agy-lock-cid", "Locked task", "", 1, recent_iso,
+                     json.dumps(["file://" + str(self.work)]),
+                     "CASCADE_RUN_STATUS_RUNNING", "", "p", "research",
+                     "agy-unreg-root", 1, 1, 0))
+        con.commit()
+        con.close()
+        presence = self.agy_home / "presence"
+        presence.mkdir(parents=True, exist_ok=True)
+        lock_path = presence / "agy-unreg-root.lock"
+        fd = os.open(lock_path, os.O_CREAT | os.O_RDWR)
+        self.addCleanup(lambda: os.close(fd))
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        self.session("other-t9", terminal="t9", started_at=self.now - 20000, updated_at=self.now - 15000)
+        self.external("run-other-t9", claude_session="other-t9", hc_terminal="t9")
+
+        # Keep last_event older than other-t9? No, synthetic agy picks max(last_event_at, started_at) >= now.
+        # Because agy-unreg-root has no runs except agy-sub (which checks presence_locked), let's make sure
+        # agy-unreg-root is synthesized with updated_at > other-t9 and terminal=None vs t1.
+        # Better yet, tiebreak on terminal t2 between synthetic agy-ext and registered other-t2:
+        by_sid = {s["session_id"]: s for s in self.data("ls")["sessions"]}
+        self.assertIn("agy-unreg-root", by_sid)
+        self.assertEqual((by_sid["agy-unreg-root"]["host"],
+                          by_sid["agy-unreg-root"]["alive"],
+                          by_sid["agy-unreg-root"]["active"]), ("agy", True, True))
+
+        # Two distinct live sessions on the same terminal (t9 via TEST_PS_TERMINAL or explicit terminal):
+        # Register an interactive agy session on t9 older than a second live session on t9 -> only newest active.
+        subproc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(10)"])
+        self.addCleanup(lambda: (subproc.kill() if subproc.poll() is None else None, subproc.wait()))
+        self.put("sessions", "codex-older-t9", dict(
+            schema=1, host="codex", session_id="codex-older-t9", cwd=str(self.work),
+            pid=subproc.pid, lstart=LSTART, hc_terminal="t9",
+            started_at=self.now - 50000, updated_at=self.now - 50000))
+        self.external("run-older-t9", claude_session="codex-older-t9", hc_terminal="t9")
+        by_sid = {s["session_id"]: s for s in self.data("ls")["sessions"]}
+        self.assertEqual((by_sid["codex-older-t9"]["alive"], by_sid["codex-older-t9"]["active"]), (True, False))
+        self.assertEqual((by_sid["other-t9"]["alive"], by_sid["other-t9"]["active"]), (True, True))
+
+        # Unlocking agy presence file removes synthetic active session once unlocked (no fallback liveness).
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        by_sid = {s["session_id"]: s for s in self.data("ls")["sessions"]}
+        self.assertNotIn("agy-unreg-root", by_sid)
+
+        # 4. AGENT_RUNS_EXTERNAL=1 skips writing session files while honoring stdout contract.
+        ext_env = dict(self.env, AGENT_RUNS_EXTERNAL="1")
+        r_claude = self.cli("hook", "session-start", env=ext_env,
+                            stdin=json.dumps(dict(session_id="ext-claude", transcript_path=str(self.base / "c.jsonl"),
+                                                  cwd=str(self.work), source="startup")))
+        self.assertEqual((r_claude.returncode, r_claude.stdout), (0, ""))
+        r_agy = self.cli("hook", "agy-session-start", env=ext_env,
+                         stdin=json.dumps(dict(conversationId="ext-agy", cwd=str(self.work))))
+        self.assertEqual((r_agy.returncode, r_agy.stdout.strip()), (0, "{}"))
+        r_codex = self.cli("hook", "codex-session-start", env=ext_env,
+                           stdin=json.dumps(dict(session_id="ext-codex", cwd=str(self.work), source="exec")))
+        self.assertEqual((r_codex.returncode, r_codex.stdout), (0, ""))
+        for ext_id in ("ext-claude", "ext-agy", "ext-codex"):
+            self.assertFalse((self.registry / "sessions" / (ext_id + ".json")).exists())

@@ -113,7 +113,7 @@ _registry/
 }
 ```
 
-hook 永远退出 0；Claude / Codex hook 不向 stdout 输出，`agy-*` hook 始终向 stdout 输出 `{}`。
+hook 永远退出 0；Claude / Codex hook 不向 stdout 输出，`agy-*` hook 始终向 stdout 输出 `{}`。三个包装脚本运行外部 agent 时设置 `AGENT_RUNS_EXTERNAL=1`，使 `SessionStart` hook 跳过向 `sessions/` 写入非交互外部会话记录，避免污染主控会话登记。
 
 ## 2. CLI：`agent-runs`
 
@@ -146,13 +146,13 @@ agent-runs hook codex-session-start    # Codex SessionStart（读 stdin，stdout
   "thresholds": {"quiet_after": 180, "stall_after": 600, "reconnect_stall": 180},
   "sessions": [
     {"session_id": "...", "host": "claude", "hc_terminal": "t2x", "cwd": "/abs", "project": "my-project",
-     "alive": true, "started_at": 1796204400000}
+     "alive": true, "active": true, "started_at": 1796204400000, "updated_at": 1796204405000}
   ],
   "runs": [ AgentRun, ... ]
 }
 ```
 
-`sessions` 列出 runs 里出现过的会话（有登记的），供界面分组和显示会话名。
+`sessions` 列出 runs 里出现过的会话，以及当前处于 `active` 状态的会话（即使尚未派出任何 run，同样受 `--terminal` / `--session` 过滤）。`alive` 会对同 `(pid, lstart, hc_terminal)` 进程上的旧会话做覆盖判死（仅保留最新 `updated_at` 者）；`active` 表示该会话在所在终端当前活跃（同一终端若存在多个存活会话，仅 `updated_at` 最新者为 `true`）。未入驻 hook 的 `agy` 主控会结合 `presence/<id>.lock` 文件锁合成存活状态。
 
 ### 2.2 `AgentRun`（ls 与 show 共用的摘要）
 
@@ -294,9 +294,9 @@ agent-runs hook codex-session-start    # Codex SessionStart（读 stdin，stdout
 
 - 只调用 CLI：`exec(<home>/.local/bin/agent-runs, ["ls","--json", ...])`、`show`、`stop`。不直接解析事件文件。
 - 刷新：有未结束的 run 时每 2.5 s 一次 `ls`；全部结束时 10 s；另 `watchFolder(_registry)` 触发即刷（runs 与 sessions 都在其下）；刷新进行中再有请求则结束后补一次。窗口不可见时定时和监听都暂停。所有 IO 在 `cx.spawn` 里，`render` 只读内存状态；`checking()` 时不启动任何 IO。
-- 范围：默认"本终端"——聚焦终端的 `HC` 地址（`focused().terminal`）；聚焦不在终端上时保留上一个。可切"全部"。
-- 列表：顶部状态汇总；按会话分组（分组标题带主控类型 Claude/Gemini/Codex 与终端）；未结束的在前；已结束的折叠为"更早 (n)"。支持仅限本面板视图的非破坏性管理（存入 `localStorage` `agent-runs.prefs`，不改底层日志）：置顶（`★`，置顶的已结束项永不折叠）、隐藏（`⊘`，底栏可切换显示/全部恢复）、行内重命名（`✎`）。
-- 详情：头部带衍生遥测条（耗时/步数、输入与缓存命中率、输出与估算 `tok/s`、推理 token）；动态（时间线，从旧到新，连续 `>=2` 条已完成的只读/检索工具步折叠为卡片，运行中与报错永不折叠；`reasoning` 思考步可展开/折叠；空文本 `message` 显示 `（无文本输出）`；每步右侧为"开始时刻 · 耗时"，打开或停在底部时跟随最新一步）/ 简报 / 结果 / stderr（仅外部 run 显示）四页；动作：运行中外部 run 提供二次确认的“停止”按钮（`SIGTERM` 超时后显示“强制终止 (KILL)”按钮，传 `--force --timeout 0`）、跳转终端、打开目录、复制路径、复制续接命令（仅外部 run 显示）；可展开成整页标签。
+- 范围：默认"本会话"——自动绑定并跟随当前聚焦终端（`focused().terminal`）里处于 `active` 状态的会话；同一终端内切换或恢复其他会话时实时切换，不混入旧会话记录。也可在"全部"视图点击会话分组标题固定查看特定会话，或切回"全部"。
+- 列表：顶部状态汇总；按会话分组（分组标题带主控类型 Claude/Gemini/Codex 与终端；右上角 `跳转终端 ↗` 仅在目标会话当前仍 `active` 且对应终端在 Herdr 中存在时才可点击跳转，否则置灰禁用）；未结束的在前；已结束的折叠为"更早 (n)"。支持仅限本面板视图的非破坏性管理（存入 `localStorage` `agent-runs.prefs`，不改底层日志）：置顶（`★`，置顶的已结束项永不折叠）、隐藏（`⊘`，底栏可切换显示/全部恢复）、行内重命名（`✎`）。
+- 详情：头部带衍生遥测条（耗时/步数、输入与缓存命中率、输出与估算 `tok/s`、推理 token）；动态（时间线，从旧到新，连续 `>=2` 条已完成的只读/检索工具步折叠为卡片，运行中与报错永不折叠；`reasoning` 思考步可展开/折叠；空文本 `message` 显示 `（无文本输出）`；每步右侧为"开始时刻 · 耗时"，打开或停在底部时跟随最新一步）/ 简报 / 结果 / stderr（仅外部 run 显示）四页；动作：运行中外部 run 提供二次确认的“停止”按钮（`SIGTERM` 超时后显示“强制终止 (KILL)”按钮，传 `--force --timeout 0`）、跳转终端（同样受会话 `active` 与终端存在性门控）、打开目录、复制路径、复制续接命令（仅外部 run 显示）；可展开成整页标签。
 - 通知：面板看到某 run 从未结束变为 done/failed/orphaned，或进入 stalled，弹 `notify()`：标题为"<类型><状态>"（如"Codex已完成"），正文一行为"<运行标题> · <状态原因>"（Herdr 通知只显示正文第一行）。不通知：前台内置子代理（主控本来就在等它）、killed（主动停止的）、30 s 内就结束的。首次加载不补发历史通知；多个面板副本之间同一事件只发一次；同一 run 恢复后再次卡住会再提醒。点通知在新标签里钉住该 run。Dock 角标显示当前处于 stalled 的数量（恢复或结束后自动消失）；失败类只用 toast 提示。
 
 ## 4. 验收（P1）

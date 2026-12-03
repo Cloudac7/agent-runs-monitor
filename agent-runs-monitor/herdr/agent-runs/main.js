@@ -4,7 +4,7 @@
 
 import { View, div, svg } from "gpui-kit";
 import { h_flex, v_flex, ScrollHandle, TextView, InputState, Input } from "gpui-base";
-import { checking, closeOverlay, exec, focused, home, notify, openOverlay, props, run, setBadge, setShared, settings, shared, theme, watchFolder, window } from "herdr";
+import { checking, closeOverlay, exec, focused, home, notify, openOverlay, panes, props, run, setBadge, setShared, settings, shared, theme, watchFolder, window } from "herdr";
 
 const MOD = "agent-runs";
 const PAGE_NAME = "Agent 运行";
@@ -146,7 +146,9 @@ export default class AgentRuns extends View {
     this.pin = p.pin ?? null;
     this.mode = this.pin ? "pin" : p.expanded ? "page" : "dock";
     // 整页标签打开时焦点在自己身上，没有可跟随的终端：默认看全部。
-    this.scope = this.mode === "page" ? "all" : localStorage.getItem(`${MOD}.scope`) ?? "terminal";
+    const savedScope = localStorage.getItem(`${MOD}.scope`);
+    this.scope = this.mode === "page" ? "all" : (savedScope === "all" ? "all" : "session");
+    this.pinnedSession = null; // 固定在"本会话"里查看的会话 id
     this.history = false; // true：ls --all
     this.showHidden = false; // 显示面板侧隐藏的运行
     this.filter = null; // 汇总条上点选的状态桶
@@ -439,9 +441,56 @@ export default class AgentRuns extends View {
     setBadge(stalled ? String(stalled) : null);
   }
 
+  liveTerminals() {
+    return new Set((panes() ?? []).map((p) => p.terminal).filter(Boolean));
+  }
+
+  sessionMap() {
+    return new Map((this.data?.sessions ?? []).map((s) => [s.session_id, s]));
+  }
+
+  activeSessionOn(term) {
+    if (!term) return null;
+    let best = null;
+    for (const s of this.data?.sessions ?? []) {
+      if (!s.active || s.hc_terminal !== term) continue;
+      if (!best || (s.updated_at ?? s.started_at) > (best.updated_at ?? best.started_at)) best = s;
+    }
+    return best;
+  }
+
+  boundSession() {
+    if (this.pinnedSession) {
+      return { sid: this.pinnedSession, session: this.sessionMap().get(this.pinnedSession) ?? null, pinned: true };
+    }
+    const active = this.activeSessionOn(this.term);
+    return { sid: active?.session_id ?? null, session: active, pinned: false };
+  }
+
+  jumpState(sid, session, terminal, runs = []) {
+    if (!terminal) return { ok: false, tip: "没有关联的终端" };
+    if (!this.liveTerminals().has(terminal)) return { ok: false, tip: "终端已关闭，无法跳转" };
+    if (this.mode === "pin") return { ok: true, tip: `跳转到终端 ${terminal}` };
+    if (session) {
+      if (session.active && session.hc_terminal === terminal) return { ok: true, tip: `跳转到活跃会话所在终端 (${terminal})` };
+      if (session.alive) return { ok: false, tip: "该终端已切换到其他会话，无法跳转" };
+      return { ok: false, tip: "该会话已结束，无法跳转" };
+    }
+    if (sid) return { ok: false, tip: "该会话当前未活跃，无法跳转" };
+    if (runs.some((r) => LIVE.has(r.state))) return { ok: true, tip: `跳转到终端 ${terminal}` };
+    return { ok: false, tip: "运行已结束，无法跳转" };
+  }
+
+  jumpTo(terminal) {
+    if (terminal && this.liveTerminals().has(terminal)) run("pane.focus", { terminal });
+  }
+
   rawScoped() {
     const runs = this.data?.runs ?? [];
-    return this.scope === "all" ? runs : runs.filter((r) => this.term && r.terminal === this.term);
+    if (this.scope === "all") return runs;
+    const bound = this.boundSession();
+    if (bound.sid) return runs.filter((r) => r.session === bound.sid);
+    return this.term ? runs.filter((r) => !r.session && r.terminal === this.term) : [];
   }
 
   scoped() {
@@ -454,7 +503,10 @@ export default class AgentRuns extends View {
   render(cx) {
     const t = theme();
     const f = focused();
-    if (f?.terminal && this.mode !== "pin") this.term = f.terminal;
+    if (f?.terminal && this.mode !== "pin") {
+      if (this.term && f.terminal !== this.term) this.pinnedSession = null;
+      this.term = f.terminal;
+    }
     const root = v_flex().id("ar-root").size_full().min_h(0).bg(t.chrome).text_size(13).text_color(t.foreground)
       .on_size_change((size, cx) => { this.size = size; cx.notify(); });
     if (this.mode === "pin") return root.child(this.detailView(t));
@@ -481,8 +533,18 @@ export default class AgentRuns extends View {
       .when(this.scope === key, (el) => el.bg(t.raised))
       .hover((s) => s.text_color(t.foreground))
       .tooltip(tip)
-      .on_click((_e, cx) => { this.scope = key; localStorage.setItem(`${MOD}.scope`, key); cx.notify(); })
+      .on_click((_e, cx) => {
+        this.scope = key;
+        this.pinnedSession = null;
+        localStorage.setItem(`${MOD}.scope`, key);
+        cx.notify();
+      })
       .child(label);
+    const bound = this.scope === "session" ? this.boundSession() : null;
+    const badgeText = bound ? (bound.sid ? shortSid(bound.sid) : this.term) : null;
+    const badgeTip = bound?.session
+      ? [kindOf(bound.session.host).label, bound.session.project, bound.session.hc_terminal, `会话 ${shortSid(bound.sid)}`].filter(Boolean).join(" · ")
+      : (bound?.sid ? `会话 ${shortSid(bound.sid)}` : this.term ? `终端 ${this.term}` : null);
     const runs = this.scoped();
     const buckets = BUCKETS.map((b) => [b, runs.filter((r) => b.has(r.state)).length]).filter(([b, n]) => n > 0 || this.filter === b.key);
     return v_flex().flex_none().border_b(1).border_color(t.border)
@@ -490,9 +552,12 @@ export default class AgentRuns extends View {
         .child(h_flex().flex_1().min_w(0).gap(6).items_center()
           .child(svg("mods/agent-runs/icon.svg").size(15).flex_none().text_color(t.muted))
           .child(div().flex_none().font_semibold().child("Agent 运行"))
-          .when(this.scope === "terminal" && Boolean(this.term), (el) => el.child(div().min_w(0).truncate().text_size(11.5).text_color(t.dim).child(this.term))))
+          .when(this.scope === "session" && Boolean(badgeText), (el) => el.child(div().min_w(0).truncate().text_size(11.5).text_color(t.dim)
+            .when(Boolean(badgeTip), (d) => d.tooltip(badgeTip)).child(badgeText)))
+          .when(this.scope === "session" && Boolean(bound?.pinned), (el) => el.child(
+            this.iconBtn(t, "ar-unpin-sess", "✕", "取消固定，跟随当前终端", (_e, cx) => { this.pinnedSession = null; cx.notify(); }))))
         .child(h_flex().flex_none().p(2).rounded(6).bg(t.surface)
-          .child(seg("terminal", "本终端", "只看聚焦终端里的会话派出的 Agent"))
+          .child(seg("session", "本会话", "只看当前活跃会话（或选定会话）派出的 Agent"))
           .child(seg("all", "全部", "所有终端与会话")))
         .child(this.iconBtn(t, "ar-refresh", this.busy ? "…" : "↻", "立即刷新", (_e, cx) => this.refreshNow(cx)))
         // 整页本身就是标签，用标签的 ✕ 关闭；这里只在停靠面板里给"展开"。
@@ -539,6 +604,7 @@ export default class AgentRuns extends View {
 
   toAll(cx) {
     this.scope = "all";
+    this.pinnedSession = null;
     localStorage.setItem(`${MOD}.scope`, "all");
     cx.notify();
   }
@@ -562,9 +628,17 @@ export default class AgentRuns extends View {
       }
       const others = all.filter((r) => LIVE.has(r.state) && !this.isHidden(r.id)).length;
       const go = [others ? `查看全部（${others} 项运行中）` : "查看全部", (_e, cx) => this.toAll(cx)];
+      const bound = this.boundSession();
+      if (bound.sid) {
+        const synth = { key: bound.sid, session: bound.session, sid: bound.sid, terminal: bound.session?.hc_terminal ?? null, runs: [], pinned: false };
+        const action = bound.pinned ? ["跟随当前终端", (_e, cx) => { this.pinnedSession = null; cx.notify(); }] : go;
+        return v_flex().id("ar-list").flex_1().min_h(0).pb(8).overflow_y_scrollbar()
+          .child(this.groupHeader(t, synth))
+          .child(this.hint(t, "当前会话暂无 Agent 运行记录", "该会话派出的子代理或外部 Agent 会实时出现在这里。", action));
+      }
       return this.term
-        ? this.hint(t, "这个终端暂无 Agent 运行记录", "Claude、Gemini（agy）、Codex 的子代理或外部调用（codex-run / agy-run / claude-run）运行后会出现在这里。", go)
-        : this.hint(t, "还没有聚焦的终端", "点一下运行 Agent 的终端，这里就会显示它派出的子代理或外部 Agent。", go);
+        ? this.hint(t, "当前终端没有活跃的 Agent 会话", "在终端里启动 Claude、Gemini（agy）或 Codex 会话后，这里会自动绑定到该会话。", go)
+        : this.hint(t, "还没有聚焦的终端", "点一下运行 Agent 的终端，这里就会绑定并显示该会话派出的 Agent。", go);
     }
     const bucket = BUCKETS.find((b) => b.key === this.filter);
     const picked = bucket ? runs.filter((r) => bucket.has(r.state)) : runs;
@@ -579,7 +653,7 @@ export default class AgentRuns extends View {
     const keepRegular = this.showOld || bucket ? regularEnded : regularEnded.slice(0, RECENT_DONE);
     const keep = [...pinnedEnded, ...keepRegular];
     const hiddenOld = regularEnded.length - keepRegular.length;
-    const sessions = new Map((this.data.sessions ?? []).map((s) => [s.session_id, s]));
+    const sessions = this.sessionMap();
     const groups = [];
     for (const r of [...live, ...keep]) {
       const key = r.session ?? `t:${r.terminal ?? ""}`;
@@ -588,13 +662,17 @@ export default class AgentRuns extends View {
       if (this.isPinned(r.id)) g.pinned = true;
       g.runs.push(r);
     }
-    // 整体视图里，聚焦终端所在的组排最前，其次含置顶项的组；其余按组内最紧急的一项。
+    const activeSid = this.activeSessionOn(this.term)?.session_id ?? null;
+    // 整体视图里，当前终端活跃会话排最前，其次含置顶项的组，再其次其他活跃会话；其余按组内最紧急的一项。
     groups.sort((a, b) => {
-      if (this.scope === "all" && this.term) {
-        const focusedDiff = (b.terminal === this.term) - (a.terminal === this.term);
-        if (focusedDiff) return focusedDiff;
+      if (this.scope === "all" && activeSid) {
+        const activeDiff = (b.sid === activeSid) - (a.sid === activeSid);
+        if (activeDiff) return activeDiff;
       }
-      return (b.pinned ? 1 : 0) - (a.pinned ? 1 : 0);
+      const pinDiff = (b.pinned ? 1 : 0) - (a.pinned ? 1 : 0);
+      if (pinDiff) return pinDiff;
+      if (this.scope === "all") return (b.session?.active ? 1 : 0) - (a.session?.active ? 1 : 0);
+      return 0;
     });
     const rows = [];
     for (const g of groups) {
@@ -625,16 +703,28 @@ export default class AgentRuns extends View {
   }
 
   groupHeader(t, g) {
-    const first = g.runs[0];
-    const name = g.session?.project ?? (first.workdir ? base(first.workdir) : null) ?? (g.sid ? `会话 ${shortSid(g.sid)}` : "未关联会话");
+    const first = g.runs[0] ?? null;
+    const name = g.session?.project || (first?.workdir ? base(first.workdir) : null) || (g.sid ? `会话 ${shortSid(g.sid)}` : "未关联会话");
     const host = g.session?.host ? kindOf(g.session.host).label : null;
     const bits = [host, g.terminal, g.sid && name !== `会话 ${shortSid(g.sid)}` ? `会话 ${shortSid(g.sid)}` : null].filter(Boolean).join(" · ");
+    const jump = this.jumpState(g.sid, g.session, g.terminal, g.runs);
+    const canPick = this.scope === "all" && Boolean(g.sid);
     return h_flex().id(`ar-g-${g.key}`).px(12).pt(8).pb(3).gap(6).items_center().text_size(11.5).text_color(t.dim)
-      .child(h_flex().flex_1().min_w(0).gap(4)
+      .child(h_flex().id(`ar-gsel-${g.key}`).flex_1().min_w(0).gap(4)
+        .when(canPick, (el) => el.cursor_pointer().hover((s) => s.text_color(t.foreground)).tooltip("只看该会话")
+          .on_click((_e, cx) => {
+            this.pinnedSession = g.sid;
+            this.scope = "session";
+            localStorage.setItem(`${MOD}.scope`, "session");
+            cx.notify();
+          }))
         .child(div().flex_none().max_w(180).truncate().text_color(t.muted).child(name))
         .when(Boolean(bits), (el) => el.child(div().min_w(0).truncate().child(`· ${bits}`))))
-      .when(Boolean(g.terminal), (el) => el.child(div().id(`ar-jump-${g.key}`).flex_none().cursor_pointer().hover((s) => s.text_color(t.accent))
-        .tooltip("聚焦这个终端").on_click(() => run("pane.focus", { terminal: g.terminal })).child("跳转终端 ↗")));
+      .when(Boolean(g.terminal), (el) => el.child(jump.ok
+        ? div().id(`ar-jump-${g.key}`).flex_none().cursor_pointer().hover((s) => s.text_color(t.accent))
+            .tooltip(jump.tip).on_click(() => this.jumpTo(g.terminal)).child("跳转终端 ↗")
+        : div().id(`ar-jump-${g.key}`).flex_none().text_color(t.dim).opacity(0.45)
+            .tooltip(jump.tip).child("跳转终端 ↗")));
   }
 
   glyph(t, state) {
@@ -908,6 +998,7 @@ export default class AgentRuns extends View {
         stopBtns.push(this.button(t, "ar-stop", "停止", (_e, cx) => this.requestStop(r.id, cx), true, "停止当前运行中的外部 Agent", "blocked"));
       }
     }
+    const jump = this.jumpState(r.session, this.sessionMap().get(r.session) ?? null, r.terminal, [r]);
     return h_flex().flex_none().px(12).py(8).gap(6).flex_wrap().border_t(1).border_color(t.border)
       .children(stopBtns)
       .when(fileOk, (el) => el.child(this.button(t, "ar-file", file[1], () => { exec("open", [file[0]]); })))
@@ -915,6 +1006,6 @@ export default class AgentRuns extends View {
       .child(this.button(t, "ar-copy", "复制目录路径", (_e, cx) => this.copy(cx, "ar-copy", r.run_dir)))
       .when(!isSubagent(r), (el) => el.child(this.button(t, "ar-resume", "复制续接命令", (_e, cx) => this.copy(cx, "ar-resume", r.resume_cmd), Boolean(r.resume_cmd),
         r.resume_cmd ? (live ? "运行中续接会与当前运行冲突，等它结束再用" : null) : "还没有可续接的会话 id")))
-      .when(Boolean(r.terminal), (el) => el.child(this.button(t, "ar-goto", "跳转终端 ↗", () => run("pane.focus", { terminal: r.terminal }))));
+      .when(Boolean(r.terminal), (el) => el.child(this.button(t, "ar-goto", "跳转终端 ↗", () => this.jumpTo(r.terminal), jump.ok, jump.tip)));
   }
 }
