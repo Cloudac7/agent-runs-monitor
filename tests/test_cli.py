@@ -1510,6 +1510,55 @@ class MultiHostTests(RunCase):
         if hasattr(logs["mixed"].stat(), "st_birthtime"):
             self.assertEqual(listed["claude-mixed"]["started_at"], int(logs["mixed"].stat().st_birthtime * 1000))
 
+    def test_codex_and_agy_databases_are_only_read(self):
+        # Codex and agy are not running and their last change is still in the WAL: a
+        # read-write connection closing last would move it into the database and remove the WAL.
+        for host, sid, terminal in (("codex", "codex-host-r", "t3"), ("agy", "agy-host-r", "t5")):
+            self.put("sessions", sid, dict(schema=1, host=host, session_id=sid, cwd=str(self.work), pid=os.getpid(),
+                                           lstart=LSTART, hc_terminal=terminal, started_at=self.now - 10000,
+                                           updated_at=self.now))
+        state, history = self.make_codex_dbs()
+        history.close()
+        now_s = self.now // 1000
+        state.executemany("INSERT INTO threads VALUES (" + ",".join("?" * 21) + ")", [
+            ("codex-host-r", "", now_s - 60, now_s, "cli", "openai", str(self.work), "Main", "{}", "never",
+             0, "", None, None, "gpt-6.2-astra", "max", None, self.now - 60000, self.now, "user", "codex_cli_rs"),
+            ("sub-r", "", now_s - 20, now_s, "subagent", "openai", str(self.work), "Before", "{}", "never",
+             0, "", None, "worker", "gpt-6.2-sol", "high", None, self.now - 20000, self.now, "subagent", "codex_cli_rs"),
+        ])
+        state.execute("INSERT INTO thread_spawn_edges VALUES (?, ?, ?)", ("codex-host-r", "sub-r", "open"))
+        state.commit()
+        state.close()
+        con = self.make_agy_db()
+        recent_iso = time.strftime("%Y-%m-%d %H:%M:%S+00:00", time.gmtime(self.now / 1000))
+        con.execute("INSERT INTO conversation_summaries VALUES (" + ",".join("?" * 14) + ")",
+                    ("agy-r", "Before", "", 2, recent_iso, json.dumps(["file://" + str(self.work)]),
+                     "CASCADE_RUN_STATUS_IDLE", "", "p", "research", "agy-host-r", 1, 0, 0))
+        con.commit()
+        con.close()
+        databases = {self.codex_home / "state_5.sqlite": "UPDATE threads SET title = 'From the WAL' WHERE id = 'sub-r'",
+                     self.agy_home / "conversation_summaries.db":
+                         "UPDATE conversation_summaries SET title = 'From the WAL' WHERE conversation_id = 'agy-r'"}
+        saved = self.base / "saved"
+        saved.mkdir()
+        for path, update in databases.items():
+            writer = sqlite3.connect(str(path))
+            writer.execute("PRAGMA journal_mode=WAL")
+            writer.execute(update)
+            writer.commit()
+            for suffix in ("", "-wal", "-shm"):
+                shutil.copyfile(str(path) + suffix, saved / (path.name + suffix))
+            writer.close()  # checkpoints and removes the WAL: put back the state it was in
+            for suffix in ("", "-wal", "-shm"):
+                shutil.copyfile(saved / (path.name + suffix), str(path) + suffix)
+        kept = {Path(str(path) + suffix): Path(str(path) + suffix).read_bytes()
+                for path in databases for suffix in ("", "-wal")}
+        listed = self.data("ls")
+        self.assertEqual(listed["warnings"], [])
+        self.assertEqual(sorted((r["kind"], r["title"]) for r in listed["runs"]),
+                         [("agy", "From the WAL"), ("codex", "From the WAL")])
+        self.assertEqual({path: path.read_bytes() for path in kept}, kept)
+
     def test_unreadable_subagent_databases_only_drop_their_own_runs(self):
         # A Codex or agy upgrade that changes their database layout.
         self.codex_home.mkdir()

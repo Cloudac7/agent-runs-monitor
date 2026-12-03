@@ -1520,10 +1520,7 @@ def opencode_model(session, since=None, until=None, recorded=None):
     key = str(path)
     if key not in OPENCODE_DBS:
         try:
-            # Opened read-only: a read-write connection closing last would checkpoint
-            # opencode's WAL into its database.
-            OPENCODE_DBS[key] = sqlite3.connect("file:%s?mode=ro" % quote(key), uri=True,
-                                                timeout=0.2) if present(path) else None
+            OPENCODE_DBS[key] = open_sqlite_ro(path, timeout=0.2) if present(path) else None
         except (sqlite3.Error, OSError):
             OPENCODE_DBS[key] = None
     con = OPENCODE_DBS[key]
@@ -1554,11 +1551,12 @@ def opencode_model(session, since=None, until=None, recorded=None):
     return name, (variant if isinstance(variant, str) and variant else "default")
 
 
-def open_sqlite_ro(path):
-    # WAL databases fail mode=ro when -shm needs to be mapped; query_only prevents writes.
-    con = sqlite3.connect(str(path), timeout=1.0)
-    con.execute("PRAGMA query_only = ON")
-    return con
+def open_sqlite_ro(path, timeout=1.0):
+    """Another tool's database (Codex, agy, opencode), read without writing to it. A
+    read-write connection, even query_only, that closes last checkpoints the tool's WAL
+    into its database and removes the WAL. mode=ro reads the WAL as well, and touches
+    only the -shm index, as every reader does (creating -shm and -wal if missing)."""
+    return sqlite3.connect("file:%s?mode=ro" % quote(str(path)), uri=True, timeout=timeout)
 
 
 def codex_item_step(index, item_type, item_json, created_ms, started_ms, completed_ms):
