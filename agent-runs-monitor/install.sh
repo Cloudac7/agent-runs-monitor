@@ -1,8 +1,8 @@
 #!/bin/bash
-# install.sh — 把 agent-runs-monitor 装到本机：软链包装脚本、CLI、Herdr mod，登记 Claude Code hook。
+# install.sh — 把 agent-runs-monitor 装到本机：软链包装脚本与 CLI，复制 Herdr mod，登记 Claude/Gemini/Codex hook。
 # 用法: ./install.sh            安装（可重复执行）
 #       ./install.sh --uninstall 卸载：去掉软链与 hook，恢复安装前的包装脚本
-# 替换用的是软链改名，正在运行的 codex-run / agy-run 进程仍读它们打开的旧文件，不受影响。
+# 替换用的是软链改名，正在运行的包装脚本进程仍读它们打开的旧文件，不受影响。
 set -euo pipefail
 
 REPO="$(cd "$(dirname "$0")" && pwd)"
@@ -10,11 +10,17 @@ SCRIPTS="$HOME/.claude/scripts"
 BIN="$HOME/.local/bin"
 MODS="$HOME/.config/herdr-app/mods"
 SETTINGS="$HOME/.claude/settings.json"
+AGY_HOOKS="$HOME/.gemini/config/hooks.json"
+CODEX_HOOKS_FILE="$HOME/.codex/hooks.json"
 BACKUP="$SCRIPTS/.agent-runs-backup"
-# 事件 和 命令：SessionStart 把会话对应到 Herdr 终端；子代理开始/结束时 ping 一下，面板立刻刷新。
-HOOKS=("SessionStart" "$BIN/agent-runs hook session-start"
-       "SubagentStart" "$BIN/agent-runs hook ping"
-       "SubagentStop" "$BIN/agent-runs hook ping")
+WRAPPERS=(codex-run agy-run claude-run)
+# Claude Code hook：SessionStart 把会话对应到 Herdr 终端；子代理开始/结束时 ping 一下，面板立刻刷新。
+CLAUDE_HOOKS=("SessionStart" "$BIN/agent-runs hook session-start"
+              "SubagentStart" "$BIN/agent-runs hook ping"
+              "SubagentStop" "$BIN/agent-runs hook ping")
+# Codex CLI hook：SessionStart 把会话对应到 Herdr 终端；子代理结束时 ping 一下。
+CODEX_HOOKS=("SessionStart" "$BIN/agent-runs hook codex-session-start"
+             "SubagentStop" "$BIN/agent-runs hook ping")
 
 link() { # link <目标> <软链路径>
   local tmp="$2.agent-runs-tmp.$$"
@@ -23,34 +29,97 @@ link() { # link <目标> <软链路径>
   echo "  $2 -> $1"
 }
 
-write_settings() { # 用 jq 过滤式改 settings.json，原子替换；是软链（dotfiles）时改它指向的文件
-  local target tmp
-  target="$(readlink -f "$SETTINGS")"
+backup_slot() { # backup_slot <路径> <备份键> <本仓库目标>
+  local dest=$1 key=$2 ours=$3
+  if [ ! -e "$BACKUP/$key" ] && [ ! -e "$BACKUP/$key.link" ] && [ ! -e "$BACKUP/$key.absent" ]; then
+    if [ "$(readlink "$dest" 2>/dev/null)" = "$ours" ]; then
+      touch "$BACKUP/$key.absent"  # 早先版本装的软链：那时原本是普通文件才会留备份
+    elif [ -L "$dest" ]; then
+      readlink "$dest" > "$BACKUP/$key.link"
+      echo "  记下原软链 $dest -> $(cat "$BACKUP/$key.link")"
+    elif [ -f "$dest" ]; then
+      cp -p "$dest" "$BACKUP/$key"
+      echo "  备份 $dest -> $BACKUP/$key"
+    else
+      touch "$BACKUP/$key.absent"
+    fi
+  fi
+}
+
+restore_slot() { # restore_slot <路径> <备份键> <本仓库目标>
+  local dest=$1 key=$2 ours=$3
+  [ "$(readlink "$dest" 2>/dev/null)" = "$ours" ] || return 0
+  if [ -f "$BACKUP/$key" ]; then
+    cp -p "$BACKUP/$key" "$dest.agent-runs-tmp.$$"
+    mv -f "$dest.agent-runs-tmp.$$" "$dest"
+    echo "  恢复 $dest"
+  elif [ -f "$BACKUP/$key.link" ]; then
+    link "$(cat "$BACKUP/$key.link")" "$dest"
+  elif [ -f "$BACKUP/$key.absent" ]; then
+    rm "$dest"
+    echo "  删除软链 ${dest}（安装前不存在）"
+  fi
+  rm -f "$BACKUP/$key" "$BACKUP/$key.link" "$BACKUP/$key.absent"
+}
+
+write_json() { # write_json <文件> <jq 参数...>，原子替换；是软链（dotfiles）时改它指向的文件
+  local file=$1 target tmp
+  shift
+  target="$(readlink -f "$file")"
   tmp="$target.agent-runs-tmp.$$"
   jq "$@" "$target" > "$tmp"
   chmod 600 "$tmp"
   mv -f "$tmp" "$target"
 }
 
+install_hook_list() { # install_hook_list <json文件> <备份文件名> <event1> <cmd1> ...
+  local file=$1 bak=$2 i event cmd
+  shift 2
+  local items=("$@")
+  if [ ! -f "$file" ]; then
+    mkdir -p "$(dirname "$file")"
+    echo '{}' > "$file"
+    chmod 600 "$file"
+    [ -e "$BACKUP/$bak" ] || [ -e "$BACKUP/$bak.absent" ] || touch "$BACKUP/$bak.absent"
+  fi
+  for ((i = 0; i < ${#items[@]}; i += 2)); do
+    event=${items[i]} cmd=${items[i + 1]}
+    if jq -e --arg e "$event" --arg c "$cmd" '[.hooks[$e][]?.hooks[]?.command] | index($c)' "$file" > /dev/null; then
+      echo "  ${event}：已登记"
+    else
+      [ -f "$BACKUP/$bak" ] || [ -e "$BACKUP/$bak.absent" ] || cp -p "$file" "$BACKUP/$bak"
+      write_json "$file" --arg e "$event" --arg c "$cmd" \
+        '.hooks[$e] = ((.hooks[$e] // []) + [{"hooks":[{"type":"command","command":$c}]}])'
+      echo "  ${event}：已加入 ${file}"
+    fi
+  done
+}
+
+uninstall_hook_list() { # uninstall_hook_list <json文件> <备份文件名> <event1> <cmd1> ...
+  local file=$1 bak=$2 i
+  shift 2
+  local items=("$@")
+  [ -f "$file" ] || return 0
+  for ((i = 0; i < ${#items[@]}; i += 2)); do
+    write_json "$file" --arg e "${items[i]}" --arg c "${items[i + 1]}" \
+      'if .hooks[$e] then .hooks[$e] |= ([.[] | .hooks |= map(select(.command != $c)) | select((.hooks | length) > 0)]) | if .hooks[$e] == [] then del(.hooks[$e]) else . end else . end | if .hooks == {} then del(.hooks) else . end'
+  done
+  if [ -e "$BACKUP/$bak.absent" ] && jq -e '. == {}' "$file" > /dev/null 2>&1; then
+    rm -f "$file" "$BACKUP/$bak.absent"
+  fi
+}
+
 install() {
   mkdir -p "$BACKUP" "$BIN" "$HOME/.cache/agent-runs/_registry/runs" "$HOME/.cache/agent-runs/_registry/sessions"
   echo "包装脚本："
-  for s in codex-run agy-run; do
-    # 第一次安装时记下原状：普通文件（复制一份）、软链（记目标）或不存在。
-    if [ ! -e "$BACKUP/$s" ] && [ ! -e "$BACKUP/$s.link" ] && [ ! -e "$BACKUP/$s.absent" ]; then
-      if [ "$(readlink "$SCRIPTS/$s" 2>/dev/null)" = "$REPO/scripts/$s" ]; then
-        touch "$BACKUP/$s.absent"  # 早先版本装的软链：那时原本是普通文件才会留备份
-      elif [ -L "$SCRIPTS/$s" ]; then
-        readlink "$SCRIPTS/$s" > "$BACKUP/$s.link"
-        echo "  记下原软链 $SCRIPTS/$s -> $(cat "$BACKUP/$s.link")"
-      elif [ -f "$SCRIPTS/$s" ]; then
-        cp -p "$SCRIPTS/$s" "$BACKUP/$s"
-        echo "  备份 $SCRIPTS/$s -> $BACKUP/$s"
-      else
-        touch "$BACKUP/$s.absent"
-      fi
+  for s in "${WRAPPERS[@]}"; do
+    backup_slot "$BIN/$s" "bin-$s" "$REPO/scripts/$s"
+    link "$REPO/scripts/$s" "$BIN/$s"
+    if [ -d "$HOME/.claude" ]; then
+      mkdir -p "$SCRIPTS"
+      backup_slot "$SCRIPTS/$s" "$s" "$REPO/scripts/$s"
+      link "$REPO/scripts/$s" "$SCRIPTS/$s"
     fi
-    link "$REPO/scripts/$s" "$SCRIPTS/$s"
   done
   echo "CLI："
   link "$REPO/bin/agent-runs" "$BIN/agent-runs"
@@ -59,7 +128,7 @@ install() {
     # Herdr 不识别软链的 mod 目录，所以复制文件；保存即热重载。
     [ -L "$MODS/agent-runs" ] && rm "$MODS/agent-runs"
     mkdir -p "$MODS/agent-runs"
-    for f in mod.json main.js; do
+    for f in mod.json main.js icon.svg; do
       cp "$REPO/herdr/agent-runs/$f" "$MODS/agent-runs/$f.agent-runs-tmp.$$"
       mv -f "$MODS/agent-runs/$f.agent-runs-tmp.$$" "$MODS/agent-runs/$f"
     done
@@ -68,40 +137,38 @@ install() {
     echo "  跳过：${MODS} 不存在（没装 Herdr）"
   fi
   echo "Claude Code hook："
-  if [ ! -f "$SETTINGS" ]; then
-    echo '{}' > "$SETTINGS"
-    chmod 600 "$SETTINGS"
-  fi
-  local i event cmd
-  for ((i = 0; i < ${#HOOKS[@]}; i += 2)); do
-    event=${HOOKS[i]} cmd=${HOOKS[i + 1]}
-    if jq -e --arg e "$event" --arg c "$cmd" '[.hooks[$e][]?.hooks[]?.command] | index($c)' "$SETTINGS" > /dev/null; then
-      echo "  ${event}：已登记"
-    else
-      [ -f "$BACKUP/settings.json" ] || cp -p "$SETTINGS" "$BACKUP/settings.json"
-      write_settings --arg e "$event" --arg c "$cmd" '.hooks[$e] = ((.hooks[$e] // []) + [{"hooks":[{"type":"command","command":$c}]}])'
-      echo "  ${event}：已加入 ${SETTINGS}"
-    fi
-  done
+  install_hook_list "$SETTINGS" "settings.json" "${CLAUDE_HOOKS[@]}"
   echo "  新开的 Claude 会话生效；已在运行的会话也会被面板发现（读 ~/.claude/sessions）"
+  echo "Gemini（agy）hook："
+  if [ -d "$HOME/.gemini" ]; then
+    mkdir -p "$(dirname "$AGY_HOOKS")"
+    if [ ! -f "$AGY_HOOKS" ]; then
+      echo '{}' > "$AGY_HOOKS"
+      chmod 600 "$AGY_HOOKS"
+      [ -e "$BACKUP/agy-hooks.json" ] || [ -e "$BACKUP/agy-hooks.json.absent" ] || touch "$BACKUP/agy-hooks.json.absent"
+    elif [ ! -f "$BACKUP/agy-hooks.json" ] && [ ! -e "$BACKUP/agy-hooks.json.absent" ]; then
+      cp -p "$AGY_HOOKS" "$BACKUP/agy-hooks.json"
+    fi
+    write_json "$AGY_HOOKS" --arg ss "$BIN/agent-runs hook agy-session-start" --arg ping "$BIN/agent-runs hook agy-ping" \
+      '.["agent-runs-monitor"] = {"SessionStart":[{"type":"command","command":$ss}],"PostToolUse":[{"matcher":"invoke_subagent|swarm","hooks":[{"type":"command","command":$ping}]}]}'
+    echo "  SessionStart / PostToolUse：已写入 ${AGY_HOOKS}（新开的 agy 会话生效）"
+  else
+    echo "  跳过：~/.gemini 不存在"
+  fi
+  echo "Codex CLI hook："
+  if [ -d "$HOME/.codex" ]; then
+    install_hook_list "$CODEX_HOOKS_FILE" "codex-hooks.json" "${CODEX_HOOKS[@]}"
+    echo "  新开的 Codex 会话生效（首次启用新增 hook 时 Codex 会提示信任确认）"
+  else
+    echo "  跳过：~/.codex 不存在"
+  fi
 }
 
 uninstall() {
   echo "包装脚本："
-  for s in codex-run agy-run; do
-    # 只动本仓库装上的软链，按安装前的原状恢复。
-    [ "$(readlink "$SCRIPTS/$s" 2>/dev/null)" = "$REPO/scripts/$s" ] || continue
-    if [ -f "$BACKUP/$s" ]; then
-      cp -p "$BACKUP/$s" "$SCRIPTS/$s.agent-runs-tmp.$$"
-      mv -f "$SCRIPTS/$s.agent-runs-tmp.$$" "$SCRIPTS/$s"
-      echo "  恢复 $SCRIPTS/$s"
-    elif [ -f "$BACKUP/$s.link" ]; then
-      link "$(cat "$BACKUP/$s.link")" "$SCRIPTS/$s"
-    elif [ -f "$BACKUP/$s.absent" ]; then
-      rm "$SCRIPTS/$s"
-      echo "  删除软链 ${SCRIPTS}/${s}（安装前不存在）"
-    fi
-    rm -f "$BACKUP/$s" "$BACKUP/$s.link" "$BACKUP/$s.absent"
+  for s in "${WRAPPERS[@]}"; do
+    restore_slot "$BIN/$s" "bin-$s" "$REPO/scripts/$s"
+    restore_slot "$SCRIPTS/$s" "$s" "$REPO/scripts/$s"
   done
   if [ -L "$BIN/agent-runs" ]; then rm "$BIN/agent-runs"; echo "  删除软链 $BIN/agent-runs"; fi
   if [ -L "$MODS/agent-runs" ]; then
@@ -109,16 +176,20 @@ uninstall() {
     echo "  删除软链 $MODS/agent-runs"
   elif [ -f "$MODS/agent-runs/mod.json" ]; then
     # 只删本 mod 的文件和 Herdr 为它生成的类型文件，目录里有别的东西就留下。
-    rm -f "$MODS/agent-runs/"{mod.json,main.js,gpui-kit.d.ts,jsconfig.json}
+    rm -f "$MODS/agent-runs/"{mod.json,main.js,icon.svg,gpui-kit.d.ts,jsconfig.json}
     rmdir "$MODS/agent-runs" 2>/dev/null && echo "  删除 $MODS/agent-runs"
   fi
   echo "Claude Code hook："
-  local i
-  if [ -f "$SETTINGS" ]; then
-    for ((i = 0; i < ${#HOOKS[@]}; i += 2)); do
-      write_settings --arg e "${HOOKS[i]}" --arg c "${HOOKS[i + 1]}" 'if .hooks[$e] then .hooks[$e] |= ([.[] | .hooks |= map(select(.command != $c)) | select((.hooks | length) > 0)]) | if .hooks[$e] == [] then del(.hooks[$e]) else . end else . end | if .hooks == {} then del(.hooks) else . end'
-    done
+  uninstall_hook_list "$SETTINGS" "settings.json" "${CLAUDE_HOOKS[@]}"
+  echo "Gemini（agy）hook："
+  if [ -f "$AGY_HOOKS" ]; then
+    write_json "$AGY_HOOKS" 'del(.["agent-runs-monitor"])'
+    if [ -e "$BACKUP/agy-hooks.json.absent" ] && jq -e '. == {}' "$AGY_HOOKS" > /dev/null 2>&1; then
+      rm -f "$AGY_HOOKS" "$BACKUP/agy-hooks.json.absent"
+    fi
   fi
+  echo "Codex CLI hook："
+  uninstall_hook_list "$CODEX_HOOKS_FILE" "codex-hooks.json" "${CODEX_HOOKS[@]}"
   echo "  已移除（登记目录 ~/.cache/agent-runs/_registry 保留）"
 }
 

@@ -3,6 +3,8 @@
   "size": 380,
   "title": "Agent 运行",
   "palette": [
+    { "title": "Agent 运行：显示/隐藏右侧面板", "command": "layout.toggle", "args": { "id": "agent-runs" }, "words": "agents subagent codex gemini panel toggle dock 面板 显示 隐藏 恢复" },
+    { "title": "Agent 运行：恢复右侧面板默认宽度", "command": "layout.resize", "args": { "id": "agent-runs", "px": 380 }, "words": "agents subagent panel resize reset 恢复 默认 宽度" },
     { "title": "Agent 运行：整页查看", "command": "tab.new", "args": { "name": "Agent 运行", "mod": "agent-runs", "props": { "expanded": true } }, "words": "agents subagent codex gemini 子代理 运行" }
   ]
 }

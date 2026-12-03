@@ -1,4 +1,4 @@
-# Shared by codex-run and agy-run under /bin/bash 3.2.
+# Shared by codex-run, agy-run and claude-run under /bin/bash 3.2.
 
 registry_warn() {
   if [ "$registry_warned" = 0 ]; then
@@ -21,12 +21,22 @@ registry_write() {
 }
 
 registry_start() {
-  local kind=$1 mode=$2 sandbox=$3 review=$4 dir id lstart pgid
+  local kind=$1 mode=$2 sandbox=$3 review=$4 dir id lstart pgid p_host="" p_session=""
   dir=${AGENT_RUNS_REGISTRY:-$HOME/.cache/agent-runs/_registry}/runs
   case "$dir" in /*) ;; *) dir="$PWD/$dir" ;; esac
   id="$kind-$(date +%Y%m%d-%H%M%S)-$$"
   registry_file="$dir/$id.json"
   registry_warned=0
+  if [ -n "${CLAUDE_CODE_SESSION_ID:-}" ]; then
+    p_host="claude"
+    p_session="$CLAUDE_CODE_SESSION_ID"
+  elif [ -n "${ANTIGRAVITY_CONVERSATION_ID:-}" ]; then
+    p_host="agy"
+    p_session="$ANTIGRAVITY_CONVERSATION_ID"
+  elif [ -n "${CODEX_THREAD_ID:-}" ]; then
+    p_host="codex"
+    p_session="$CODEX_THREAD_ID"
+  fi
   if ! { mkdir -p "$dir" &&
          lstart=$(LC_ALL=C ps -o lstart= -p $$) &&
          pgid=$(ps -o pgid= -p $$); } 2>/dev/null; then
@@ -40,6 +50,7 @@ registry_start() {
     --arg workdir "$WORKDIR" --arg run_dir "$OUTDIR" --argjson pid "$$" \
     --arg lstart "$lstart" --argjson pgid "$pgid" \
     --arg session "${CLAUDE_CODE_SESSION_ID:-}" --arg parent "${CLAUDE_PID:-}" \
+    --arg parent_host "$p_host" --arg parent_session "$p_session" \
     --arg terminal "${HC_TERMINAL_ID:-}" '
     def nullable: if . == "" then null else . end;
     def trim: gsub("^\\s+|\\s+$"; "");
@@ -51,12 +62,14 @@ registry_start() {
          // map(trim | select(. != ""))[0] // "")
       end | .[:60];
     {schema: 1, run_id: $id, kind: $kind, mode: $mode, title: title,
-     state: "running", model: $model, effort: $effort, sandbox: ($sandbox | nullable),
+     state: "running", model: ($model | nullable), effort: ($effort | nullable),
+     sandbox: ($sandbox | nullable),
      workdir: $workdir, run_dir: $run_dir, review_target: ($review | nullable),
      resume_of: ($resume | nullable), wrapper_pid: $pid, wrapper_lstart: $lstart,
      pgid: $pgid, child_pid: null, started_at: (now * 1000 | floor), ended_at: null,
      exit_code: null, signal: null, external_session: null, claude_session: ($session | nullable),
      claude_pid: ($parent | nullable | if . == null then null else tonumber end),
+     parent_host: ($parent_host | nullable), parent_session: ($parent_session | nullable),
      hc_terminal: ($terminal | nullable)}' <<< "$PROMPT_BODY" || registry_file=
 }
 

@@ -1,17 +1,19 @@
 from concurrent.futures import ThreadPoolExecutor
+import fcntl
 import json
 import os
 from pathlib import Path
 import runpy
 import shlex
+import sqlite3
 import sys
 import time
 from unittest.mock import patch
 
-from support import CLI, FIXTURES, LSTART, RunCase
+from support import CLI, FIXTURES, LSTART, ROOT, RunCase
 
 
-SUMMARY = set(("id kind title subtype model effort state state_reason session terminal background "
+SUMMARY = set(("id kind source title subtype model effort state state_reason session terminal background "
                "started_at ended_at last_event_at steps current exit_code workdir run_dir paths resume_cmd").split())
 DETAIL = SUMMARY | set(("sandbox mode external_session review_target resume_of tokens timeline "
                         "stderr_tail final_preview prompt_preview").split())
@@ -30,7 +32,7 @@ class CliTests(RunCase):
         self.assertEqual(set(result), {"now", "thresholds", "sessions", "runs"})
         self.assertEqual(result["thresholds"], dict(quiet_after=180, stall_after=600, reconnect_stall=180))
         self.assertGreaterEqual(result["now"], self.now)
-        self.assertEqual(result["sessions"], [dict(session_id=sid, hc_terminal="t1", cwd=str(self.work),
+        self.assertEqual(result["sessions"], [dict(session_id=sid, host="claude", hc_terminal="t1", cwd=str(self.work),
                                                     project=self.work.name, alive=True,
                                                     started_at=session["started_at"])])
         self.assertEqual({r["kind"] for r in result["runs"]}, {"codex", "agy", "claude"})
@@ -50,6 +52,7 @@ class CliTests(RunCase):
                 self.assertTrue(all(set(s) == STEP for s in detail["timeline"]))
                 self.assertEqual([s["i"] for s in detail["timeline"]], list(range(run["steps"])))
                 if kind == "claude":
+                    self.assertEqual(run["source"], "subagent")
                     self.assertIsNone(run["exit_code"])
                     self.assertEqual(run["run_dir"], str(transcript.parent))
                     self.assertEqual(run["paths"], dict(events=str(transcript), stderr=None, final=None, prompt=None))
@@ -60,6 +63,7 @@ class CliTests(RunCase):
                     self.assertEqual(detail["final_preview"], "Sample result.\nSecond line.")
                     self.assertEqual(detail["prompt_preview"], "Inspect the sample.")
                 else:
+                    self.assertEqual(run["source"], "external")
                     directory = self.artifacts / run["id"]
                     self.assertEqual(run["paths"], {k: str(directory / p) for k, p in
                                      (("events", "events.jsonl"), ("prompt", "prompt.md"),
@@ -580,8 +584,9 @@ class HookTests(RunCase):
             result = self.cli("hook", "session-start", stdin=json.dumps(data), env=env)
             self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "", ""))
             stored = json.loads(path.read_bytes())
-            self.assertEqual(set(stored), set(data) | {"schema", "subagents_dir", "claude_pid", "claude_lstart",
+            self.assertEqual(set(stored), set(data) | {"schema", "host", "subagents_dir", "claude_pid", "claude_lstart",
                                                       "hc_terminal", "started_at", "updated_at"})
+            self.assertEqual(stored["host"], "claude")
             self.assertEqual({k: stored[k] for k in data}, data)
             self.assertEqual(stored["subagents_dir"], str(Path(data["transcript_path"]).with_suffix("") / "subagents"))
             self.assertEqual((stored["schema"], stored["claude_pid"], stored["claude_lstart"]),
@@ -629,3 +634,360 @@ class HookTests(RunCase):
         result = self.cli("hook", "session-start", stdin=json.dumps(self.payload()))
         self.assertEqual((result.returncode, result.stdout), (0, ""))
         self.assertTrue(result.stderr.startswith("agent-runs: registry "))
+
+    def test_agy_and_codex_hooks_contracts(self):
+        agy_payload = dict(conversationId="agy-sess-1", cwd=str(self.work),
+                           workspacePaths=[str(self.work)], transcriptPath="/tmp/t.jsonl")
+        for n in range(2):
+            res = self.cli("hook", "agy-session-start", stdin=json.dumps(agy_payload),
+                           env=dict(HC_TERMINAL_ID="t7"))
+            self.assertEqual((res.returncode, res.stderr), (0, ""))
+            self.assertEqual(json.loads(res.stdout), {})
+            stored = json.loads((self.registry / "sessions/agy-sess-1.json").read_bytes())
+            self.assertEqual((stored["host"], stored["session_id"], stored["hc_terminal"],
+                              stored["cwd"], stored["lstart"]),
+                             ("agy", "agy-sess-1", "t7", str(self.work), LSTART))
+            if n == 0:
+                first = stored["started_at"]
+            else:
+                self.assertEqual(stored["started_at"], first)
+        ping_res = self.cli("hook", "agy-ping", stdin="{}")
+        self.assertEqual((ping_res.returncode, ping_res.stderr), (0, ""))
+        self.assertEqual(json.loads(ping_res.stdout), {})
+        self.assertTrue((self.registry / "agy.ping").exists())
+        bad_agy = self.cli("hook", "agy-session-start", stdin="{")
+        self.assertEqual(bad_agy.returncode, 0)
+        self.assertEqual(json.loads(bad_agy.stdout), {})
+
+        codex_res = self.cli("hook", "codex-session-start",
+                             stdin=json.dumps(dict(cwd=str(self.work), source="startup")),
+                             env=dict(CODEX_THREAD_ID="codex-sess-1", HC_TERMINAL_ID="t8"))
+        self.assertEqual((codex_res.returncode, codex_res.stdout, codex_res.stderr), (0, "", ""))
+        stored_codex = json.loads((self.registry / "sessions/codex-sess-1.json").read_bytes())
+        self.assertEqual((stored_codex["host"], stored_codex["session_id"], stored_codex["hc_terminal"],
+                          stored_codex["lstart"]), ("codex", "codex-sess-1", "t8", LSTART))
+
+
+class MultiHostTests(RunCase):
+    def make_codex_dbs(self):
+        self.codex_home.mkdir(parents=True, exist_ok=True)
+        state = sqlite3.connect(str(self.codex_home / "state_5.sqlite"))
+        state.executescript("""
+            CREATE TABLE threads (
+                id TEXT PRIMARY KEY, rollout_path TEXT NOT NULL, created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL, source TEXT NOT NULL, model_provider TEXT NOT NULL,
+                cwd TEXT NOT NULL, title TEXT NOT NULL, sandbox_policy TEXT NOT NULL,
+                approval_mode TEXT NOT NULL, tokens_used INTEGER NOT NULL DEFAULT 0,
+                first_user_message TEXT NOT NULL DEFAULT '', agent_nickname TEXT, agent_role TEXT,
+                model TEXT, reasoning_effort TEXT, agent_path TEXT, created_at_ms INTEGER,
+                updated_at_ms INTEGER, thread_source TEXT, originator TEXT
+            );
+            CREATE TABLE thread_spawn_edges (
+                parent_thread_id TEXT NOT NULL, child_thread_id TEXT NOT NULL PRIMARY KEY,
+                status TEXT NOT NULL
+            );
+        """)
+        history = sqlite3.connect(str(self.codex_home / "thread_history_1.sqlite"))
+        history.executescript("""
+            CREATE TABLE thread_turns (
+                thread_id TEXT NOT NULL, turn_id TEXT NOT NULL, rollout_ordinal INTEGER NOT NULL,
+                status TEXT NOT NULL, error_json TEXT, started_at INTEGER, completed_at INTEGER,
+                duration_ms INTEGER, first_user_item_id TEXT, final_agent_item_id TEXT,
+                PRIMARY KEY (thread_id, turn_id)
+            );
+            CREATE TABLE thread_items (
+                thread_id TEXT NOT NULL, turn_id TEXT NOT NULL, item_id TEXT NOT NULL,
+                rollout_ordinal INTEGER NOT NULL, created_at_ms INTEGER NOT NULL,
+                item_json TEXT NOT NULL, item_type TEXT NOT NULL DEFAULT '',
+                started_at_ms INTEGER, completed_at_ms INTEGER,
+                PRIMARY KEY (thread_id, turn_id, item_id)
+            );
+        """)
+        return state, history
+
+    def make_agy_db(self):
+        self.agy_home.mkdir(parents=True, exist_ok=True)
+        con = sqlite3.connect(str(self.agy_home / "conversation_summaries.db"))
+        con.executescript("""
+            CREATE TABLE conversation_summaries (
+                conversation_id TEXT PRIMARY KEY, title TEXT NOT NULL DEFAULT '',
+                preview TEXT NOT NULL DEFAULT '', step_count INTEGER NOT NULL DEFAULT 0,
+                last_modified_time TEXT NOT NULL, workspace_uris TEXT NOT NULL DEFAULT '[]',
+                status TEXT NOT NULL DEFAULT '', source TEXT NOT NULL DEFAULT '',
+                project_id TEXT NOT NULL DEFAULT '', agent_name TEXT NOT NULL DEFAULT '',
+                parent_conversation_id TEXT NOT NULL DEFAULT '', nesting_depth INTEGER NOT NULL DEFAULT 0,
+                not_fully_idle INTEGER NOT NULL DEFAULT 0, killed INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE conversation_parents (
+                conversation_id TEXT PRIMARY KEY, parent_id TEXT NOT NULL
+            );
+        """)
+        return con
+
+    def test_external_claude_run_and_multi_host_session_following(self):
+        self.put("sessions", "agy-host", dict(
+            schema=1, host="agy", session_id="agy-host", cwd=str(self.work),
+            pid=os.getpid(), lstart=LSTART, hc_terminal="t6",
+            started_at=self.now - 5000, updated_at=self.now))
+        self.external("claude-20261202-180000-123", kind="claude", mode="auto", sandbox=None,
+                      model=None, effort="high", result_status="success",
+                      parent_host="agy", parent_session="agy-host", hc_terminal="t1")
+        events = self.artifacts / "claude-20261202-180000-123/events.jsonl"
+        lines = events.read_bytes().splitlines(keepends=True)
+        filler = json.dumps({"type": "progress", "pad": "x" * 1000}).encode() + b"\n"
+        events.write_bytes(lines[0] + filler * 300 + b"".join(lines[1:]))
+
+        listing = self.data("ls", "--terminal", "t6")
+        self.assertEqual(listing["sessions"][0]["host"], "agy")
+        row, = listing["runs"]
+        self.assertEqual((row["kind"], row["source"], row["state"], row["terminal"], row["session"]),
+                         ("claude", "external", "done", "t6", "agy-host"))
+        self.assertEqual(row["model"], "claude-sample")
+        self.assertIn("claude-session-sample", row["resume_cmd"])
+
+        detail = self.data("show", "claude-20261202-180000-123")
+        self.assertEqual((detail["source"], detail["external_session"], detail["steps"]),
+                         ("external", "claude-session-sample", 2))
+        self.assertEqual(detail["tokens"], dict(input=23, output=7, cached=11, reasoning=0))
+        self.assertEqual([(s["kind"], s["text"], s["status"]) for s in detail["timeline"]],
+                         [("tool", "Read sample.txt", "ok"), ("message", "Sample result.", "ok")])
+
+        # Error result marks external claude run failed (both from log and recorded fallback).
+        err_rec = self.external("claude-20261202-180001-124", kind="claude", mode="auto", sandbox=None,
+                                result_status="error_max_turns")
+        err_events = Path(err_rec["run_dir"]) / "events.jsonl"
+        err_events.write_text(json.dumps(dict(type="result", subtype="error_max_turns",
+                                              is_error=True, session_id="claude-err",
+                                              result="Max turns reached.")) + "\n")
+        err_run = next(r for r in self.data("ls")["runs"] if r["id"] == "claude-20261202-180001-124")
+        self.assertEqual((err_run["state"], err_run["state_reason"]), ("failed", "结果状态 error_max_turns"))
+        err_detail = self.data("show", "claude-20261202-180001-124")
+        self.assertEqual(err_detail["timeline"][-1]["kind"], "error")
+
+    def test_codex_subagents_interactive_nested_and_desktop_filtering(self):
+        # Registered interactive Codex session (t3) and Claude session (t4) with codex-run.
+        self.put("sessions", "codex-cli-parent", dict(
+            schema=1, host="codex", session_id="codex-cli-parent", cwd=str(self.work),
+            pid=os.getpid(), lstart=LSTART, hc_terminal="t3",
+            started_at=self.now - 10000, updated_at=self.now))
+        self.put("sessions", "codex-dead-parent", dict(
+            schema=1, host="codex", session_id="codex-dead-parent", cwd=str(self.work),
+            pid=DEAD_PID, lstart=LSTART, hc_terminal="t9",
+            started_at=self.now - 10000, updated_at=self.now))
+        self.session("claude-host", terminal="t4")
+        self.external("codex-20261202-152100-100", kind="codex", state="running", exit_code=None,
+                      ended_at=None, external_session="codex-exec-parent",
+                      parent_host="claude", parent_session="claude-host", hc_terminal="t1")
+
+        state, history = self.make_codex_dbs()
+        rollout = self.codex_home / "rollout-pitch.jsonl"
+        rollout.write_text(
+            json.dumps({"type": "response_item", "payload": {
+                "type": "agent_message", "content": [{"type": "input_text", "text": "Inspect pitch data."}]}}) + "\n"
+            + json.dumps({"type": "event_msg", "payload": {
+                "type": "token_count", "info": {"total_token_usage": {
+                    "input_tokens": 500, "output_tokens": 80,
+                    "cached_input_tokens": 200, "reasoning_output_tokens": 20}}}}) + "\n")
+        now_s = self.now // 1000
+        thread_rows = [
+            ("codex-cli-parent", "", now_s - 60, now_s, "cli", "openai", str(self.work), "Main CLI", "{}", "never",
+             0, "", None, None, "gpt-6.2-astra", "max", None, self.now - 60000, self.now, "user", "codex_cli_rs"),
+            ("codex-dead-parent", "", now_s - 60, now_s, "cli", "openai", str(self.work), "Dead CLI", "{}", "never",
+             0, "", None, None, "gpt-6.2-astra", "max", None, self.now - 60000, self.now, "user", "codex_cli_rs"),
+            ("codex-exec-parent", "", now_s - 60, now_s, "exec", "openai", str(self.work), "Exec", "{}", "never",
+             0, "", None, None, "gpt-6.2-astra", "ultra", None, self.now - 60000, self.now, "user", "codex_exec"),
+            ("desktop-parent", "", now_s - 60, now_s, "desktop", "openai", str(self.work), "Desktop", "{}", "never",
+             0, "", None, None, "gpt-6.2-astra", "max", None, self.now - 60000, self.now, "user", "Codex Desktop"),
+            ("sub-nested", str(rollout), now_s - 30, now_s - 5, "subagent", "openai", str(self.work), "", "{}", "never",
+             580, "", "Rawls", None, "gpt-6.2-astra", "max", "/root/pitch", self.now - 30000, self.now - 5000, "subagent", "codex_exec"),
+            ("sub-live", "", now_s - 20, now_s, "subagent", "openai", str(self.work), "", "{}", "never",
+             120, "Check build", "Maxwell", "explorer", "gpt-6.2-sol", "high", "/root/check", self.now - 20000, self.now, "subagent", "codex_cli_rs"),
+            ("sub-failed", "", now_s - 20, now_s - 2, "subagent", "openai", str(self.work), "Broken job", "{}", "never",
+             0, "", "Bohr", None, "gpt-6.2-sol", "high", None, self.now - 20000, self.now - 2000, "subagent", "codex_cli_rs"),
+            ("sub-killed", "", now_s - 20, now_s - 3, "subagent", "openai", str(self.work), "Stopped job", "{}", "never",
+             0, "", "Mill", None, "gpt-6.2-sol", "high", None, self.now - 20000, self.now - 3000, "subagent", "codex_cli_rs"),
+            ("sub-orphan", "", now_s - 20, now_s - 1, "subagent", "openai", str(self.work), "Orphan job", "{}", "never",
+             0, "", "Locke", None, "gpt-6.2-sol", "high", None, self.now - 20000, self.now - 1000, "subagent", "codex_cli_rs"),
+            ("sub-desktop", "", now_s - 20, now_s, "subagent", "openai", str(self.work), "Desktop child", "{}", "never",
+             0, "", "Kant", None, "gpt-6.2-astra", "max", "/root/ui", self.now - 20000, self.now, "subagent", "Codex Desktop"),
+        ]
+        state.executemany("INSERT INTO threads VALUES (" + ",".join("?" * 21) + ")", thread_rows)
+        state.executemany("INSERT INTO thread_spawn_edges VALUES (?, ?, ?)", [
+            ("codex-exec-parent", "sub-nested", "open"),
+            ("codex-cli-parent", "sub-live", "open"),
+            ("codex-cli-parent", "sub-failed", "open"),
+            ("codex-cli-parent", "sub-killed", "closed"),
+            ("codex-dead-parent", "sub-orphan", "open"),
+            ("desktop-parent", "sub-desktop", "open"),
+        ])
+        state.commit()
+        state.close()
+
+        history.executemany("INSERT INTO thread_turns VALUES (" + ",".join("?" * 10) + ")", [
+            ("sub-nested", "turn-1", 1, "completed", None, now_s - 30, now_s - 5, 25000, None, "msg-final"),
+            ("sub-live", "turn-2", 1, "inProgress", None, now_s - 20, None, None, None, None),
+            ("sub-failed", "turn-3", 1, "failed", json.dumps({"message": "Rate limit"}), now_s - 20, now_s - 2, 18000, None, None),
+            ("sub-killed", "turn-4", 1, "interrupted", None, now_s - 20, now_s - 3, 17000, None, None),
+            ("sub-orphan", "turn-5", 1, "inProgress", None, now_s - 20, None, None, None, None),
+        ])
+        history.executemany("INSERT INTO thread_items VALUES (" + ",".join("?" * 9) + ")", [
+            ("sub-nested", "turn-1", "cmd-1", 1, self.now - 25000,
+             json.dumps({"command": "/bin/zsh -lc 'pytest -q'", "status": "completed", "exitCode": 0, "durationMs": 400}),
+             "commandExecution", self.now - 25000, self.now - 24600),
+            ("sub-nested", "turn-1", "msg-final", 2, self.now - 6000,
+             json.dumps({"text": "Pitch report ready."}), "agentMessage", self.now - 6000, self.now - 5000),
+            ("sub-live", "turn-2", "ws-1", 1, self.now - 1000,
+             json.dumps({"query": "codex hooks"}), "webSearch", self.now - 1000, self.now - 500),
+        ])
+        history.commit()
+        history.close()
+
+        listing = self.data("ls")
+        by_id = {r["id"]: r for r in listing["runs"]}
+        # Codex Desktop subagent must be excluded.
+        self.assertNotIn("codex-sub-sub-desktop", by_id)
+        # Nested subagent under codex-run inherits Claude session + terminal t4.
+        nested = by_id["codex-sub-sub-nested"]
+        self.assertEqual((nested["kind"], nested["source"], nested["title"], nested["subtype"],
+                          nested["session"], nested["terminal"], nested["state"], nested["steps"]),
+                         ("codex", "subagent", "pitch", "Rawls", "claude-host", "t4", "done", 2))
+        self.assertEqual(nested["current"], dict(kind="message", text="Pitch report ready."))
+        self.assertIsNone(nested["resume_cmd"])
+        # Terminal filter finds both codex-run and its nested subagent on t4.
+        t4_ids = {r["id"] for r in self.data("ls", "--terminal", "t4")["runs"]}
+        self.assertEqual(t4_ids, {"codex-20261202-152100-100", "codex-sub-sub-nested"})
+        # show keeps the same session/terminal + rollout tokens/prompt + --events 0 keeps current.
+        detail = self.data("show", "codex-sub-sub-nested")
+        self.assertEqual((detail["session"], detail["terminal"], detail["final_preview"], detail["prompt_preview"]),
+                         ("claude-host", "t4", "Pitch report ready.", "Inspect pitch data."))
+        self.assertEqual(detail["tokens"], dict(input=500, output=80, cached=200, reasoning=20))
+        self.assertEqual([(s["kind"], s["text"], s["detail"]) for s in detail["timeline"]],
+                         [("command", "pytest -q", "退出码 0"), ("message", "Pitch report ready.", None)])
+        zero_events = self.data("show", "codex-sub-sub-nested", "--events", "0")
+        self.assertEqual((zero_events["timeline"], zero_events["current"]),
+                         ([], dict(kind="message", text="Pitch report ready.")))
+        # Interactive CLI subagents states & host session metadata.
+        self.assertEqual((by_id["codex-sub-sub-live"]["state"], by_id["codex-sub-sub-live"]["terminal"],
+                          by_id["codex-sub-sub-live"]["subtype"]), ("running", "t3", "explorer"))
+        self.assertEqual((by_id["codex-sub-sub-failed"]["state"], by_id["codex-sub-sub-failed"]["state_reason"]),
+                         ("failed", "Rate limit"))
+        self.assertEqual((by_id["codex-sub-sub-killed"]["state"], by_id["codex-sub-sub-killed"]["state_reason"]),
+                         ("killed", "已中断"))
+        self.assertEqual((by_id["codex-sub-sub-orphan"]["state"], by_id["codex-sub-sub-orphan"]["state_reason"]),
+                         ("orphaned", "所属会话已结束，子代理未完成"))
+        sess_hosts = {s["session_id"]: s["host"] for s in listing["sessions"]}
+        self.assertEqual(sess_hosts["codex-cli-parent"], "codex")
+
+    def test_agy_subagents_transcript_presence_and_truncation(self):
+        self.put("sessions", "agy-reg-parent", dict(
+            schema=1, host="agy", session_id="agy-reg-parent", cwd=str(self.work),
+            pid=os.getpid(), lstart=LSTART, hc_terminal="t5",
+            started_at=self.now - 10000, updated_at=self.now))
+        self.session("claude-host", terminal="t7")
+        self.external("agy-20261202-153000-200", kind="agy", state="running", exit_code=None,
+                      ended_at=None, external_session="agy-exec-parent",
+                      parent_host="claude", parent_session="claude-host", hc_terminal="t1")
+
+        con = self.make_agy_db()
+        # Use a 5-digit fractional second timestamp to verify Python 3.9 compatibility.
+        recent_iso = time.strftime("%Y-%m-%d %H:%M:%S.30561+00:00", time.gmtime(self.now / 1000))
+        ws_json = json.dumps(["file://" + str(self.work)])
+        con.executemany("INSERT INTO conversation_summaries VALUES (" + ",".join("?" * 14) + ")", [
+            ("agy-done", "", "", 6, recent_iso, ws_json, "CASCADE_RUN_STATUS_IDLE", "", "p", "research",
+             "agy-reg-parent", 1, 0, 0),
+            ("agy-live", "Live task", "", 2, recent_iso, ws_json, "CASCADE_RUN_STATUS_RUNNING", "", "p", "self",
+             "agy-exec-parent", 1, 1, 0),
+            ("agy-killed", "Killed task", "", 1, recent_iso, ws_json, "CASCADE_RUN_STATUS_IDLE", "", "p", "research",
+             "agy-reg-parent", 1, 0, 1),
+            ("agy-orphan", "Orphan task", "", 1, recent_iso, ws_json, "CASCADE_RUN_STATUS_RUNNING", "", "p", "research",
+             "agy-unreg-dead", 1, 1, 0),
+        ])
+        con.commit()
+        con.close()
+
+        # Unlocked presence file for agy-unreg-dead indicates closed agy process -> orphaned.
+        presence = self.agy_home / "presence"
+        presence.mkdir(parents=True)
+        (presence / "agy-unreg-dead.lock").touch()
+
+        # Full transcript for agy-done (plus a large padded line to verify line-0 prompt/title recovery).
+        tdir = self.agy_home / "brain/agy-done/.system_generated/logs"
+        tdir.mkdir(parents=True)
+        t_lines = [
+            {"step_index": 0, "source": "SYSTEM", "type": "SYSTEM_MESSAGE", "status": "DONE",
+             "created_at": "2026-12-02T09:56:52Z",
+             "content": "<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-02T09:56:52Z sender=agy-reg-parent content=# Check fixtures\nInspect files.\n</SYSTEM_MESSAGE>"},
+            {"step_index": 1, "source": "MODEL", "type": "GENERIC", "status": "DONE",
+             "created_at": "2026-12-02T09:56:52Z", "content": "x" * 300000},
+            {"step_index": 2, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE",
+             "created_at": "2026-12-02T09:56:53Z", "model": "gemini-3.5-flash-lite",
+             "input_tokens": 100, "cache_read_tokens": 40, "output_tokens": 20,
+             "tool_calls": [{"name": "read_file", "args": {"Path": '"/tmp/sample.txt"'}}]},
+            {"step_index": 3, "source": "MODEL", "type": "GENERIC", "status": "DONE",
+             "created_at": "2026-12-02T09:56:56Z", "content": "ok"},
+            {"step_index": 4, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE",
+             "created_at": "2026-12-02T09:56:56Z", "model": "gemini-3.5-flash-lite",
+             "input_tokens": 50, "cache_read_tokens": 30, "output_tokens": 10,
+             "tool_calls": [{"name": "send_message", "args": {"Message": '"Report from Gemini."', "Recipient": '"agy-reg-parent"'}}]},
+        ]
+        (tdir / "transcript.jsonl").write_text("\n".join(json.dumps(x) for x in t_lines) + "\n")
+
+        listing = self.data("ls")
+        by_id = {r["id"]: r for r in listing["runs"]}
+        done = by_id["agy-sub-agy-done"]
+        self.assertEqual((done["kind"], done["source"], done["title"], done["subtype"],
+                          done["session"], done["terminal"], done["state"], done["model"]),
+                         ("agy", "subagent", "Check fixtures", "research",
+                          "agy-reg-parent", "t5", "done", "gemini-3.5-flash-lite"))
+        self.assertEqual(by_id["agy-sub-agy-live"]["session"], "claude-host")
+        self.assertEqual(by_id["agy-sub-agy-live"]["terminal"], "t7")
+        self.assertEqual(by_id["agy-sub-agy-live"]["state"], "running")
+        self.assertEqual((by_id["agy-sub-agy-killed"]["state"], by_id["agy-sub-agy-killed"]["state_reason"]),
+                         ("killed", "已停止"))
+        self.assertEqual((by_id["agy-sub-agy-orphan"]["state"], by_id["agy-sub-agy-orphan"]["state_reason"]),
+                         ("orphaned", "所属会话已结束，子代理未完成"))
+
+        detail = self.data("show", "agy-sub-agy-done")
+        self.assertEqual((detail["prompt_preview"], detail["final_preview"]),
+                         ("# Check fixtures\nInspect files.", "Report from Gemini."))
+        self.assertEqual(detail["tokens"], dict(input=150, output=30, cached=70, reasoning=0))
+        self.assertEqual([(s["kind"], s["text"], s["status"], s["duration_s"]) for s in detail["timeline"]],
+                         [("tool", "read_file /tmp/sample.txt", "ok", 3.0),
+                          ("message", "Report from Gemini.", "ok", 0)])
+
+    def test_install_and_uninstall_three_hosts_isolated(self):
+        fake_home = self.base / "install-home"
+        (fake_home / ".claude/scripts").mkdir(parents=True)
+        (fake_home / ".local/bin").mkdir(parents=True)
+        (fake_home / ".gemini/config").mkdir(parents=True)
+        (fake_home / ".codex").mkdir(parents=True)
+        (fake_home / ".config/herdr-app/mods").mkdir(parents=True)
+        # Pre-existing script + pre-existing ~/.local/bin symlink + pre-existing codex hooks.json.
+        (fake_home / ".claude/scripts/codex-run").write_text("#!/bin/sh\necho orig\n")
+        (fake_home / ".local/bin/codex-run").symlink_to(fake_home / ".claude/scripts/codex-run")
+        (fake_home / ".codex/hooks.json").write_text('{"hooks":{"SessionStart":[],"SubagentStop":[]}}\n')
+
+        env = dict(HOME=str(fake_home), PATH=os.environ["PATH"], LC_ALL="C")
+        inst = self.invoke([str(ROOT / "install.sh")], env=env)
+        self.assertEqual(inst.returncode, 0, inst.stderr)
+        for name in ("codex-run", "agy-run", "claude-run"):
+            self.assertEqual(os.readlink(fake_home / ".local/bin" / name), str(ROOT / "scripts" / name))
+            self.assertEqual(os.readlink(fake_home / ".claude/scripts" / name), str(ROOT / "scripts" / name))
+        self.assertEqual(os.readlink(fake_home / ".local/bin/agent-runs"), str(ROOT / "bin/agent-runs"))
+        self.assertTrue((fake_home / ".config/herdr-app/mods/agent-runs/main.js").is_file())
+        self.assertTrue((fake_home / ".config/herdr-app/mods/agent-runs/icon.svg").is_file())
+        agy_hooks = json.loads((fake_home / ".gemini/config/hooks.json").read_text())
+        self.assertIn("agent-runs-monitor", agy_hooks)
+        codex_hooks = json.loads((fake_home / ".codex/hooks.json").read_text())
+        self.assertIn("codex-session-start", codex_hooks["hooks"]["SessionStart"][0]["hooks"][0]["command"])
+
+        uninst = self.invoke([str(ROOT / "install.sh"), "--uninstall"], env=env)
+        self.assertEqual(uninst.returncode, 0, uninst.stderr)
+        self.assertEqual((fake_home / ".claude/scripts/codex-run").read_text(), "#!/bin/sh\necho orig\n")
+        self.assertEqual(os.readlink(fake_home / ".local/bin/codex-run"),
+                         str(fake_home / ".claude/scripts/codex-run"))
+        self.assertFalse((fake_home / ".local/bin/claude-run").exists())
+        self.assertFalse((fake_home / ".local/bin/agent-runs").exists())
+        self.assertFalse((fake_home / ".config/herdr-app/mods/agent-runs").exists())
+        self.assertFalse((fake_home / ".gemini/config/hooks.json").exists())
+        self.assertEqual(json.loads((fake_home / ".codex/hooks.json").read_text()), {})
