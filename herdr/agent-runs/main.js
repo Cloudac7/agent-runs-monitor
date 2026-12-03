@@ -571,7 +571,10 @@ export default class AgentRuns extends View {
           .tooltip(this.filter === b.key ? "取消筛选" : `只看${b.label}`)
           .on_click((_e, cx) => { this.filter = this.filter === b.key ? null : b.key; cx.notify(); })
           .child(div().font_semibold().text_color(t[b.tone]).child(String(n)))
-          .child(b.label)))));
+          .child(b.label)))))
+      // 某个来源（Codex / Gemini 的子代理库）读不了：其余照常列出，这里说明缺了什么。
+      .when(Boolean(this.data?.warnings?.length), (el) => el.child(div().px(12).pb(6).text_size(11.5).text_color(t.blocked)
+        .whitespace_normal().child(this.data.warnings.join("\n"))));
   }
 
   hint(t, text, sub, action) {
