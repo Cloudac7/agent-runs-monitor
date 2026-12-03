@@ -1,6 +1,7 @@
 import json
 import os
 from pathlib import Path
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -77,6 +78,25 @@ class RunCase(unittest.TestCase):
                       external_session=None, claude_session=None, claude_pid=None, hc_terminal=None)
         record.update(changes)
         return self.put("runs", ident, record)
+
+    def opencode_replies(self, *replies):
+        """opencode's own database as 2.2.5 lays it out, under the test HOME:
+        a (session, model) row per reply, in order, and a user message after them."""
+        path = self.base / "home/.local/share/opencode/opencode.db"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        con = sqlite3.connect(str(path))
+        con.execute("CREATE TABLE IF NOT EXISTS session_message (id text PRIMARY KEY, session_id text NOT NULL, "
+                    "type text NOT NULL, seq integer NOT NULL, time_created integer NOT NULL, "
+                    "time_updated integer NOT NULL, data text NOT NULL)")
+        rows = [(session, "assistant", dict(model=model)) for session, model in replies]
+        rows += [(session, "user", dict(text="Task")) for session in sorted({s for s, _ in replies})]
+        for session, kind, data in rows:
+            seq = con.execute("SELECT count(*) FROM session_message").fetchone()[0] + 1
+            con.execute("INSERT INTO session_message VALUES (?, ?, ?, ?, 0, 0, ?)",
+                        ("msg_%d" % seq, session, kind, seq, json.dumps(data)))
+        con.commit()
+        con.close()
+        return path
 
     def session(self, sid, terminal="t1", **changes):
         root = self.config / "projects/sample"

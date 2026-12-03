@@ -4,6 +4,7 @@
     "command": ["opencode", "run", "--format", "json", "--standalone"],
     "prompt": "stdin",
     "model": ["-m", "{}"],
+    "effort_in_model": "#",
     "modes": {
       "default": [],
       "auto": ["--auto"],

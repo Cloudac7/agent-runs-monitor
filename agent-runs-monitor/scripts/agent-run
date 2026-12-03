@@ -121,6 +121,7 @@ plan() {
     --arg mode_in "$MODE" --arg resume "$RESUME" --argjson extra "$EXTRA_JSON" '
     def fill($v): map(gsub("\\{\\}"; $v));
     def strings: type == "array" and all(.[]; type == "string");
+    def nullable: if . == "" then null else . end;
     .[$name] as $r
     | (($prompt | rtrimstr("\n"))) as $prompt
     | (if $mode_in != "" then $mode_in else ($r.default_mode // "") end) as $mode
@@ -132,6 +133,10 @@ plan() {
       elif ([$r.model, $r.effort, $r.resume, $r.resume_last] | map(select(. != null)) | all(strings) | not)
            or (($r.modes // {}) | type) != "object" or (($r.modes // {}) | [.[]] | all(strings) | not) then
         {error: "runner \($name) 的 model、effort、resume、resume_last 与 modes 里的每一项都须是字符串数组"}
+      elif $r.effort_in_model != null and (($r.effort_in_model | type) != "string" or $r.effort_in_model == "") then
+        {error: "runner \($name) 的 effort_in_model 须是非空字符串"}
+      elif $r.effort_in_model != null and ($r.effort != null or $r.model == null) then
+        {error: "runner \($name) 声明了 effort_in_model（强度接在模型名后），就须声明 model、不能再声明 effort"}
       elif ($r.prompt // ["{}"]) != "stdin" and (($r.prompt // ["{}"]) | strings | not) then
         {error: "runner \($name) 的 prompt 须是字符串数组或 \"stdin\""}
       elif (($r.env // {}) | type) != "object" or (($r.env // {}) | [.[]] | all(type == "string") | not) then
@@ -139,20 +144,30 @@ plan() {
       elif (($r.parser // "text") | IN("claude", "opencode", "text") | not) then
         {error: "runner \($name) 的 parser 只能是 claude、opencode 或 text"}
       elif $model != "" and $r.model == null then {error: "runner \($name) 不支持 -m"}
-      elif $effort != "" and $r.effort == null then {error: "runner \($name) 不支持 -e"}
+      elif $effort != "" and $r.effort == null and $r.effort_in_model == null then {error: "runner \($name) 不支持 -e"}
+      elif $effort != "" and $r.effort_in_model != null and $model == "" then
+        {error: "runner \($name) 的强度接在模型名后（模型\($r.effort_in_model)强度），-e 须与 -m 一起给"}
+      elif $effort != "" and $r.effort_in_model != null and ($model | contains($r.effort_in_model)) then
+        {error: "-m \($model) 已带强度，不要再给 -e"}
       elif $mode != "" and (($r.modes // {}) | has($mode) | not) then
         {error: "runner \($name) 的 --mode 只接受 \(($r.modes // {}) | keys | join("|"))"}
       elif $resume == "last" and $r.resume_last == null then {error: "runner \($name) 不支持 -r last"}
       elif $resume != "" and $resume != "last" and $r.resume == null then {error: "runner \($name) 不支持 -r"}
-      else {
+      else ($r.effort_in_model) as $sep
+      | (if $sep != null and $effort != "" then $model + $sep + $effort else $model end) as $model_arg
+      | (if $sep != null and ($model | contains($sep)) then $model | split($sep) else [$model] end) as $parts
+      | {
         mode: $mode,
+        # 登记用：opencode 的 provider/model#high 记成模型 provider/model、强度 high
+        model: (if ($parts | length) > 1 then $parts[:-1] | join($sep) else $model end | nullable),
+        effort: (if $effort != "" then $effort elif ($parts | length) > 1 then $parts[-1] else "" end | nullable),
         parser: ($r.parser // "text"),
         resumable: ($r.resume != null),
         stdin: ($r.prompt == "stdin"),
         env: (($r.env // {}) | to_entries | map("\(.key)=\(.value)")),
         argv: ($r.command
-          + (if $model != "" then $r.model | fill($model) else [] end)
-          + (if $effort != "" then $r.effort | fill($effort) else [] end)
+          + (if $model != "" then $r.model | fill($model_arg) else [] end)
+          + (if $effort != "" and $r.effort != null then $r.effort | fill($effort) else [] end)
           + (if $mode != "" then $r.modes[$mode] else [] end)
           + (if $resume == "last" then $r.resume_last elif $resume != "" then $r.resume | fill($resume) else [] end)
           + $extra
@@ -212,6 +227,9 @@ PLAN="$(plan)" || exit 2
 MODE="$(jq -r '.mode' <<< "$PLAN")"
 PARSER="$(jq -r '.parser' <<< "$PLAN")"
 RESUMABLE="$(jq -r '.resumable' <<< "$PLAN")"
+# 登记与启动行用拆开的模型与强度（-m provider/model#high 记成两项）
+MODEL="$(jq -r '.model // empty' <<< "$PLAN")"
+EFFORT="$(jq -r '.effort // empty' <<< "$PLAN")"
 CMD=()
 [ ${#ENVS[@]} = 0 ] || CMD+=(env "${ENVS[@]}")
 while IFS= read -r -d '' arg; do CMD+=("$arg"); done < <(jq -j '.argv[] | (., "\u0000")' <<< "$PLAN")
@@ -225,7 +243,7 @@ fi
 
 REGISTRY_EXTRA="$(jq -c '{parser, resumable}' <<< "$PLAN")"
 [ "$(jq -r '.stdin' <<< "$PLAN")" = true ] && RUN_STDIN="$OUTDIR/prompt.md"
-echo "agent-run: runner=$RUNNER model=${MODEL:-default} mode=${MODE:-default} workdir=$WORKDIR run_dir=$OUTDIR" >&2
+echo "agent-run: runner=$RUNNER model=${MODEL:-default}${EFFORT:+ effort=$EFFORT} mode=${MODE:-default} workdir=$WORKDIR run_dir=$OUTDIR" >&2
 run_agent "$RUNNER" "${MODE:-default}" "" ""
 RC=$?
 
@@ -235,10 +253,15 @@ jq -j '.final // empty' <<< "$DIGEST" > "$OUTDIR/final.md"
 STATUS="$(jq -r '.status // empty' <<< "$DIGEST")"
 SESSION="$(jq -r '.session // empty' <<< "$DIGEST")"
 FAILURE="$(jq -r '.error // empty' <<< "$DIGEST")"
+USED_MODEL="$(jq -r '.model // empty' <<< "$DIGEST")"
+USED_EFFORT="$(jq -r '.effort // empty' <<< "$DIGEST")"
 [ -z "$SESSION" ] && [ -n "$RESUME" ] && [ "$RESUME" != "last" ] && SESSION="$RESUME"
 printf '%s\n' "$SESSION" > "$OUTDIR/session.txt"
 # 列表的尾读可能看不到这条错误，运行目录也可能被下一次运行复用：记进登记
 [ -z "$FAILURE" ] || registry_write --arg failure "$FAILURE" '.failure = $failure' "$registry_file"
+# CLI 自己记下的实际模型与强度（如 opencode 会话库）以它为准，之后列表不再去查
+[ -z "$USED_MODEL" ] || registry_write --arg model "$USED_MODEL" --arg effort "$USED_EFFORT" \
+  '.model = $model | .effort = (if $effort == "" then null else $effort end) | .model_actual = true' "$registry_file"
 registry_finish "$RC" "$SESSION" "$STATUS"
 
 echo "== agent-run $RUNNER finished =="

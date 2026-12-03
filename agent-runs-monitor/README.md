@@ -25,10 +25,11 @@
 agent-run --list                                        # 已声明的 runner 及是否已安装
 agent-run opencode -C "$PWD" -T "标题" "任务……"           # 默认模式：按 opencode 自己的权限配置
 agent-run opencode -C "$PWD" --mode plan -f brief.md    # 只读（plan agent）；--mode auto 自动批准权限
+agent-run opencode -C "$PWD" -m provider/model -e high "任务……"   # 即 -m provider/model#high（opencode 的 variant）
 agent-run opencode -C "$PWD" -m provider/model -r ses_… "继续……"
 ```
 
-产物、登记、stdout 结束输出与 `codex-run` 等一致，面板和 `agent-runs ls/show/stop` 照常可用。接入新的 CLI 不需要写脚本：在 `~/.config/agent-runs/runners.json`（或 `$AGENT_RUNS_RUNNERS`）里声明它的命令行写法与输出格式（`claude` stream-json、`opencode` JSON 或纯文本 `text`），字段见 `docs/SPEC.md` 1.4。例如一个从标准输入读提示、输出纯文本的工具：
+产物、登记、stdout 结束输出与 `codex-run` 等一致，面板和 `agent-runs ls/show/stop` 照常可用。opencode 实际所用的模型与推理强度（含没给 `-m` 时的默认模型）从它自己的会话库读出，显示在面板里；没指定 variant 时显示「默认强度」。接入新的 CLI 不需要写脚本：在 `~/.config/agent-runs/runners.json`（或 `$AGENT_RUNS_RUNNERS`）里声明它的命令行写法与输出格式（`claude` stream-json、`opencode` JSON 或纯文本 `text`），字段见 `docs/SPEC.md` 1.4。例如一个从标准输入读提示、输出纯文本的工具：
 
 ```json
 {"mytool": {"description": "My tool", "command": ["mytool", "--non-interactive"], "prompt": "stdin",

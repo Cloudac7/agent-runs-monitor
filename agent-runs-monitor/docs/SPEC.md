@@ -135,7 +135,8 @@ hook 永远退出 0；Claude / Codex hook 不向 stdout 输出，`agy-*` hook �
                                    // opencode 从标准输入读：放在命令行上时，以 - 开头的提示会被当成选项，
                                    // 而在提示前加 "--" 又会让它把提示收两遍（opencode 2.2.5 实测）
     "model": ["-m", "{}"],         // -m 的写法；未声明则拒绝 -m
-    "effort": null,                // -e 的写法；未声明则拒绝 -e
+    "effort_in_model": "#",        // 强度不是单独的参数，而是用这个分隔符接在模型名后（provider/model#high）
+    "effort": null,                // -e 的写法；未声明（也没有 effort_in_model）则拒绝 -e；两者不能同时声明
     "modes": {"default": [], "auto": ["--auto"], "plan": ["--agent", "plan"]},  // --mode 的取值与参数（每项都须是字符串数组）
     "default_mode": "default",     // 不给 --mode 时所用
     "resume": ["-s", "{}"],        // -r ID；未声明则不可续接
@@ -146,7 +147,9 @@ hook 永远退出 0；Claude / Codex hook 不向 stdout 输出，`agy-*` hook �
 }
 ```
 
-命令行按 `command` + `model` + `effort` + 所选 mode + `resume`/`resume_last` + `-a` 的参数 + `prompt` 拼出。启动前在 `-C` 目录、带着声明的 `env` 查找 `command[0]`（`env` 可改 `PATH`，命令也可以是 `./tool`），找不到时退出码 127。`--dry-run` 与续接提示里的路径、会话 id 按 shell 转义；提示从标准输入给时，`--dry-run` 在命令后显示 `< prompt.md` 的重定向。结束后包装脚本调用 `agent-runs digest <parser> events.jsonl` 取会话 id、最终答复（写入 final.md）、结果状态和错误，与列表用同一套解析。
+声明了 `effort_in_model` 时，`-e high` 须与 `-m` 一起给，拼成 `-m provider/model#high`；`-m` 已带分隔符时不能再给 `-e`。登记的 `model`、`effort` 是拆开的两项：`-m provider/model#high` 与 `-m provider/model -e high` 都记作 `provider/model` 与 `high`。
+
+命令行按 `command` + `model` + `effort` + 所选 mode + `resume`/`resume_last` + `-a` 的参数 + `prompt` 拼出。启动前在 `-C` 目录、带着声明的 `env` 查找 `command[0]`（`env` 可改 `PATH`，命令也可以是 `./tool`），找不到时退出码 127。`--dry-run` 与续接提示里的路径、会话 id 按 shell 转义；提示从标准输入给时，`--dry-run` 在命令后显示 `< prompt.md` 的重定向。结束后包装脚本调用 `agent-runs digest <parser> events.jsonl` 取会话 id、最终答复（写入 final.md）、结果状态和错误，与列表用同一套解析；CLI 知道 run 实际所用的模型与强度时（opencode，见 2.4），也一并取回，写进登记的 `model`、`effort`，并记 `"model_actual": true`。
 
 内置的 opencode 用 `--standalone`：私有服务进程是包装脚本的后代，停止时随之结束（默认的后台服务不是）。非交互运行时 opencode 会自动拒绝需要询问的权限：`default` 按用户配置，`auto` 批准未明确拒绝的权限，`plan` 用只读的 plan agent。
 
@@ -157,7 +160,7 @@ agent-runs ls   [--json] [--terminal T] [--session SID] [--since DUR | --all]
                 [--quiet-after S] [--stall-after S] [--reconnect-stall S]
 agent-runs show <id> [--json] [--events N]
 agent-runs stop <id> [--force] [--timeout S] [--json]
-agent-runs digest <claude|opencode|text> <events.jsonl>   # agent-run 用：{"session","final","status","error"}
+agent-runs digest <claude|opencode|text> <events.jsonl>   # agent-run 用：{"session","final","status","error","model","effort"}
 agent-runs hook session-start          # Claude SessionStart（读 stdin，stdout 为空）
 agent-runs hook ping                   # Claude SubagentStart/Stop、Codex SubagentStop
 agent-runs hook agy-session-start      # agy SessionStart（读 stdin，stdout 输出 {}）
@@ -203,7 +206,7 @@ agent-runs hook codex-session-start    # Codex SessionStart（读 stdin，stdout
   "title": "后端：agent-runs CLI",           // Claude 子代理：meta.description；Codex：title/agent_path/nickname；agy：title/简报首行/agent_name
   "subtype": "exec",                        // external：mode；subagent：agentType / agent_role / agent_nickname / agent_name
   "model": "gpt-6.2-astra",                 // 可能为 null
-  "effort": "max",                          // 可为 null
+  "effort": "max",                          // 可为 null；"default" 表示该模型自己的默认强度（面板显示「默认强度」）
   "state": "running",
   "state_reason": null,                     // 人读的一句话，如 "12 分钟无新事件"、"Reconnecting... 3/5"、"退出码 1"
   "session": "34341b8f-...",                // 所属主控会话（Claude / agy / Codex），可为 null
@@ -296,6 +299,7 @@ agent-runs hook codex-session-start    # Codex SessionStart（读 stdin，stdout
 - `text` → message（同时累积为最终答复：最后一次工具调用之后的文本；工具调用会清掉此前的文本，之后没有文本则没有最终答复）；`reasoning` → reasoning；耗时取 `part.time`。
 - `step_finish` → 累加 tokens（`tokens.input`、`output`、`cache.read`→cached、`reasoning`），`reason` 记为结果状态，结束时不是 `stop` 判 failed。
 - `error`（如模型不可用）→ error 步骤，并使已结束的 run 判 failed（原因为错误消息）。
+- 模型与强度：事件里没有，取 opencode 自己的会话库 `$XDG_DATA_HOME/opencode/opencode.db`（缺省 `~/.local/share/opencode/opencode.db`，与 opencode 一致），只读。会话最近一条回复（`session_message` 里 `type` 为 `assistant` 的行，`data.model` = `{"id","providerID","variant"}`，opencode 2.2.5）给出 `providerID/id` 与强度 `variant`；没有 variant 时为 `"default"`。运行中、以及没有经包装脚本收尾的（如被停止的）run，每次列表都查一次（整次列表共用一个连接）；正常结束时包装脚本已把结果写进登记（`model_actual`），不再查。查不到（没有库、表结构不同、还没有回复）时用登记里按 `-m` 记下的值，不报警告。这样没给 `-m` 时 opencode 用的默认模型、plan agent 另配的模型也能如实显示。
 
 **纯文本（parser `text`）**
 - 每个非空行是一条 message 步骤（JSON 行也按文本）；最终答复为 stdout 全文；没有会话 id。
