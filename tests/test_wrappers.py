@@ -293,13 +293,13 @@ class AgentRunTests(RunCase):
         result = self.agent_run("opencode", "-o", str(out), "--no-preamble", "Sample task.",
                                 env=dict(STUB_ARGV=str(argv)))
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(json.loads(argv.read_text()), ["run", "--format", "json", "--standalone", "Sample task."])
+        self.assertEqual(json.loads(argv.read_text()), ["run", "--format", "json", "--standalone", "--", "Sample task."])
         self.assertEqual(result.stderr, "agent-run: runner=opencode model=default mode=default workdir=%s run_dir=%s\n"
                          % (self.work, out))
         self.assertEqual(result.stdout,
                          "== agent-run opencode finished ==\nexit:    0   status: stop\nrun_dir: %s\n"
                          'session: ses_sample   (续接: agent-run opencode -C %s -r ses_sample "...")\n'
-                         "--- final.md ---\nSample result.\n" % (out, self.work))
+                         "--- final.md ---\nSample result.\n" % (out, str(self.work).replace(" ", "\\ ")))
         record = self.record("opencode")
         self.assertEqual({k: record[k] for k in ("kind", "mode", "title", "state", "exit_code", "external_session",
                                                   "result_status", "parser", "resumable", "final_bytes")},
@@ -325,20 +325,25 @@ class AgentRunTests(RunCase):
                                (["--mode", "plan"], ["--agent", "plan"]),
                                (["-r", "ses_1"], ["-s", "ses_1"]),
                                (["-r", "last"], ["-c"]),
-                               (["-a", "--thinking", "-a", "--variant=high"], ["--thinking", "--variant=high"])):
+                               (["-a", "--thinking", "-a", "--variant=high"], ["--thinking", "--variant=high"]),
+                # The prompt can start with a dash: opencode reads it after "--".
+                (["--", "--help"], [])):
             with self.subTest(options=options):
-                result = self.agent_run("opencode", *options, "--no-preamble", "Task", env=dict(STUB_ARGV=str(argv)))
+                prompt = [] if "--" in options else ["Task"]
+                result = self.agent_run("opencode", "--no-preamble", *options, *prompt, env=dict(STUB_ARGV=str(argv)))
                 self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertEqual(json.loads(argv.read_text()), ["run", "--format", "json", "--standalone", *added, "Task"])
+                self.assertEqual(json.loads(argv.read_text()),
+                                 ["run", "--format", "json", "--standalone", *added, "--", "--help" if not prompt else "Task"])
         dry = self.agent_run("opencode", "--dry-run", "-o", str(self.base / "dry"), "-m", "provider/model", "Task")
         self.assertEqual(dry.returncode, 0, dry.stderr)
-        self.assertEqual(dry.stdout, "cd %s &&\nopencode run --format json --standalone -m provider/model "
-                         "\\<prompt:\\ %s\\> \n" % (self.work, (self.base / "dry/prompt.md")))
+        self.assertEqual(dry.stdout, "cd %s &&\nopencode run --format json --standalone -m provider/model -- "
+                         "\\<prompt:\\ %s\\> \n" % (str(self.work).replace(" ", "\\ "), (self.base / "dry/prompt.md")))
         self.assertIn("[Run mode]", (self.base / "dry/prompt.md").read_text())
 
     def test_declaration_and_option_errors_register_nothing(self):
         env = self.runners({"bad": {"command": "x"}, "codex": {"command": ["codex"]},
                             "gone": {"command": ["no-such-tool"]}, "odd": {"command": ["opencode"], "modes": {"a": "x"}},
+                            "nullmode": {"command": ["opencode"], "modes": {"plan": None}},
                             "fmt": {"command": ["opencode"], "parser": "xml"},
                             "env": {"command": ["opencode"], "env": {"A": 1}}})
         for argv, code, message in (
@@ -348,6 +353,9 @@ class AgentRunTests(RunCase):
                 (["bad", "t"], 2, "缺少 command"),
                 (["codex", "t"], 2, "请用专用包装脚本 codex-run"),
                 (["odd", "t"], 2, "都须是字符串数组"),
+                (["nullmode", "--mode", "plan", "t"], 2, "都须是字符串数组"),
+                (["opencode", "t", "-m"], 2, "-m 缺少取值"),
+                (["opencode", "t", "-C"], 2, "-C 缺少取值"),
                 (["fmt", "t"], 2, "parser 只能是"),
                 (["env", "t"], 2, "env 须是"),
                 (["gone", "t"], 127, "找不到 no-such-tool 命令"),
@@ -359,6 +367,37 @@ class AgentRunTests(RunCase):
                 self.assertIn(message, result.stderr)
         self.assertFalse((self.registry / "runs").exists())
         self.assertFalse(self.artifacts.exists())
+        # --list copes with a malformed entry.
+        listed = self.agent_run("--list", env=env)
+        self.assertEqual(listed.returncode, 0, listed.stderr)
+        self.assertIn("bad\t未安装\t", listed.stdout.splitlines())
+        broken = self.runners(["not", "an", "object"])
+        self.assertEqual(self.agent_run("--list", env=broken).returncode, 2)
+
+    def test_command_found_where_and_how_it_runs(self):
+        # Through PATH from the declared env, and relative to -C.
+        private = self.base / "private-bin"
+        private.mkdir()
+        (private / "toolp").symlink_to(FIXTURES / "fake-agent")
+        (self.work / "toolw").symlink_to(FIXTURES / "fake-agent")
+        output = self.base / "out.txt"
+        output.write_text("Done.\n")
+        env = self.runners({"p": {"command": ["toolp"], "parser": "text",
+                                  "env": {"PATH": "%s:%s" % (private, self.env["PATH"])}},
+                            "w": {"command": ["./toolw"], "parser": "text"}})
+        for runner in ("p", "w"):
+            with self.subTest(runner=runner):
+                result = self.agent_run(runner, "-C", str(self.work), "--no-preamble", "t",
+                                        env=dict(env, STUB_EVENTS=str(output)))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertTrue(result.stdout.endswith("--- final.md ---\nDone.\n"), result.stdout)
+
+    def test_wrappers_refuse_an_option_without_its_value(self):
+        for wrapper in ("codex-run", "agy-run", "claude-run"):
+            for option in ("-m", "-C", "-T"):
+                with self.subTest(wrapper=wrapper, option=option):
+                    result = self.invoke([wrapper, "Task", option])
+                    self.assertEqual((result.returncode, result.stderr), (2, "%s: %s 缺少取值\n" % (wrapper, option)))
 
     def test_user_runner_with_prompt_on_stdin_plain_text_and_env(self):
         (self.tools / "toolx").symlink_to(FIXTURES / "fake-agent")
@@ -397,7 +436,9 @@ class AgentRunTests(RunCase):
         self.assertEqual(result.returncode, 1)
         self.assertTrue(result.stdout.endswith("--- 无最终答复；错误 ---\nModel unavailable: sample/none\n"
                                                "--- stderr.log 末尾 ---\nSample diagnostic.\n"), result.stdout)
-        failed = self.data("show", self.record("opencode")["run_id"])
+        record = self.record("opencode")
+        self.assertEqual(record["failure"], "Model unavailable: sample/none")
+        failed = self.data("show", record["run_id"])
         self.assertEqual((failed["state"], failed["state_reason"], failed["external_session"]),
                          ("failed", "退出码 1", "ses_sample"))
         self.assertEqual([(s["kind"], s["text"]) for s in failed["timeline"]],

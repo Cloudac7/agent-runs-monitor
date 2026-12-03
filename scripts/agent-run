@@ -47,11 +47,14 @@ runners() { # 合并后的声明
 
 if [ "${1:-}" = "--list" ]; then
   ALL="$(runners)" || { echo "agent-run: 无法解析 runners.json（${RUNNERS_BUILTIN} 或 ${RUNNERS_USER}）" >&2; exit 2; }
-  jq -r 'to_entries[] | [.key, (.value.command[0] // ""), (.value.description // "")] | @tsv' <<< "$ALL" |
-    while IFS=$'\t' read -r name bin description; do
-      if command -v "$bin" >/dev/null 2>&1; then state="已安装"; else state="未安装"; fi
-      printf '%s\t%s\t%s\n' "$name" "$state" "$description"
-    done
+  LIST="$(jq -r 'to_entries[] | [.key, (.value.command | if type == "array" then .[0] // "" else "" end),
+                                 (.value.description // "" | tostring)] | @tsv' <<< "$ALL")" ||
+    { echo "agent-run: runners.json 的结构不对（应是 runner 名到声明的对象）" >&2; exit 2; }
+  while IFS=$'\t' read -r name bin description; do
+    [ -n "$name" ] || continue
+    if [ -n "$bin" ] && command -v "$bin" >/dev/null 2>&1; then state="已安装"; else state="未安装"; fi
+    printf '%s\t%s\t%s\n' "$name" "$state" "$description"
+  done <<< "$LIST"
   exit 0
 fi
 case "${1:-}" in
@@ -75,6 +78,9 @@ EXTRA=()
 PROMPT_ARGS=()
 
 while [ $# -gt 0 ]; do
+  case "$1" in  # 取值的选项缺了值时 shift 2 会失败而不前进，循环就停不下来
+    -C|-m|-e|--mode|-r|-a|-o|-T|-f) [ $# -ge 2 ] || { echo "agent-run: $1 缺少取值" >&2; exit 2; } ;;
+  esac
   case "$1" in
     -C) WORKDIR="$2"; shift 2 ;;
     -m) MODEL="$2"; shift 2 ;;
@@ -83,8 +89,7 @@ while [ $# -gt 0 ]; do
     -r) RESUME="$2"; shift 2 ;;
     -a) EXTRA+=("$2"); shift 2 ;;
     -o) OUTDIR="$2"; shift 2 ;;
-    -T) [ $# -ge 2 ] || { echo "agent-run: -T 缺少标题" >&2; exit 2; }
-        TITLE="$2"; shift 2 ;;
+    -T) TITLE="$2"; shift 2 ;;
     -f) PROMPT_FILE="$2"; shift 2 ;;
     --no-preamble) PREAMBLE=0; shift ;;
     --dry-run) DRYRUN=1; shift ;;
@@ -114,8 +119,8 @@ plan() {
       elif ($name | IN("codex", "agy", "claude")) then {error: "\($name) 请用专用包装脚本 \($name)-run"}
       elif ($r | type) != "object" or ($r.command | strings | not) or ($r.command | length) == 0 then
         {error: "runner \($name) 缺少 command（字符串数组）"}
-      elif ([$r.model, $r.effort, $r.resume, $r.resume_last] + ((($r.modes // {}) | objects) | [.[]])
-            | map(select(. != null)) | all(strings) | not) or (($r.modes // {}) | type) != "object" then
+      elif ([$r.model, $r.effort, $r.resume, $r.resume_last] | map(select(. != null)) | all(strings) | not)
+           or (($r.modes // {}) | type) != "object" or (($r.modes // {}) | [.[]] | all(strings) | not) then
         {error: "runner \($name) 的 model、effort、resume、resume_last 与 modes 里的每一项都须是字符串数组"}
       elif ($r.prompt // ["{}"]) != "stdin" and (($r.prompt // ["{}"]) | strings | not) then
         {error: "runner \($name) 的 prompt 须是字符串数组或 \"stdin\""}
@@ -151,10 +156,14 @@ PLAN="$(plan)" || exit 2
 ERROR="$(jq -r '.error // empty' <<< "$PLAN")"
 [ -z "$ERROR" ] || { echo "agent-run: $ERROR" >&2; exit 2; }
 BIN="$(jq -r '.argv[0]' <<< "$PLAN")"
+ENVS=()
+while IFS= read -r -d '' pair; do ENVS+=("$pair"); done < <(jq -j '.env[] | (., "\u0000")' <<< "$PLAN")
 
-command -v "$BIN" >/dev/null 2>&1 || { echo "agent-run: 找不到 $BIN 命令" >&2; exit 127; }
 [ -d "$WORKDIR" ] || { echo "agent-run: 工作目录不存在: $WORKDIR" >&2; exit 2; }
 WORKDIR="$(cd "$WORKDIR" && pwd)"
+# 与真正启动时同一目录、同一环境下找（声明的 env 可能改 PATH，命令也可能是 ./ 开头）
+(cd "$WORKDIR" && env ${ENVS[@]+"${ENVS[@]}"} /bin/sh -c 'command -v "$1"' sh "$BIN") >/dev/null 2>&1 ||
+  { echo "agent-run: 找不到 $BIN 命令" >&2; exit 127; }
 
 PROMPT="${PROMPT_ARGS[*]}"
 if [ -n "$PROMPT_FILE" ]; then
@@ -191,12 +200,11 @@ MODE="$(jq -r '.mode' <<< "$PLAN")"
 PARSER="$(jq -r '.parser' <<< "$PLAN")"
 RESUMABLE="$(jq -r '.resumable' <<< "$PLAN")"
 CMD=()
-ENVS="$(jq -r '.env | length' <<< "$PLAN")"
-[ "$ENVS" = 0 ] || CMD+=(env)
-while IFS= read -r -d '' arg; do CMD+=("$arg"); done < <(jq -j '(.env[], .argv[]) | (., "\u0000")' <<< "$PLAN")
+[ ${#ENVS[@]} = 0 ] || CMD+=(env "${ENVS[@]}")
+while IFS= read -r -d '' arg; do CMD+=("$arg"); done < <(jq -j '.argv[] | (., "\u0000")' <<< "$PLAN")
 
 if [ "$DRYRUN" = 1 ]; then
-  echo "cd $WORKDIR &&"
+  echo "cd $(printf '%q' "$WORKDIR") &&"
   printf '%q ' "${CMD[@]}"; echo
   exit 0
 fi
@@ -212,16 +220,19 @@ DIGEST="$("$CLI" digest "$PARSER" "$OUTDIR/events.jsonl")"
 jq -j '.final // empty' <<< "$DIGEST" > "$OUTDIR/final.md"
 STATUS="$(jq -r '.status // empty' <<< "$DIGEST")"
 SESSION="$(jq -r '.session // empty' <<< "$DIGEST")"
-ERROR="$(jq -r '.error // empty' <<< "$DIGEST")"
+FAILURE="$(jq -r '.error // empty' <<< "$DIGEST")"
 [ -z "$SESSION" ] && [ -n "$RESUME" ] && [ "$RESUME" != "last" ] && SESSION="$RESUME"
 printf '%s\n' "$SESSION" > "$OUTDIR/session.txt"
+# 列表的尾读可能看不到这条错误，运行目录也可能被下一次运行复用：记进登记
+[ -z "$FAILURE" ] || registry_write --arg failure "$FAILURE" '.failure = $failure' "$registry_file"
 registry_finish "$RC" "$SESSION" "$STATUS"
 
 echo "== agent-run $RUNNER finished =="
 echo "exit:    $RC${STATUS:+   status: $STATUS}"
 echo "run_dir: $OUTDIR"
 if [ "$RESUMABLE" = true ]; then
-  echo "session: ${SESSION:-unknown}   (续接: agent-run $RUNNER -C $WORKDIR -r ${SESSION:-<id>} \"...\")"
+  if [ -n "$SESSION" ]; then ID="$(printf '%q' "$SESSION")"; else ID="<id>"; fi
+  echo "session: ${SESSION:-unknown}   (续接: agent-run $RUNNER -C $(printf '%q' "$WORKDIR") -r $ID \"...\")"
 else
   echo "session: ${SESSION:-unknown}"
 fi
@@ -229,10 +240,10 @@ if [ -s "$OUTDIR/final.md" ]; then
   echo "--- final.md ---"
   cat "$OUTDIR/final.md"
   [ -n "$(tail -c1 "$OUTDIR/final.md")" ] && echo
-elif [ -n "$ERROR" ]; then
+elif [ -n "$FAILURE" ]; then
   # 有的 CLI（如 opencode）把错误写在事件里，stderr 为空
   echo "--- 无最终答复；错误 ---"
-  printf '%s\n' "$ERROR"
+  printf '%s\n' "$FAILURE"
   if [ -s "$OUTDIR/stderr.log" ]; then
     echo "--- stderr.log 末尾 ---"
     tail -n 30 "$OUTDIR/stderr.log"
