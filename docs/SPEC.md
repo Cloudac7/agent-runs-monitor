@@ -120,7 +120,7 @@ _registry/
 
 hook 永远退出 0；Claude / Codex hook 不向 stdout 输出，`agy-*` hook 始终向 stdout 输出 `{}`。三个包装脚本运行外部 agent 时设置 `AGENT_RUNS_EXTERNAL=1`，使 `SessionStart` hook 跳过向 `sessions/` 写入非交互外部会话记录，避免污染主控会话登记。
 
-`codex-run` 在 `NO_PROXY` 与 `no_proxy` 都为空时把两者设为 `*`，让 Codex 自身直连：Claude Code 会把自己的 `HTTP(S)_PROXY`（用户的网络中继）传给它启动的命令，Codex 的 Responses WebSocket 经这个中继连不上（`failed to connect to Responses WebSocket`）。Codex 执行的命令另按 `~/.codex/config.toml` 的 `shell_environment_policy` 设代理，不受影响。要让 Codex 走代理，给 `NO_PROXY` 一个非空值（如 `localhost`）。
+`codex-run` 在 `NO_PROXY` 与 `no_proxy` 都为空时把两者设为 `*`，让 Codex 自身直连：Claude Code 会把自己的 `HTTP(S)_PROXY`（用户的网络中继）传给它启动的命令，Codex 的 Responses WebSocket 经这个中继连不上（`failed to connect to Responses WebSocket`）。Codex 执行的命令不受影响：用户的 `~/.codex/config.toml` 里 `shell_environment_policy.inherit = "core"`，不传代理变量，`set` 又另设了 `HTTP(S)_PROXY` 与空的 `NO_PROXY`。若改成 `inherit = "all"`，须在 `set` 里写明 `NO_PROXY`，否则命令会继承这里的 `*`。要让 Codex 走代理，给 `NO_PROXY` 一个非空值（如 `localhost`）。
 
 ### 1.4 `agent-run` 与 `runners.json`
 
@@ -293,7 +293,7 @@ agent-runs hook codex-session-start    # Codex SessionStart（读 stdin，stdout
 
 **Codex 内置子代理**（`$CODEX_HOME`，缺省 `~/.codex`）
 - 发现：以只读方式（`mode=ro`，见下）读取 `state_5.sqlite`（`thread_spawn_edges` + `threads`）与 `thread_history_1.sqlite`（`thread_turns` + `thread_items`）。过滤掉父线程或自身 `originator == "Codex Desktop"` 的记录；交互式终端 Codex（`codex_cli_rs`）与 `codex-run`（`codex_exec`）派出的子代理都会列出。
-- 其他工具的库（Codex、agy、opencode）一律以 SQLite 的只读模式打开（`file:…?mode=ro`），不写这些库：读写连接即使设了 `PRAGMA query_only`，在最后一个关闭时也会把该工具 WAL 里尚未合并的内容写进主库并删掉 WAL（工具没在运行时就会发生）。只读模式同样读得到 WAL 里的内容，只会更新 `-shm` 索引，与任何读者相同。WAL 模式的库没有 `-wal` 文件时（工具正常关库后会删掉它，agy 即如此），内容全在主库里，改以不可变方式只读打开（`mode=ro&immutable=1`）：不读 WAL、不加锁、不建任何文件。只用 `mode=ro` 的话，较旧的 SQLite（macOS 自带的 3.51，即 Herdr 面板用的 python3）打不开这种库，报 `unable to open database file`；较新的版本则会在工具目录里建出空的 `-wal` 与 `-shm`。判断 WAL 模式看库文件头第 18、19 字节（均为 2）。这期间工具若启动并写入，写的是新的 WAL，检查点之前不动主库。其他打不开的情况（如目录不可写且没有 `-shm`）与读写方式一样，按该来源的读取失败给警告。
+- 其他工具的库（Codex、agy、opencode）一律以 SQLite 的只读模式打开（`file:…?mode=ro`），不写这些库：读写连接即使设了 `PRAGMA query_only`，在最后一个关闭时也会把该工具 WAL 里尚未合并的内容写进主库并删掉 WAL（工具没在运行时就会发生）。只读模式同样读得到 WAL 里的内容，只会更新 `-shm` 索引，与任何读者相同。WAL 模式的库没有 `-wal` 文件时（工具正常关库后会删掉它，agy 即如此），先建一个空的 `-wal` 再以 `mode=ro` 打开：较旧的 SQLite（macOS 自带的 3.51，即 Herdr 面板用的 python3）只读连接自己建不了 `-wal`，打不开这种库（`unable to open database file`）；较新的版本只读打开时本来就会建出空的 `-wal` 与 `-shm`，这里只是替旧版本做同样的事。空 `-wal` 不改动库的内容；读取照常加锁，工具同时启动、写入或做检查点都不影响读到的一致性（不用 `immutable=1`，它不加锁，工具在读取期间检查点会读到新旧混杂的页）。判断 WAL 模式看库文件头第 18、19 字节（均为 2）；路径先解析软链接，与 SQLite 找 `-wal` 的位置一致（如 `OPENCODE_DB` 指向软链接）。其他打不开的情况（如目录不可写且没有 `-shm`）与读写方式一样，按该来源的读取失败给警告。
 - 归属：沿 `thread_spawn_edges` 向上追溯，若命中已登记的外部 `codex-run`（按 `external_session` 匹配）则沿用该外部 run 的 `session`、`terminal` 与存活状态；若命中 `_registry/sessions/` 中的 Codex 会话则沿用该会话的终端与进程查活；否则视为未登记会话（交互式终端 Codex 的会话与终端绑定依赖 `~/.codex/hooks.json` 中的 `SessionStart` hook，需在 Codex 首次提示时同意信任后才生效，未同意前子代理仍会归属到该会话但 `terminal` 为 `null`）。
 - 状态：按 `thread_turns` 最新一条的 `status` 判定：`completed`→`done`、`failed`→`failed`、`interrupted`→`killed`（原因“已中断”）、`inProgress` 或无 turn→若所属父会话已结束判 `orphaned`，否则按 `last_event_at` 套用 `running`/`quiet`/`stalled`（未登记且超 `stall_after` 判 `orphaned`）。
 - 步骤与详情：`ls` 只查步数与最后一条 `thread_items`；`show` 取最近 N 条 `thread_items`（`commandExecution`、`agentMessage`、`reasoning`、`mcpToolCall`、`webSearch`、`fileChange`、`imageView`、`userMessage`、`subAgentActivity`、`collabAgentToolCall` 等），`final_preview` 取 `final_agent_item_id` 或最后一条 `agentMessage`；若 `rollout_path` 存在，尾读 `token_count` 汇总 tokens，必要时首读非加密 `agent_message` 补简报。

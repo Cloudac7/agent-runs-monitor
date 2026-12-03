@@ -194,7 +194,7 @@ fi
 
 # Claude Code 把它的 HTTP(S)_PROXY（用户的网络中继）传给它启动的命令，Codex 的 Responses WebSocket
 # 经这个中继连不上（实测 2026-12-03）。NO_PROXY 两种写法都空时让 Codex 自身直连；它执行的命令
-# 另按 ~/.codex/config.toml 的 shell_environment_policy 设代理，不受影响。
+# 按 ~/.codex/config.toml 的 shell_environment_policy（inherit = "core"，set 里另设代理与空 NO_PROXY），不继承这里的值。
 if [ -z "${NO_PROXY:-}${no_proxy:-}" ]; then
   export NO_PROXY='*' no_proxy='*'
 fi

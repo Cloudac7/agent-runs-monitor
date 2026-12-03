@@ -1565,12 +1565,19 @@ class MultiHostTests(RunCase):
                          [("agy", "From the WAL"), ("codex", "From the WAL")])
         self.assertEqual({path: path.read_bytes() for path in kept}, kept)
 
-    def test_wal_databases_their_tools_closed_are_read_without_a_wal(self):
+    def test_wal_databases_their_tools_closed_are_read_with_an_empty_wal(self):
         # A tool that closes its WAL database cleanly (agy does) removes the -wal and
         # -shm files. macOS's own SQLite (3.51, the python3 the Herdr panel runs) then
-        # failed to open it read-only ("unable to open database file"); later SQLite
-        # builds created empty -wal and -shm files in the tool's directory.
+        # failed to open it read-only ("unable to open database file"): a read-only
+        # connection cannot make the -wal file, which later builds make, empty, themselves.
         databases = self.put_codex_and_agy_subagents()
+        # opencode's database may be given as a symlink (OPENCODE_DB): SQLite uses the
+        # target's -wal.
+        agy_db = self.agy_home / "conversation_summaries.db"
+        target = self.base / "elsewhere" / "agy.db"
+        target.parent.mkdir()
+        agy_db.rename(target)
+        agy_db.symlink_to(target)
         for path, update in databases.items():
             writer = sqlite3.connect(str(path))
             writer.execute("PRAGMA journal_mode=WAL")
@@ -1579,16 +1586,17 @@ class MultiHostTests(RunCase):
             writer.execute("PRAGMA wal_checkpoint(TRUNCATE)")
             writer.close()
             for suffix in ("-wal", "-shm"):  # macOS's SQLite keeps them; agy's does not
-                Path(str(path) + suffix).unlink(missing_ok=True)
-        homes = {path.parent: sorted(p.name for p in path.parent.iterdir()) for path in databases}
-        self.assertFalse([name for names in homes.values() for name in names if name.endswith(("-wal", "-shm"))])
-        kept = {path: path.read_bytes() for path in databases}
+                Path(os.path.realpath(path) + suffix).unlink(missing_ok=True)
+        real = [Path(os.path.realpath(path)) for path in databases]
+        kept = {path: path.read_bytes() for path in real}
         listed = self.data("ls")
         self.assertEqual(listed["warnings"], [])
         self.assertEqual(sorted((r["kind"], r["title"]) for r in listed["runs"]),
                          [("agy", "From the WAL"), ("codex", "From the WAL")])
-        self.assertEqual({path: path.read_bytes() for path in databases}, kept)
-        self.assertEqual({home: sorted(p.name for p in home.iterdir()) for home in homes}, homes)
+        self.assertEqual({path: path.read_bytes() for path in real}, kept)
+        for path in real:
+            self.assertEqual(Path(str(path) + "-wal").read_bytes(), b"")
+        self.assertFalse(Path(str(agy_db) + "-wal").exists())
 
     def test_unreadable_subagent_databases_only_drop_their_own_runs(self):
         # A Codex or agy upgrade that changes their database layout.
