@@ -10,10 +10,9 @@
 | 包装脚本 | `scripts/codex-run`、`scripts/agy-run`、`scripts/claude-run` | 非交互调起 Codex / agy / Claude CLI，统一运行登记、`-T` 标题、信号处理 |
 | 登记助手 | `scripts/agent-run-registry.sh` | 三个包装脚本 `source` 的共用函数 |
 | CLI | `bin/agent-runs` | Python 3.9+，只用标准库；单文件 |
-| MCP 服务器 | `bin/agent-runs-mcp` | Python 3.9+，纯标准库 MCP stdio JSON-RPC 2.0 服务端与通用 CLI runner 执行器 |
 | 测试 | `tests/` | `python3 -m unittest discover -s tests`；不依赖 pytest |
 | Herdr mod | `herdr/agent-runs/` | `mod.json` + `main.js`（gpui-kit），只通过 CLI 取数据 |
-| 安装 | `install.sh` | 软链包装脚本与 CLI/MCP 到 `~/.local/bin/`（并保留 `~/.claude/scripts/` 软链），复制 mod 到 `~/.config/herdr-app/mods/`，登记三端 hook；可选 `--mcp` 注册 MCP 配置 |
+| 安装 | `install.sh` | 软链包装脚本与 CLI 到 `~/.local/bin/`（并保留 `~/.claude/scripts/` 软链），复制 mod 到 `~/.config/herdr-app/mods/`，登记三端 hook |
 
 不变量：
 - 包装脚本已有的参数、stderr 启动行、stdout 结束输出、`final.md`/`session.txt`/`events.jsonl` 的内容与格式**完全不变**。Claude 主控依赖它们。
@@ -252,7 +251,7 @@ agent-runs hook codex-session-start    # Codex SessionStart（读 stdin，stdout
 - 步骤与详情：`ls` 只查步数与最后一条 `thread_items`；`show` 取最近 N 条 `thread_items`（`commandExecution`、`agentMessage`、`reasoning`、`mcpToolCall`、`webSearch`、`fileChange`、`imageView`、`userMessage`、`subAgentActivity`、`collabAgentToolCall` 等），`final_preview` 取 `final_agent_item_id` 或最后一条 `agentMessage`；若 `rollout_path` 存在，尾读 `token_count` 汇总 tokens，必要时首读非加密 `agent_message` 补简报。
 
 **通用自定义 CLI（`GenericLog` 兜底）**
-- 任何非内置 `kind` 的外部运行（如通过 `~/.config/agent-runs/runners.json` 调起的自定义 CLI）回退到 `GenericLog`：支持标准 step JSON 行（`{"type":"step","kind":"command|tool|message|reasoning|error|other","text":...,"status":...,"at":...}`），也兼容普通 JSON 或纯文本行（按 `message` 步骤展示）。自定义 `kind` 的 `resume_cmd` 固定为 `null`。
+- 任何非内置 `kind` 的外部运行回退到 `GenericLog`：支持标准 step JSON 行（`{"type":"step","kind":"command|tool|message|reasoning|error|other","text":...,"status":...,"at":...}`），也兼容普通 JSON 或纯文本行（按 `message` 步骤展示）。自定义 `kind` 的 `resume_cmd` 固定为 `null`。
 
 **Gemini（`agy`）内置子代理**（`$ANTIGRAVITY_APP_DATA_DIR`，缺省 `~/.gemini/antigravity-cli`）
 - 发现：以只读查询模式读取 `conversation_summaries.db` 中 `parent_conversation_id`（或 `conversation_parents`）非空的记录，配合 `brain/<conversation_id>/.system_generated/logs/transcript.jsonl`。
@@ -317,19 +316,3 @@ agent-runs hook codex-session-start    # Codex SessionStart（读 stdin，stdout
 4. 性能：2 MiB events.jsonl + 20 条记录，`ls --json` < 200 ms。
 
 人工（我做）：在 Herdr 里真跑 codex-run、agy-run 和一个 Claude 后台子代理，面板 3 s 内反映状态；`kill -9` 包装脚本后 10 s 内显示"异常中断"；Claude 主控仍收到完成通知、`final.md` 正常。
-
-## 5. MCP 服务器（`bin/agent-runs-mcp`）与自定义 CLI 接入
-
-`bin/agent-runs-mcp` 为纯标准库 MCP stdio（JSON-RPC 2.0，自动兼容 NDJSON 与 `Content-Length` 两种分帧）服务端，供任何支持 MCP 的宿主 CLI / IDE 统一发现、启动、查看、等待和停止内置或自定义 CLI agent，并自动纳入 `runs/<id>.json` 登记与 Herdr 面板监控。
-
-- **暴露工具（6 个）**：
-  - `list_backends`：列出内置后端（`codex`、`agy`、`claude`）与自定义 runner 及其安装状态；
-  - `run_agent`：启动内置包装脚本或自定义 runner（支持前台等待或 `background=true` 异步返回 `run_id`，`stdin/stdout` 与 MCP 管道完全隔离）；
-  - `list_runs`：查询被监控的运行列表与活跃会话（支持 `terminal`/`session`/`since`/`all`/`state="live"`/`backend`/`limit` 过滤）；
-  - `get_run`：查看单个 `run_id` 的状态、遥测、token、时间线、简报、输出与 stderr；
-  - `wait_run`：等待单个或多个 `run_id` 结束（`mode: "all" | "any"`，`stop_on_stalled` 缺省 `true`）；
-  - `stop_run`：调用 `agent-runs stop` 安全终止运行中的外部 agent（支持 `force`、`timeout_s`）。
-- **自定义 CLI Runner（`$AGENT_RUNS_RUNNERS` 或 `~/.config/agent-runs/runners.json`）**：
-  - 顶层 JSON 对象按 `<name>` 定义自定义 CLI（不可覆盖 `codex`/`agy`/`claude`）：含 `command`（字符串数组，禁用 shell 拼接）、可选 `description`、`check_bin`、`mode`、`model_flag` / `effort_flag` / `mode_flag` / `resume_flag`（逐元素替换 `{prompt}`、`{prompt_file}`、`{workdir}`、`{model}`、`{effort}`、`{mode}`、`{resume}`、`{out_dir}`）与 `env`。
-  - 启动时通过 `agent-runs-mcp --exec-runner SPEC.json` 执行，按 schema 1 登记 `wrapper_pid` / `wrapper_lstart` / `child_pid` 与 `AGENT_RUNS_EXTERNAL=1`，将 `stdout` 逐行写入 `final.md` 与 `events.jsonl`（供 `GenericLog` 解析），并完整支持信号转发与 `agent-runs stop`。
-- **安装接入（`./install.sh --mcp`）**：默认 `./install.sh` 仅软链 `agent-runs-mcp` 到 `~/.local/bin/`；显式传 `--mcp` 时分别向 `~/.gemini/config/mcp_config.json`、`~/.claude.json`、`~/.codex/config.toml` 注册 `agent-runs` stdio 服务（`--uninstall` 一并清理）。
