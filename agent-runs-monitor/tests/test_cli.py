@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import runpy
 import shlex
+import shutil
 import signal
 import sqlite3
 import subprocess
@@ -1052,29 +1053,41 @@ class MultiHostTests(RunCase):
                          'Working...\n\n{"type": "step", "kind": "command"}\nAll done.\n')
         self.assertEqual(self.cli("digest", "codex", "x").returncode, 2)
 
-    def opencode_record(self, ident, message="msg_2", **changes):
-        """An agent-run opencode record whose last reply is message."""
+    def opencode_record(self, ident, session="ses_sample", **changes):
+        """An agent-run opencode record of the given session (from now - 2 s, see external)."""
         self.external(ident, "opencode", fixture="opencode.jsonl", parser="opencode", resumable=True,
                       mode="default", sandbox=None, **changes)
-        events = (FIXTURES / "opencode.jsonl").read_text().replace('"msg_2"', '"%s"' % message)
+        events = (FIXTURES / "opencode.jsonl").read_text().replace('"ses_sample"', '"%s"' % session)
         (self.artifacts / ident / "events.jsonl").write_text(events)
 
     def test_opencode_model_and_effort_come_from_its_database(self):
+        now = self.now
         running = dict(state="running", exit_code=None, ended_at=None)
         # As the wrapper records them: -m split into model and effort, or nothing.
         self.opencode_record("oc-running", **running, model=None, effort=None)
-        self.opencode_record("oc-stopped", "msg_s", state="killed", exit_code=143, signal="TERM",
+        self.opencode_record("oc-stopped", "ses_s", state="killed", exit_code=143, signal="TERM",
                              model="given/model", effort="max")
-        self.opencode_record("oc-default", "msg_d", **running, model=None, effort=None)
-        self.opencode_record("oc-unknown", "msg_u", **running, model="given/model", effort=None)
-        # A later run resumed the same session with another model: each run shows its own replies.
-        self.opencode_record("oc-resumed", "msg_r", **running, model=None, effort=None)
+        self.opencode_record("oc-default", "ses_d", **running, model=None, effort=None)
+        self.opencode_record("oc-unknown", "ses_u", **running, model="given/model", effort=None)
+        # One session resumed with another model: each run shows its own replies, and a resume
+        # that ended before replying has none.
+        self.opencode_record("oc-earlier", "ses_r", started_at=now - 60000, ended_at=now - 50000,
+                             model=None, effort=None)
+        self.opencode_record("oc-later", "ses_r", **running, model=None, effort=None)
+        self.opencode_record("oc-noreply", "ses_n", **running, model=None, effort=None)
         # What the wrapper read back when the run finished is kept: no second look.
         self.opencode_record("oc-actual", model="kept/model", effort=None, model_actual=True)
         # The database the run used, as opencode told the wrapper (a runner's env can move it).
         elsewhere = self.base / "elsewhere/opencode.db"
-        self.opencode_record("oc-elsewhere", "msg_e", **running, model=None, effort=None, session_db=str(elsewhere))
+        self.opencode_record("oc-elsewhere", "ses_e", **running, model=None, effort=None, session_db=str(elsewhere))
         self.opencode_record("oc-memory", **running, model=None, effort=None, session_db=":memory:")
+        # Stopped right after an event too big for the tail: the listing finds the same.
+        self.opencode_record("oc-huge", "ses_h", state="killed", exit_code=137, signal="KILL", model=None, effort=None)
+        huge = dict(type="tool_use", timestamp=now - 500, sessionID="ses_h",
+                    part=dict(id="call_9", partID="prt_9", messageID="msg_9", type="tool", tool="read",
+                              state=dict(status="completed", input=dict(path="/tmp/big"), output="x" * 300000)))
+        with (self.artifacts / "oc-huge/events.jsonl").open("a") as events:
+            events.write(json.dumps(huge) + "\n")
 
         def shown():
             listed = self.data("ls")
@@ -1082,28 +1095,36 @@ class MultiHostTests(RunCase):
             return {r["id"]: (r["model"], r["effort"]) for r in listed["runs"]}
 
         recorded = {"oc-running": (None, None), "oc-stopped": ("given/model", "max"), "oc-default": (None, None),
-                    "oc-unknown": ("given/model", None), "oc-resumed": (None, None),
-                    "oc-actual": ("kept/model", None), "oc-elsewhere": (None, None), "oc-memory": (None, None)}
+                    "oc-unknown": ("given/model", None), "oc-earlier": (None, None), "oc-later": (None, None),
+                    "oc-noreply": (None, None), "oc-actual": ("kept/model", None), "oc-elsewhere": (None, None),
+                    "oc-memory": (None, None), "oc-huge": (None, None)}
         # No database yet (opencode never ran here): what the wrapper recorded.
         self.assertEqual(shown(), recorded)
         # A model without variant runs at its default effort.
-        self.opencode_replies(("msg_1", dict(id="old-model", providerID="sample")),
-                              ("msg_2", dict(id="sample-model", providerID="sample", variant="high")),
-                              ("msg_s", dict(id="sample-model", providerID="sample", variant="high")),
-                              ("msg_d", dict(id="bare-model")),
-                              ("msg_r", dict(id="other-model", providerID="sample", variant="low")))
-        self.opencode_replies(("msg_e", dict(id="isolated-model", providerID="sample")), path=elsewhere)
+        sample = dict(id="sample-model", providerID="sample", variant="high")
+        self.opencode_replies(("ses_r", now - 55000, dict(id="first-model", providerID="sample")),
+                              ("ses_n", now - 55000, dict(id="old-model", providerID="sample")),
+                              ("ses_sample", now - 1800, sample), ("ses_s", now - 1500, sample),
+                              ("ses_d", now - 1500, dict(id="bare-model")), ("ses_h", now - 1500, sample),
+                              ("ses_r", now - 1000, dict(id="other-model", providerID="sample", variant="low")))
+        self.opencode_replies(("ses_e", now - 1000, dict(id="isolated-model", providerID="sample")), path=elsewhere)
         expected = dict(recorded)
         expected.update({"oc-running": ("sample/sample-model", "high"), "oc-stopped": ("sample/sample-model", "high"),
-                         "oc-default": ("bare-model", "default"), "oc-resumed": ("sample/other-model", "low"),
-                         "oc-elsewhere": ("sample/isolated-model", "default")})
+                         "oc-default": ("bare-model", "default"), "oc-earlier": ("sample/first-model", "default"),
+                         "oc-later": ("sample/other-model", "low"), "oc-elsewhere": ("sample/isolated-model", "default"),
+                         "oc-huge": ("sample/sample-model", "high")})
         self.assertEqual(shown(), expected)
-        shown_one = self.data("show", "oc-running")
-        self.assertEqual((shown_one["model"], shown_one["effort"]), ("sample/sample-model", "high"))
-        for args, used in (([], ["sample/sample-model", "high"]), (["--session-db", str(elsewhere)], [None, None])):
-            digest = json.loads(self.cli("digest", "opencode", str(self.artifacts / "oc-running/events.jsonl"),
-                                         *args).stdout)
-            self.assertEqual([digest["model"], digest["effort"]], used)
+        for ident in ("oc-running", "oc-huge"):
+            shown_one = self.data("show", ident)
+            self.assertEqual((shown_one["model"], shown_one["effort"]), ("sample/sample-model", "high"))
+        events = str(self.artifacts / "oc-running/events.jsonl")
+        for args, used in (([], ["sample/sample-model", "high"]),
+                           (["--since", str(now - 2000)], ["sample/sample-model", "high"]),
+                           (["--since", str(now)], [None, None]),
+                           (["--session-db", str(elsewhere)], [None, None])):
+            with self.subTest(digest=args):
+                digest = json.loads(self.cli("digest", "opencode", events, *args).stdout)
+                self.assertEqual([digest["model"], digest["effort"]], used)
         # Another layout, or not a database: as if unknown, without a warning.
         path = self.base / "home/.local/share/opencode/opencode.db"
         path.unlink()
@@ -1117,15 +1138,14 @@ class MultiHostTests(RunCase):
         self.assertEqual(shown()["oc-stopped"], ("given/model", "max"))
         # Found from this environment as opencode finds it: XDG_DATA_HOME, then OPENCODE_DB in it.
         moved = self.base / "xdg/opencode/other.db"
-        self.opencode_replies(("msg_2", dict(id="moved-model", providerID="sample")), path=moved)
+        self.opencode_replies(("ses_sample", now - 1000, dict(id="moved-model", providerID="sample")), path=moved)
         self.env.update(XDG_DATA_HOME=str(self.base / "xdg"), OPENCODE_DB="other.db")
         self.assertEqual(shown()["oc-running"], ("sample/moved-model", "default"))
 
     def test_a_locked_opencode_database_is_waited_on_once_per_listing(self):
-        path = self.opencode_replies(*[("msg_%d" % n, dict(id="sample-model", providerID="sample"))
-                                       for n in range(12)])
+        path = self.opencode_replies(("ses_sample", self.now - 1000, dict(id="sample-model", providerID="sample")))
         for n in range(12):
-            self.opencode_record("oc-%02d" % n, "msg_%d" % n, state="running", exit_code=None, ended_at=None,
+            self.opencode_record("oc-%02d" % n, state="running", exit_code=None, ended_at=None,
                                  model="given/model", effort=None)
         lock = sqlite3.connect(str(path), isolation_level=None)
         self.addCleanup(lock.close)
@@ -1137,6 +1157,26 @@ class MultiHostTests(RunCase):
         self.assertLess(elapsed, 1.5)  # one wait of 0.2 s, not one per run
         lock.execute("ROLLBACK")
         self.assertEqual({r["model"] for r in self.data("ls")["runs"]}, {"sample/sample-model"})
+
+    def test_opencode_database_is_only_read(self):
+        # opencode is not running and its last reply is still in the WAL: a read-write
+        # connection closing last would move it into the database and remove the WAL.
+        source = self.base / "source/opencode.db"
+        self.opencode_replies(path=source)
+        writer = sqlite3.connect(str(source))
+        writer.execute("PRAGMA journal_mode=WAL")
+        writer.execute("INSERT INTO session_message VALUES ('msg_w', 'ses_sample', 'assistant', 99, ?, 0, ?)",
+                       (self.now - 1000, json.dumps(dict(model=dict(id="wal-model", providerID="sample")))))
+        writer.commit()
+        target = self.base / "home/.local/share/opencode"
+        target.mkdir(parents=True)
+        for name in ("opencode.db", "opencode.db-wal", "opencode.db-shm"):
+            shutil.copyfile(source.parent / name, target / name)
+        writer.close()
+        self.opencode_record("oc-wal", state="running", exit_code=None, ended_at=None, model=None, effort=None)
+        kept = {name: (target / name).read_bytes() for name in ("opencode.db", "opencode.db-wal")}
+        self.assertEqual([(r["model"], r["effort"]) for r in self.data("ls")["runs"]], [("sample/wal-model", "default")])
+        self.assertEqual({name: (target / name).read_bytes() for name in kept}, kept)
 
     def test_install_and_uninstall_three_hosts_isolated(self):
         fake_home = self.base / "install-home"

@@ -360,26 +360,47 @@ class AgentRunTests(RunCase):
                            if r["run_dir"] == str(out)]
                 self.assertEqual((record["model"], record["effort"], record.get("model_actual")), (model, effort, None))
         # opencode's own database says what it used: the wrapper records that when the run ends,
-        # with the database opencode named (a runner's env can move it).
-        default_db = self.opencode_replies(("msg_2", dict(id="sample-model", providerID="sample")))
+        # with the database opencode named (a runner's env can move it). A reply from before the
+        # run started is not its own (the same session resumed).
+        later = self.now + 60000  # replies the runs below make
+        default_db = self.opencode_replies(("ses_sample", self.now - 60000, dict(id="earlier-model")),
+                                           ("ses_sample", later, dict(id="sample-model", providerID="sample")))
         isolated = self.base / "isolated-data"
-        self.opencode_replies(("msg_2", dict(id="isolated-model", providerID="sample", variant="low")),
+        self.opencode_replies(("ses_sample", later, dict(id="isolated-model", providerID="sample", variant="low")),
                               path=isolated / "opencode/opencode.db")
         builtin = json.loads((ROOT / "scripts/runners.json").read_text())["opencode"]
-        env = self.runners({"isolated": dict(builtin, env={"XDG_DATA_HOME": str(isolated)})})
-        for runner, db, used in (("opencode", default_db, ("sample/sample-model", "default")),
-                                 ("isolated", isolated / "opencode/opencode.db", ("sample/isolated-model", "low"))):
+        unprobed = {k: v for k, v in builtin.items() if k != "session_db_command"}
+        probes = self.base / "probes.log"
+        env = self.runners({"isolated": dict(builtin, env={"XDG_DATA_HOME": str(isolated)}), "unprobed": unprobed})
+        for runner, db, used, probed in (
+                ("opencode", default_db, ("sample/sample-model", "default"), True),
+                ("isolated", isolated / "opencode/opencode.db", ("sample/isolated-model", "low"), True),
+                # Only a runner that declares how is asked where its database is: the command
+                # could be anything that takes opencode's options, and would take the probe as a task.
+                ("unprobed", None, ("sample/sample-model", "default"), False)):
             with self.subTest(runner=runner):
+                if probes.exists():
+                    probes.unlink()
                 out = self.base / ("used-" + runner)
                 result = self.agent_run(runner, "-o", str(out), "-m", "provider/model#max", "--no-preamble", "t",
-                                        env=env)
+                                        env=dict(env, STUB_PROBE_LOG=str(probes)))
                 self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(probes.exists(), probed)
                 record, = [r for r in map(json.loads, map(Path.read_bytes, (self.registry / "runs").glob("*.json")))
                            if r["run_dir"] == str(out)]
-                self.assertEqual((record["model"], record["effort"], record["model_actual"], record["session_db"]),
-                                 used + (True, str(db)))
+                self.assertEqual((record["model"], record["effort"], record["model_actual"], record.get("session_db")),
+                                 used + (True, str(db) if db else None))
                 listed = {r["id"]: r for r in self.data("ls")["runs"]}
                 self.assertEqual((listed[record["run_id"]]["model"], listed[record["run_id"]]["effort"]), used)
+        # Only replies from before the run: it keeps what -m said.
+        default_db.unlink()
+        self.opencode_replies(("ses_sample", self.now - 60000, dict(id="earlier-model")))
+        out = self.base / "no-reply"
+        result = self.agent_run("opencode", "-o", str(out), "-m", "provider/model#max", "--no-preamble", "t")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        record, = [r for r in map(json.loads, map(Path.read_bytes, (self.registry / "runs").glob("*.json")))
+                   if r["run_dir"] == str(out)]
+        self.assertEqual((record["model"], record["effort"], record.get("model_actual")), ("provider/model", "max", None))
 
     def test_declaration_and_option_errors_register_nothing(self):
         env = self.runners({"bad": {"command": "x"}, "codex": {"command": ["codex"]},
@@ -389,7 +410,8 @@ class AgentRunTests(RunCase):
                             "env": {"command": ["opencode"], "env": {"A": 1}},
                             "sep": {"command": ["opencode"], "model": ["-m", "{}"], "effort_in_model": 1},
                             "both": {"command": ["opencode"], "model": ["-m", "{}"], "effort": ["-e", "{}"],
-                                     "effort_in_model": "#"}})
+                                     "effort_in_model": "#"},
+                            "probe": {"command": ["opencode"], "session_db_command": []}})
         for argv, code, message in (
                 (["nosuch", "t"], 2, "没有名为 nosuch 的 runner"),
                 (["opencode", "-e", "high", "t"], 2, "-e 须与 -m 一起给"),
@@ -397,6 +419,7 @@ class AgentRunTests(RunCase):
                 (["opencode", "-m", "p/m", "-e", "#high", "t"], 2, "-e 只写强度本身（如 high），不带 #"),
                 (["sep", "t"], 2, "effort_in_model 须是非空字符串"),
                 (["both", "t"], 2, "不能再声明 effort"),
+                (["probe", "t"], 2, "session_db_command 须是非空字符串数组"),
                 (["opencode", "--mode", "yolo", "t"], 2, "--mode 只接受 auto|default|plan"),
                 (["bad", "t"], 2, "缺少 command"),
                 (["codex", "t"], 2, "请用专用包装脚本 codex-run"),

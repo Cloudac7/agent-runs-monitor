@@ -11,6 +11,9 @@ kind = Path(sys.argv[0]).name
 if kind == "opencode" and sys.argv[1:3] == ["debug", "paths"]:  # where its database is, as opencode 2.2.5 says
     data = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share") / "opencode"
     db = os.environ.get("OPENCODE_DB") or "opencode.db"
+    if "STUB_PROBE_LOG" in os.environ:
+        with open(os.environ["STUB_PROBE_LOG"], "a") as log:
+            log.write("debug paths\n")
     print("data       %s\ndb         %s" % (data, db if db == ":memory:" else data / db))
     sys.exit(0)
 fixture = Path(__file__).resolve().with_name(kind + ".jsonl")
