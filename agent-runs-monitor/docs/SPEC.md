@@ -133,10 +133,10 @@ agent-runs hook codex-session-start    # Codex SessionStart（读 stdin，stdout
 - `--terminal T`：只列所在终端为 T 的 run（见下文 `terminal`），Claude 子代理和外部 run 同一口径。
 - 阈值缺省：`--quiet-after 180`、`--stall-after 600`、`--reconnect-stall 180`（秒）。
 - 无 `--json` 时打印人读的表格（宽度随意，供 Claude 主控和人在终端里看）。
-- `show` 的 id 不存在：stderr 报错，退出码 3。
-- `stop <id>`：只停止登记在 `runs/<id>.json` 中的外部 run。先用 `ps` 核验 `wrapper_pid` 与 `wrapper_lstart`，防 PID 复用误杀。默认发送 `SIGTERM` 并等待最多 `--timeout` 秒（缺省 5）；退出返回 0，超时未退出返回 1（`已发送 SIGTERM，进程仍在退出中`）。带 `--force` 时，若 `--timeout 0` 直接升级，否则等待超时后复核 `lstart`，对包装脚本及其全部后代进程（agent、agent 自己起的进程、打时间戳的旁路进程；取自同一次 `ps -axo pid,ppid` 快照）发 `SIGKILL` 并原子回填 `state=killed`、`signal=KILL`、`exit_code=137`。已结束或进程已不在的 run 幂等返回 0（`stopped: false`）；内置子代理拒绝停止并返回退出码 2；找不到 id 返回退出码 3。
+- `show` 的 id 不存在：stderr 报错，退出码 3；同时有来源读不了（`warnings` 非空，这条 run 可能就在其中）时退出码 1，stderr 先列出读取失败的原因。
+- `stop <id>`：只停止登记在 `runs/<id>.json` 中的外部 run。先用 `ps` 核验 `wrapper_pid` 与 `wrapper_lstart`，防 PID 复用误杀。默认发送 `SIGTERM` 并等待最多 `--timeout` 秒（缺省 5）；退出返回 0，超时未退出返回 1（`已发送 SIGTERM，进程仍在退出中`）。带 `--force` 时，若 `--timeout 0` 直接升级，否则等待超时后先冻结再强杀：取 `ps -axo pid,ppid,lstart` 快照，复核包装脚本的 `lstart`，自上而下对包装脚本及其全部后代进程（agent、agent 自己起的进程、打时间戳的旁路进程）发 `SIGSTOP`，再取快照，冻结新出现的后代，直到没有新进程；停住的进程既不能派生也不会自行退出（其死去的子进程留作僵尸，PID 不会被复用），所以随后发的 `SIGKILL` 正好落在冻结的这些进程上。冻结后发现包装脚本的 `lstart` 变了（PID 已被复用）则发 `SIGCONT` 恢复并放弃。无权发信号的后代（如他人 UID 的进程）跳过，其余照常终止，消息末尾列出它们的 PID。最后原子回填 `state=killed`、`signal=KILL`、`exit_code=137`。已结束或进程已不在的 run 幂等返回 0（`stopped: false`）；内置子代理拒绝停止并返回退出码 2；找不到 id 返回退出码 3。
 - 排序：未结束的在前（按 started_at 升序），已结束的在后（按 ended_at 降序）。
-- 性能：`ls` 每个事件文件只从尾部读（≤256 KiB）；尾部没有会话 id 时另读首行（≤64 KiB）；尾部里只解析到足以得出最近 12 步（连同它们的结果）为止，使 `ls` 的状态（含重复失败判定）与读全文件的 `show` 一致；20 条记录、单个 events.jsonl 2 MiB 时 `ls --json` < 200 ms（本机）。
+- 性能：`ls` 每个事件文件只从尾部读（256 KiB 起）；尾部没有会话 id 时另读首行（≤64 KiB）；尾部里只解析到足以得出最近 12 步（连同它们的结果）为止。为使 `ls` 的状态（含重复失败判定和次数）与读全文件的 `show` 一致，尾部还定不下时往前多读（每次 ×4，最多 4 MiB）：尾部里一步都没有（最新一步就比尾部大），或不足 12 步且末尾那串相同失败一直延续到尾部开头。尾部里只有模型输出（没有命令、工具、错误步骤）时不往前读：流式长回复会让每次列表都读几 MiB；此时若之前恰有连续失败，`ls` 判为 running 而 `show` 判为 stalled。20 条记录、单个 events.jsonl 2 MiB 时 `ls --json` < 200 ms（本机）。
 
 ### 2.1 `ls --json` 输出
 
@@ -153,7 +153,7 @@ agent-runs hook codex-session-start    # Codex SessionStart（读 stdin，stdout
 }
 ```
 
-`warnings`：Codex / agy 的子代理来自它们自己的 sqlite 库，库的结构会随上游升级变（文件名带版本号）。某个来源读失败（sqlite 错误或记录形状不符）时只丢掉这一来源的 run，在这里记一句，其余照常列出；文本模式与 `show` 找不到时把它打到 stderr。面板把它显示在顶部汇总条下方。
+`warnings`：Codex / agy 的子代理来自它们自己的 sqlite 库，库的结构会随上游升级变（文件名带版本号）。某个来源读失败（sqlite 错误、记录形状不符，或其目录进不去等 OSError）时只丢掉这一来源的 run，在这里记一句，其余照常列出；文本模式与 `show` 找不到时把它打到 stderr。面板把它显示在顶部汇总条下方。
 
 `sessions` 列出 runs 里出现过的会话，以及当前处于 `active` 状态的会话（即使尚未派出任何 run，同样受 `--terminal` / `--session` 过滤）。`alive` 会对同 `(pid, lstart, hc_terminal)` 进程上的旧会话做覆盖判死（仅保留最新 `updated_at` 者）；`active` 表示该会话在所在终端当前活跃（同一终端若存在多个存活会话，仅 `updated_at` 最新者为 `true`）。未入驻 hook 的 `agy` 主控会结合 `presence/<id>.lock` 文件锁合成存活状态。
 
@@ -217,7 +217,7 @@ agent-runs hook codex-session-start    # Codex SessionStart（读 stdin，stdout
 {"i": 12, "kind": "command", "text": "pytest -q tests/", "status": "ok",   // running | ok | error
  "duration_s": 3.2, "at": null, "detail": "退出码 0"}                        // at：毫秒，来源无时间则 null；detail 可为 null
 
-步骤时间（只在 `show` 里给）：`at` 是这一步开始的时刻。Claude 取记录自带的 `timestamp`；Codex 和 agy 的事件没有时间，取包装脚本记下的到达时间 `events.times`（每行 `<该行结束处的字节偏移> <毫秒>`，由与 agent 并行的一个 perl 进程每 0.2 s 读一次 events.jsonl 写出，events.jsonl 本身不变；包装脚本收到 TERM 或已不在（被 KILL）时它读完余下内容后退出；之前的运行没有这个文件，则为 null）。`duration_s`：来源给出的（agy 的 `duration_seconds`）优先；先出现后完成的步骤（命令、工具、agy 的同一 step_index）取两次之间的间隔；只出现一次的步骤（模型输出）取与前一个事件的间隔。Codex/agy 的精度约 0.2 s。
+步骤时间（只在 `show` 里给）：`at` 是这一步开始的时刻。Claude 取记录自带的 `timestamp`；Codex 和 agy 的事件没有时间，取包装脚本记下的到达时间 `events.times`（每行 `<该行结束处的字节偏移> <毫秒>`，由与 agent 并行的一个 perl 进程每 0.2 s 读一次 events.jsonl 写出，events.jsonl 本身不变；包装脚本收到 TERM 或已不在（被 KILL；包装脚本启动它时传入自己的 PID，它以父进程是否仍是该 PID 判断）时它读完余下内容后退出；之前的运行没有这个文件，则为 null）。`duration_s`：来源给出的（agy 的 `duration_seconds`）优先；先出现后完成的步骤（命令、工具、agy 的同一 step_index）取两次之间的间隔；只出现一次的步骤（模型输出）取与前一个事件的间隔。Codex/agy 的精度约 0.2 s。
 ```
 `text` 截到 300 字符，可多行；`detail` 截到 300 字符。
 

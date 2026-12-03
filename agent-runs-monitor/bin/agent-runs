@@ -20,6 +20,7 @@ from urllib.parse import unquote, urlparse
 
 
 TAIL_LIMIT = 256 * 1024
+TAIL_MAX = 4 * 1024 * 1024  # how far back a tail read may go for the repeated-failure check
 PREVIEW_LIMIT = 64 * 1024
 HEAD_LIMIT = 64 * 1024  # first event of a log, for its session id
 FINISHED = {"done", "failed", "killed", "orphaned"}
@@ -392,26 +393,53 @@ class EventLog:
         return [self.display_step(s) for s in list(self.steps.values())[-count:]]
 
 
+def step_actions(steps):
+    """The steps the repeated-failure check looks at: commands, tools, errors."""
+    return [s for s in steps
+            if s["kind"] in ("command", "tool", "error")
+            and not (s["kind"] == "error" and "Reconnecting" in s["text"])]
+
+
+def step_signature(step):
+    return re.sub(r"\s+", " ", step["text"].strip())[:100]
+
+
 def thrashing_reason(steps):
     """Detect >=3 consecutive identical failing command/tool/error steps."""
-    actions = [s for s in steps
-               if s["kind"] in ("command", "tool", "error")
-               and not (s["kind"] == "error" and "Reconnecting" in s["text"])]
+    actions = step_actions(steps)
     if len(actions) < 3 or actions[-1]["status"] != "error":
         return None
-    sig = re.sub(r"\s+", " ", actions[-1]["text"].strip())[:100]
+    sig = step_signature(actions[-1])
     if not sig:
         return None
     streak = 0
     for step in reversed(actions):
         if step["status"] != "error":
             break
-        if re.sub(r"\s+", " ", step["text"].strip())[:100] != sig:
+        if step_signature(step) != sig:
             break
         streak += 1
     if streak >= 3:
         return "连续 %d 次重复失败：%s" % (streak, sig[:60])
     return None
+
+
+def tail_undecided(steps):
+    """Whether steps from a tail read leave the latest step or the repeated-
+    failure check open: no step at all (the latest is bigger than the tail),
+    or fewer than RECENT_STEPS steps whose failing streak runs back to the
+    first of them, so that earlier steps could lengthen it. A tail of model
+    output alone is taken as it is: a long streamed reply would otherwise
+    make every listing read megabytes."""
+    if not steps:
+        return True
+    if len(steps) >= RECENT_STEPS:
+        return False
+    actions = step_actions(steps)
+    if not actions or actions[-1]["status"] != "error":
+        return False
+    sig = step_signature(actions[-1])
+    return all(step["status"] == "error" and step_signature(step) == sig for step in actions)
 
 
 def compute_telemetry(kind, tokens, started_at, ended_at, clock):
@@ -999,42 +1027,56 @@ def line_times(path):
     return times
 
 
+def read_events(path, stream, file_size, size, kind, external, full):
+    """A log of the last `size` bytes of the open file (all of them when equal)."""
+    log = LOG_TYPES.get((kind, external), GenericLog)()
+    log.complete = size == file_size
+    stream.seek(file_size - size)
+    lines = stream.read(size).splitlines(keepends=True)
+    if full and external:  # only the full read (show) returns wrapper step times
+        times = line_times(path.with_name("events.times"))
+        end = 0
+        for line in lines:
+            end += len(line)
+            if end in times and line.endswith(b"\n"):
+                log.stamps[id(line)] = times[end]
+    # Event files are another program's output: a record of an unexpected
+    # shape marks this run instead of failing the whole listing.
+    try:
+        events = map(log.decode, lines) if log.complete else log.partial_events(lines)
+        for event in events:
+            if event is not None:
+                log.at = event.pop("_at", None)
+                log.feed(event)
+                if log.at is not None:
+                    log.last_at = log.at
+        # A few huge tool results can leave the tail short of the steps the
+        # repeated-failure check needs, so that ls would judge from fewer steps
+        # than show: then parse_log reads further back.
+        short = not log.complete and tail_undecided(log.recent_steps())
+    except (KeyError, TypeError, AttributeError, ValueError) as exc:
+        short = False
+        log.complete = False
+        log.current = dict(i=len(log.steps), kind="error", text="事件解析失败：%r" % exc,
+                           status="error", duration_s=None, at=None, detail=None)
+    return log, short
+
+
 def parse_log(path, kind, full, external=None):
     if external is None:
         external = kind != "claude"
-    log = LOG_TYPES.get((kind, external), GenericLog)()
     try:
         stream = path.open("rb")
     except FileNotFoundError:
-        return log, None
+        return LOG_TYPES.get((kind, external), GenericLog)(), None
     with stream:
         stat = os.fstat(stream.fileno())
         size = stat.st_size if full else min(stat.st_size, TAIL_LIMIT)
-        log.complete = size == stat.st_size
-        base = stat.st_size - size
-        stream.seek(base)
-        lines = stream.read(size).splitlines(keepends=True)
-        if full and external:  # only the full read (show) returns wrapper step times
-            times = line_times(path.with_name("events.times"))
-            end = 0
-            for line in lines:
-                end += len(line)
-                if end in times and line.endswith(b"\n"):
-                    log.stamps[id(line)] = times[end]
-        # Event files are another program's output: a record of an unexpected
-        # shape marks this run instead of failing the whole listing.
-        try:
-            events = map(log.decode, lines) if log.complete else log.partial_events(lines)
-            for event in events:
-                if event is not None:
-                    log.at = event.pop("_at", None)
-                    log.feed(event)
-                    if log.at is not None:
-                        log.last_at = log.at
-        except (KeyError, TypeError, AttributeError, ValueError) as exc:
-            log.complete = False
-            log.current = dict(i=len(log.steps), kind="error", text="事件解析失败：%r" % exc,
-                               status="error", duration_s=None, at=None, detail=None)
+        while True:
+            log, short = read_events(path, stream, stat.st_size, size, kind, external, full)
+            if not short or size >= min(stat.st_size, TAIL_MAX):
+                break
+            size = min(stat.st_size, TAIL_MAX, size * 4)
         if not log.complete and external and log.external_session is None:
             # The session id comes in the first event, which a tail read misses.
             stream.seek(0)
@@ -1770,9 +1812,10 @@ def agy_subagents(agy_home, sessions, ext_parents, snapshot, clock, thresholds,
 
 
 # Codex and agy keep their subagents in their own databases, whose layout can
-# change with any upgrade (the file names carry a version). A failure there
-# drops that source with a warning instead of failing the whole listing.
-SOURCE_ERRORS = (sqlite3.Error, KeyError, IndexError, TypeError, AttributeError, ValueError)
+# change with any upgrade (the file names carry a version), and their homes
+# may be unreadable (OSError: a directory the user cannot enter). A failure
+# there drops that source with a warning instead of failing the whole listing.
+SOURCE_ERRORS = (sqlite3.Error, OSError, KeyError, IndexError, TypeError, AttributeError, ValueError)
 
 
 def subagent_source(warnings, label, read, *args):
@@ -1999,20 +2042,56 @@ def wait_pid_exit(pid, timeout_s, record_path=None):
         time.sleep(0.05)
 
 
-def process_tree(root):
-    """root and every process below it, from one ps snapshot, root first."""
-    ps = subprocess.run(["ps", "-axo", "pid=,ppid="], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+def process_table():
+    """pid -> (ppid, lstart) of every process, from one ps snapshot."""
+    ps = subprocess.run(["ps", "-axo", "pid=,ppid=,lstart="], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                         text=True, env=dict(os.environ, LC_ALL="C"))
-    children = {}
+    table = {}
     for line in ps.stdout.splitlines():
-        pid, ppid = map(int, line.split())
-        children.setdefault(ppid, []).append(pid)
-    tree, todo = [], [root]
-    while todo:
-        pid = todo.pop()
-        tree.append(pid)
-        todo.extend(children.get(pid, ()))
-    return tree
+        pid, ppid, start = line.split(None, 2)
+        table[int(pid)] = (int(ppid), start.strip())
+    return table
+
+
+def freeze_tree(root, start, rounds=50):
+    """Stop (SIGSTOP) root and every process below it, parents first, until a
+    fresh snapshot shows nothing new. A stopped process can neither fork nor
+    exit, and a child that dies under a stopped parent keeps its PID as a
+    zombie, so the PIDs found stay the processes found until they are killed.
+    Returns (frozen, denied): the PIDs stopped and those we may not signal
+    (another user's). Nothing is frozen when root is no longer the process
+    started at `start`; one found to be reused after the stop is resumed."""
+    frozen, denied = {}, set()
+    for _ in range(rounds):
+        table = process_table()
+        if table.get(root, (None, None))[1] != start.strip():
+            for pid in frozen:
+                try:
+                    os.kill(pid, signal.SIGCONT)
+                except OSError:
+                    pass
+            return {}, set()
+        children = {}
+        for pid, (ppid, _) in table.items():
+            if pid != ppid:
+                children.setdefault(ppid, []).append(pid)
+        order, todo = [], deque([root])
+        while todo:
+            pid = todo.popleft()
+            order.append(pid)
+            todo.extend(children.get(pid, ()))
+        new = [pid for pid in order if frozen.get(pid) != table[pid][1] and pid not in denied]
+        if not new:
+            break
+        for pid in new:
+            try:
+                os.kill(pid, signal.SIGSTOP)
+                frozen[pid] = table[pid][1]
+            except ProcessLookupError:
+                pass
+            except PermissionError:
+                denied.add(pid)
+    return frozen, denied
 
 
 def stop_run(ident, force=False, timeout_s=5):
@@ -2049,22 +2128,26 @@ def stop_run(ident, force=False, timeout_s=5):
         if not force:
             return 1, dict(id=ident, stopped=False, state="running", signal="TERM",
                            message="已发送 SIGTERM，进程仍在退出中")
-    # Re-verify PID lstart before SIGKILL so a recycled PID is never touched.
-    if alive(processes([pid]), pid, lstart):
-        # A KILL to the wrapper reaches none of its children: the agent, the
-        # agent's own processes and the wrapper's timestamp helper would all
-        # outlive it. The wrapper goes first, so it starts nothing more.
-        for target in process_tree(pid):
-            try:
-                os.kill(target, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
+    # A KILL to the wrapper reaches none of its children: the agent, the
+    # agent's own processes and the wrapper's timestamp helper would all
+    # outlive it. The whole tree is frozen first, re-verifying the wrapper's
+    # lstart so a recycled PID is never touched, then killed.
+    frozen, denied = freeze_tree(pid, lstart)
+    for target in frozen:
+        try:
+            os.kill(target, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+    if frozen:
         wait_pid_exit(pid, 0.5)
     latest = read_json(path)
     if latest["state"] == "running":
         latest.update(state="killed", signal="KILL", exit_code=137, ended_at=now_ms())
         write_json_atomic(path, latest)
-    return 0, dict(id=ident, stopped=True, state=latest["state"], signal="KILL", message="已强制终止")
+    message = "已强制终止"
+    if denied:
+        message += "；%d 个进程无权终止：%s" % (len(denied), " ".join(map(str, sorted(denied))))
+    return 0, dict(id=ident, stopped=True, state=latest["state"], signal="KILL", message=message)
 
 
 def print_warnings(result):
@@ -2145,7 +2228,8 @@ def main():
         if not runs:
             print_warnings(found)
             print("agent-runs: 找不到 " + args.id, file=sys.stderr)
-            return 3
+            # With a source unreadable the run may well be in it: not "no such run".
+            return 1 if found["warnings"] else 3
         result = runs[0]
         if not args.json:
             print_table(runs)

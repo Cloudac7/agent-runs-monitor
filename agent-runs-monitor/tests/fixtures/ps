@@ -2,10 +2,18 @@
 """Deterministic ps lstart, with actual test process existence and PGID."""
 import os
 from pathlib import Path
+import subprocess
 import sys
 
-if "-p" not in sys.argv:  # a whole-table listing (process tree): the real ps
-    os.execv("/bin/ps", ["ps", *sys.argv[1:]])
+START = "Wed Dec  2 12:34:56 2026"
+if "-p" not in sys.argv:  # a whole-table listing (process tree): the real ps, same lstart
+    columns = sys.argv[sys.argv.index("-axo") + 1]
+    if columns != "pid=,ppid=,lstart=":
+        sys.exit("unexpected columns: " + columns)
+    listing = subprocess.run(["/bin/ps", "-axo", "pid=,ppid="], stdout=subprocess.PIPE, text=True, check=True)
+    for line in listing.stdout.splitlines():
+        print("%s %s" % (line, START))
+    sys.exit(0)
 columns = sys.argv[sys.argv.index("-o") + 1]
 pids = sys.argv[sys.argv.index("-p") + 1]
 if "TEST_PS_LOG" in os.environ:
@@ -18,11 +26,10 @@ for pid in map(int, pids.split(",")):
     except ProcessLookupError:
         continue
     matched = True
-    start = "Wed Dec  2 12:34:56 2026"
     if columns == "pid=,lstart=":
-        print("%5d %s" % (pid, start))
+        print("%5d %s" % (pid, START))
     elif columns == "lstart=":
-        print(start)
+        print(START)
     elif columns == "pid=,command=":
         print("%5d agent HC_TERMINAL_ID=%s" % (pid, os.environ.get("TEST_PS_TERMINAL", "t9")))
     elif columns == "pgid=":
