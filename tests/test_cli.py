@@ -269,6 +269,22 @@ class CliTests(RunCase):
         groups = {g["session_id"]: g for g in self.data("ls")["sessions"]}
         self.assertEqual(set(groups), {"newer"})
 
+    def test_a_session_resumed_where_the_hook_missed_it_follows_claude_code(self):
+        # The registry still names an exited process for "moved"; Claude Code's own file
+        # says this process is in it now.
+        local = time.mktime(time.strptime(LSTART, "%a %b %d %H:%M:%S %Y"))
+        sessions = self.config / "sessions"
+        sessions.mkdir(parents=True)
+        (sessions / ("%d.json" % os.getpid())).write_text(json.dumps(dict(
+            pid=os.getpid(), sessionId="moved", cwd=str(self.work), startedAt=self.now - 5000,
+            procStart=time.strftime("%a %b %e %H:%M:%S %Y", time.gmtime(local)))))
+        self.session("moved", "t3", claude_pid=999999, claude_lstart="Thu Jan  1 00:00:00 1970",
+                     updated_at=self.now - 5000)
+        self.session("left", "t9", updated_at=self.now)  # the process's own terminal (its HC_TERMINAL_ID)
+        groups = {g["session_id"]: g for g in self.data("ls")["sessions"]}
+        self.assertEqual((groups["moved"]["active"], groups["moved"]["hc_terminal"]), (True, "t9"))
+        self.assertNotIn("left", groups)
+
     def test_hook_ping_touches_the_registry(self):
         result = self.cli("hook", "ping", stdin="{}")
         self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "", ""))
@@ -684,6 +700,19 @@ class HookTests(RunCase):
         self.assertEqual(compacted["started_at"], cleared["started_at"])
         # Startup and resume are no continuation of what the process showed before.
         self.assertNotIn("parent_session", start("fresh", "resume"))
+        self.assertEqual(json.loads((self.registry / "processes" / ("%d.json" % os.getpid())).read_bytes()),
+                         dict(pid=os.getpid(), lstart=LSTART, session_id="fresh"))
+        # The process's own note wins over registry timestamps: another process resuming
+        # "fresh" rewrote its record, and a newer record of this process is a stale one.
+        self.put("sessions", "fresh", dict(json.loads((self.registry / "sessions/fresh.json").read_bytes()),
+                                           claude_pid=1))
+        self.put("sessions", "stale", dict(schema=1, host="claude", session_id="stale", claude_pid=os.getpid(),
+                                           claude_lstart=LSTART, started_at=self.now + 10**6,
+                                           updated_at=self.now + 10**6, cwd=str(self.work)))
+        self.assertEqual(start("after-fresh", "clear")["parent_session"], "fresh")
+        # A process that started before the hook kept the note: its newest record.
+        (self.registry / "processes" / ("%d.json" % os.getpid())).unlink()
+        self.assertEqual(start("after-stale", "clear")["parent_session"], "stale")
 
     def test_concurrent_hooks_preserve_first_start(self):
         data = self.payload()
