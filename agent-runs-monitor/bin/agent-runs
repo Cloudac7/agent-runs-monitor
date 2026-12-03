@@ -927,6 +927,48 @@ class AgyTranscriptLog(EventLog):
             self.add_step(None, "reasoning", event["thinking"], at=at)
 
 
+GENERIC_KINDS = {"command", "tool", "message", "reasoning", "error", "other"}
+
+
+class GenericLog(EventLog):
+    """Fallback event parser for custom CLI runners emitting structured step JSON or plain text."""
+
+    def decode(self, line):
+        event = json_event(line)
+        if event is None:
+            text = line.decode("utf-8", errors="replace").strip()
+            if not text:
+                return None
+            event = {"type": "text", "text": text}
+        if id(line) in self.stamps:
+            event["_at"] = self.stamps[id(line)]
+        return event
+
+    def partial_events(self, lines):
+        tail = [line for line in lines if line.strip()][-12:]
+        return (e for e in map(self.decode, tail) if e is not None)
+
+    def feed(self, event):
+        tag = event.get("type")
+        if tag == "step":
+            kind = event.get("kind") or "other"
+            if kind not in GENERIC_KINDS:
+                kind = "other"
+            status = event.get("status") or "ok"
+            at = event.get("at") if event.get("at") is not None else self.at
+            detail = event.get("detail")
+            self.add_step(event.get("id"), kind, str(event.get("text") or ""), status,
+                          at=at, duration=event.get("duration_s"),
+                          detail=str(detail) if detail is not None else None)
+        elif tag == "text":
+            self.add_step(None, "message", str(event.get("text") or ""), "ok", at=self.at)
+        else:
+            kind = "error" if tag == "error" else "other"
+            status = "error" if kind == "error" else "ok"
+            text = event.get("message") or event.get("text") or json.dumps(event, ensure_ascii=False)
+            self.add_step(None, kind, str(text), status, at=self.at)
+
+
 LOG_TYPES = {
     ("codex", True): CodexLog,
     ("agy", True): AgyLog,
@@ -963,7 +1005,7 @@ def line_times(path):
 def parse_log(path, kind, full, external=None):
     if external is None:
         external = kind != "claude"
-    log = LOG_TYPES[(kind, external)]()
+    log = LOG_TYPES.get((kind, external), GenericLog)()
     try:
         stream = path.open("rb")
     except FileNotFoundError:
@@ -999,7 +1041,7 @@ def parse_log(path, kind, full, external=None):
         if not log.complete and external and log.external_session is None:
             # The session id comes in the first event, which a tail read misses.
             stream.seek(0)
-            head = LOG_TYPES[(kind, True)]()
+            head = LOG_TYPES.get((kind, True), GenericLog)()
             try:
                 event = json_event(stream.readline(HEAD_LIMIT))
                 if event is not None:
@@ -1094,7 +1136,7 @@ def truncate_preview(text):
 
 
 def resume_command(kind, workdir, session):
-    if not session:
+    if not session or kind not in ("codex", "agy", "claude"):
         return None
     return '%s-run -C %s -r %s "..."' % (kind, shlex.quote(workdir), shlex.quote(session))
 
@@ -1113,7 +1155,7 @@ def head_external_session(record):
     event = json_event(line)
     if event is None:
         return None
-    head = LOG_TYPES[(kind, True)]()
+    head = LOG_TYPES.get((kind, True), GenericLog)()
     try:
         head.feed(event)
     except (KeyError, TypeError, AttributeError, ValueError):
