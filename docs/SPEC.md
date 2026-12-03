@@ -120,7 +120,7 @@ _registry/
 
 hook 永远退出 0；Claude / Codex hook 不向 stdout 输出，`agy-*` hook 始终向 stdout 输出 `{}`。三个包装脚本运行外部 agent 时设置 `AGENT_RUNS_EXTERNAL=1`，使 `SessionStart` hook 跳过向 `sessions/` 写入非交互外部会话记录，避免污染主控会话登记。
 
-`codex-run` 在 `NO_PROXY` 与 `no_proxy` 都为空时把两者设为 `*`，让 Codex 自身直连：Claude Code 会把自己的 `HTTP(S)_PROXY`（用户的网络中继）传给它启动的命令，Codex 的 Responses WebSocket 经这个中继连不上（`failed to connect to Responses WebSocket`）。Codex 执行的命令不受影响：用户的 `~/.codex/config.toml` 里 `shell_environment_policy.inherit = "core"`，不传代理变量，`set` 又另设了 `HTTP(S)_PROXY` 与空的 `NO_PROXY`。若改成 `inherit = "all"`，须在 `set` 里写明 `NO_PROXY`，否则命令会继承这里的 `*`。要让 Codex 走代理，给 `NO_PROXY` 一个非空值（如 `localhost`）。
+`codex-run` 在 `NO_PROXY` 与 `no_proxy` 都为空时把两者设为 `*`，让 Codex 自身直连：Claude Code 会把自己的 `HTTP(S)_PROXY`（用户的网络中继）传给它启动的命令，Codex 的 Responses WebSocket 经这个中继连不上（`failed to connect to Responses WebSocket`）。Codex 执行的命令不受影响：用户的 `~/.codex/config.toml` 里 `shell_environment_policy.inherit = "core"`，不传代理变量，`set` 又另设了 `HTTP(S)_PROXY` 与空的 `NO_PROXY`。若改成 `inherit = "all"`（Codex 的默认），须在 `set` 里写明 `NO_PROXY` 与 `no_proxy` 两种写法（curl 等优先读小写），否则命令会继承这里的 `*`。要让 Codex 走代理，给 `NO_PROXY` 一个非空值（如 `localhost`）。
 
 ### 1.4 `agent-run` 与 `runners.json`
 

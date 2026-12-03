@@ -1517,7 +1517,7 @@ def opencode_model(session, since=None, until=None, recorded=None):
     path = opencode_db(recorded)
     if path is None:
         return None
-    key = str(path)
+    key = os.path.realpath(str(path))  # one connection per file: see open_sqlite_ro
     if key not in OPENCODE_DBS:
         try:
             OPENCODE_DBS[key] = open_sqlite_ro(path, timeout=0.2) if present(path) else None
@@ -1562,7 +1562,11 @@ def open_sqlite_ro(path, timeout=1.0):
     to open database file"), as they cannot make the -wal file themselves; later builds
     make an empty one. Make it for them, empty, as those builds do: reads then take the
     usual locks, so a tool starting or checkpointing meanwhile is safe. Nothing in the
-    database changes. The paths are the symlink-resolved ones SQLite uses."""
+    database changes. The paths are the symlink-resolved ones SQLite uses.
+
+    Open each file once per process while a connection to it is open: reading its header
+    opens and closes the file, and closing any descriptor of a file drops all of this
+    process's POSIX locks on it, SQLite's included."""
     path = os.path.realpath(str(path))
     if sqlite_wal_mode(path):
         try:
