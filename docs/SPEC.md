@@ -361,6 +361,6 @@ agent-runs hook codex-session-start    # Codex SessionStart（读 stdin，stdout
    - `-T`、审查模式、Markdown 标题、首行四种标题来源。
 2. CLI 对 Codex / agy / Claude 子代理三类夹具，`ls --json` 与 `show --json` 字段与 §2 一致；状态判定 §2.5 每个分支至少一个用例（用 `os.utime` 改 mtime 造 quiet/stalled，用不存在的 pid 造 orphaned）。
 3. `hook session-start`：stdin 样例 → 写出 sessions 文件，stdout 为空，退出 0；同一 session 再次触发保留 started_at。
-4. 性能：2 MiB events.jsonl + 20 条记录，`ls --json` < 200 ms。
+4. 性能：2 MiB events.jsonl + 20 条记录，`ls --json` < 200 ms（测试取连续 3 次中最快的一次，排除机器繁忙时的偶发抖动）。
 
 人工（我做）：在 Herdr 里真跑 codex-run、agy-run 和一个 Claude 后台子代理，面板 3 s 内反映状态；`kill -9` 包装脚本后 10 s 内显示"异常中断"；Claude 主控仍收到完成通知、`final.md` 正常。
