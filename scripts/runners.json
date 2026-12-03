@@ -13,6 +13,7 @@
     "default_mode": "default",
     "resume": ["-s", "{}"],
     "resume_last": ["-c"],
-    "parser": "opencode"
+    "parser": "opencode",
+    "session_db_command": ["opencode", "debug", "paths"]
   }
 }

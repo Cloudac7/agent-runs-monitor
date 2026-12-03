@@ -81,19 +81,20 @@ class RunCase(unittest.TestCase):
 
     def opencode_replies(self, *replies, path=None):
         """opencode's own database as 2.2.5 lays it out (under the test HOME unless
-        given): a row per reply, (message id, model), and a user message after them."""
+        given): a row per reply, (session, time created in ms, model), in order, and a
+        user message after them."""
         path = path or self.base / "home/.local/share/opencode/opencode.db"
         path.parent.mkdir(parents=True, exist_ok=True)
         con = sqlite3.connect(str(path))
         con.execute("CREATE TABLE IF NOT EXISTS session_message (id text PRIMARY KEY, session_id text NOT NULL, "
                     "type text NOT NULL, seq integer NOT NULL, time_created integer NOT NULL, "
                     "time_updated integer NOT NULL, data text NOT NULL)")
-        rows = [(message, "assistant", dict(model=model)) for message, model in replies]
-        rows.append(("msg_user_%d" % len(replies), "user", dict(text="Task")))
-        for message, kind, data in rows:
+        rows = [(session, at, "assistant", dict(model=model)) for session, at, model in replies]
+        rows.append(("ses_sample", self.now, "user", dict(text="Task")))
+        for session, at, kind, data in rows:
             seq = con.execute("SELECT count(*) FROM session_message").fetchone()[0] + 1
-            con.execute("INSERT INTO session_message VALUES (?, 'ses_sample', ?, ?, 0, 0, ?)",
-                        (message, kind, seq, json.dumps(data)))
+            con.execute("INSERT INTO session_message VALUES (?, ?, ?, ?, ?, ?, ?)",
+                        ("msg_%d" % seq, session, kind, seq, at, at, json.dumps(data)))
         con.commit()
         con.close()
         return path

@@ -137,6 +137,8 @@ plan() {
         {error: "runner \($name) 的 effort_in_model 须是非空字符串"}
       elif $r.effort_in_model != null and ($r.effort != null or $r.model == null) then
         {error: "runner \($name) 声明了 effort_in_model（强度接在模型名后），就须声明 model、不能再声明 effort"}
+      elif $r.session_db_command != null and (($r.session_db_command | strings | not) or ($r.session_db_command | length) == 0) then
+        {error: "runner \($name) 的 session_db_command 须是非空字符串数组"}
       elif ($r.prompt // ["{}"]) != "stdin" and (($r.prompt // ["{}"]) | strings | not) then
         {error: "runner \($name) 的 prompt 须是字符串数组或 \"stdin\""}
       elif (($r.env // {}) | type) != "object" or (($r.env // {}) | [.[]] | all(type == "string") | not) then
@@ -166,6 +168,7 @@ plan() {
         parser: ($r.parser // "text"),
         resumable: ($r.resume != null),
         stdin: ($r.prompt == "stdin"),
+        session_db_command: ($r.session_db_command // []),
         env: (($r.env // {}) | to_entries | map("\(.key)=\(.value)")),
         argv: ($r.command
           + (if $model != "" then $r.model | fill($model_arg) else [] end)
@@ -243,10 +246,13 @@ if [ "$DRYRUN" = 1 ]; then
   exit 0
 fi
 
-# opencode 的会话库记着它实际用的模型与强度；位置以它自己（带着声明的 env）说的为准
+# 会话库（opencode 的记着它实际用的模型与强度）：只问声明了 session_db_command 的 runner，
+# 在 -C 目录、带着声明的 env 运行，输出中 "db <路径>" 一行即是（opencode debug paths 的格式）
 SESSION_DB=""
-if [ "$PARSER" = opencode ]; then
-  SESSION_DB="$(cd "$WORKDIR" && perl -e 'alarm 5; exec @ARGV' env ${ENVS[@]+"${ENVS[@]}"} "$BIN" debug paths 2>/dev/null |
+PROBE=()
+while IFS= read -r -d '' arg; do PROBE+=("$arg"); done < <(jq -j '.session_db_command[] | (., "\u0000")' <<< "$PLAN")
+if [ ${#PROBE[@]} -gt 0 ]; then
+  SESSION_DB="$(cd "$WORKDIR" && perl -e 'alarm 5; exec @ARGV' env ${ENVS[@]+"${ENVS[@]}"} "${PROBE[@]}" 2>/dev/null </dev/null |
     awk '$1 == "db" { sub(/^db[ \t]+/, ""); print; exit }')" || SESSION_DB=""
 fi
 REGISTRY_EXTRA="$(jq -c --arg db "$SESSION_DB" '{parser, resumable} + (if $db == "" then {} else {session_db: $db} end)' <<< "$PLAN")"
@@ -256,7 +262,10 @@ run_agent "$RUNNER" "${MODE:-default}" "" ""
 RC=$?
 
 # 会话 id、最终答复和结果状态由监控 CLI 按同一套解析器从 events.jsonl 取出。
-DIGEST="$("$CLI" digest "$PARSER" "$OUTDIR/events.jsonl" ${SESSION_DB:+--session-db "$SESSION_DB"})"
+# 早于本次开始的回复不是它的（续接同一会话时）
+STARTED=""
+[ -z "$registry_file" ] || STARTED="$(jq -r '.started_at // empty' "$registry_file" 2>/dev/null)"
+DIGEST="$("$CLI" digest "$PARSER" "$OUTDIR/events.jsonl" ${SESSION_DB:+--session-db "$SESSION_DB"} ${STARTED:+--since "$STARTED"})"
 jq -j '.final // empty' <<< "$DIGEST" > "$OUTDIR/final.md"
 STATUS="$(jq -r '.status // empty' <<< "$DIGEST")"
 SESSION="$(jq -r '.session // empty' <<< "$DIGEST")"
