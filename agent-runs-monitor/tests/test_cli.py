@@ -1510,9 +1510,9 @@ class MultiHostTests(RunCase):
         if hasattr(logs["mixed"].stat(), "st_birthtime"):
             self.assertEqual(listed["claude-mixed"]["started_at"], int(logs["mixed"].stat().st_birthtime * 1000))
 
-    def test_codex_and_agy_databases_are_only_read(self):
-        # Codex and agy are not running and their last change is still in the WAL: a
-        # read-write connection closing last would move it into the database and remove the WAL.
+    def put_codex_and_agy_subagents(self):
+        """One Codex and one agy subagent run, titled "Before"; returns each database
+        with an update that retitles its run "From the WAL"."""
         for host, sid, terminal in (("codex", "codex-host-r", "t3"), ("agy", "agy-host-r", "t5")):
             self.put("sessions", sid, dict(schema=1, host=host, session_id=sid, cwd=str(self.work), pid=os.getpid(),
                                            lstart=LSTART, hc_terminal=terminal, started_at=self.now - 10000,
@@ -1539,6 +1539,12 @@ class MultiHostTests(RunCase):
         databases = {self.codex_home / "state_5.sqlite": "UPDATE threads SET title = 'From the WAL' WHERE id = 'sub-r'",
                      self.agy_home / "conversation_summaries.db":
                          "UPDATE conversation_summaries SET title = 'From the WAL' WHERE conversation_id = 'agy-r'"}
+        return databases
+
+    def test_codex_and_agy_databases_are_only_read(self):
+        # Codex and agy are not running and their last change is still in the WAL: a
+        # read-write connection closing last would move it into the database and remove the WAL.
+        databases = self.put_codex_and_agy_subagents()
         saved = self.base / "saved"
         saved.mkdir()
         for path, update in databases.items():
@@ -1558,6 +1564,31 @@ class MultiHostTests(RunCase):
         self.assertEqual(sorted((r["kind"], r["title"]) for r in listed["runs"]),
                          [("agy", "From the WAL"), ("codex", "From the WAL")])
         self.assertEqual({path: path.read_bytes() for path in kept}, kept)
+
+    def test_wal_databases_their_tools_closed_are_read_without_a_wal(self):
+        # A tool that closes its WAL database cleanly (agy does) removes the -wal and
+        # -shm files. macOS's own SQLite (3.51, the python3 the Herdr panel runs) then
+        # failed to open it read-only ("unable to open database file"); later SQLite
+        # builds created empty -wal and -shm files in the tool's directory.
+        databases = self.put_codex_and_agy_subagents()
+        for path, update in databases.items():
+            writer = sqlite3.connect(str(path))
+            writer.execute("PRAGMA journal_mode=WAL")
+            writer.execute(update)
+            writer.commit()
+            writer.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            writer.close()
+            for suffix in ("-wal", "-shm"):  # macOS's SQLite keeps them; agy's does not
+                Path(str(path) + suffix).unlink(missing_ok=True)
+        homes = {path.parent: sorted(p.name for p in path.parent.iterdir()) for path in databases}
+        self.assertFalse([name for names in homes.values() for name in names if name.endswith(("-wal", "-shm"))])
+        kept = {path: path.read_bytes() for path in databases}
+        listed = self.data("ls")
+        self.assertEqual(listed["warnings"], [])
+        self.assertEqual(sorted((r["kind"], r["title"]) for r in listed["runs"]),
+                         [("agy", "From the WAL"), ("codex", "From the WAL")])
+        self.assertEqual({path: path.read_bytes() for path in databases}, kept)
+        self.assertEqual({home: sorted(p.name for p in home.iterdir()) for home in homes}, homes)
 
     def test_unreadable_subagent_databases_only_drop_their_own_runs(self):
         # A Codex or agy upgrade that changes their database layout.
