@@ -973,11 +973,26 @@ class MultiHostTests(RunCase):
             self.external(ident, "opencode", fixture="opencode.jsonl", parser="opencode", resumable=True,
                           mode="default", sandbox=None, **changes)
             (self.artifacts / ident / "events.jsonl").write_text(text)
-        # A run of an unknown kind without a parser (a record from before parsers were
-        # recorded) and one declared "text": every line is model output.
-        for ident, extra in (("legacy", {}), ("plain", dict(parser="text", resumable=False))):
-            self.external(ident, "toolx", fixture="opencode.jsonl", **extra)
-            (self.artifacts / ident / "events.jsonl").write_text("Working...\n\nAll done.\n")
+        # A failure the wrapper recorded counts though the events no longer show it
+        # (the output directory was reused, or the tail read misses it).
+        self.external("oc-recorded", "opencode", fixture="opencode.jsonl", parser="opencode", resumable=True,
+                      failure="Model unavailable: sample/none")
+        # Text before a tool call is not the reply: a run that stops after the call has none.
+        cut = events.splitlines(keepends=True)
+        before = json.loads(cut[6])
+        before["part"]["messageID"] = "msg_1"
+        self.external("oc-cut", "opencode", fixture="opencode.jsonl", parser="opencode", resumable=True)
+        (self.artifacts / "oc-cut/events.jsonl").write_text(json.dumps(before) + "\n" + "".join(cut[2:4])
+                                                            + (FIXTURES / "opencode-error.jsonl").read_text())
+        # One declared "text": every line is model output, JSON or not.
+        self.external("plain", "toolx", fixture="opencode.jsonl", parser="text", resumable=False)
+        (self.artifacts / "plain/events.jsonl").write_text('Working...\n\n{"type": "step", "kind": "command"}\nAll done.\n')
+        # A run of an unknown kind without a parser, from a custom runner of an earlier version:
+        # step lines as before, and three identical failing commands are a loop.
+        self.external("legacy", "toolx", fixture="opencode.jsonl", state="running", exit_code=None, ended_at=None)
+        step = dict(type="step", kind="command", text="make test", status="error", detail="exit 2")
+        (self.artifacts / "legacy/events.jsonl").write_text(
+            "Working...\n" + "".join(json.dumps(step) + "\n" for _ in range(3)))
         listed = {r["id"]: r for r in self.data("ls")["runs"]}
         for ident, (_, _, outcome) in cases.items():
             with self.subTest(run=ident):
@@ -985,20 +1000,33 @@ class MultiHostTests(RunCase):
                 self.assertEqual(listed[ident]["resume_cmd"],
                                  'agent-run opencode -C %s -r ses_sample "..."' % shlex.quote(str(self.work)))
         self.assertEqual(listed["oc-running"]["current"], dict(kind="message", text="Sample result."))
-        for ident in ("legacy", "plain"):
-            shown = self.data("show", ident)
-            self.assertEqual([(s["kind"], s["text"]) for s in shown["timeline"]],
-                             [("message", "Working..."), ("message", "All done.")])
-            self.assertIsNone(shown["resume_cmd"])
+        self.assertEqual((listed["oc-recorded"]["state"], listed["oc-recorded"]["state_reason"]),
+                         ("failed", "Model unavailable: sample/none"))
+        shown = self.data("show", "plain")
+        self.assertEqual([(s["kind"], s["text"]) for s in shown["timeline"]],
+                         [("message", "Working..."), ("message", '{"type": "step", "kind": "command"}'),
+                          ("message", "All done.")])
+        self.assertIsNone(shown["resume_cmd"])
+        shown = self.data("show", "legacy")
+        self.assertEqual([(s["kind"], s["text"], s["status"]) for s in shown["timeline"]],
+                         [("message", "Working...", "ok")] + [("command", "make test", "error")] * 3)
+        self.assertEqual((shown["state"], shown["state_reason"]), ("stalled", "连续 3 次重复失败：make test"))
+        # Steps first seen finished begin at their own start, not a duration earlier.
+        shown = self.data("show", "oc-stop")
+        self.assertEqual([s["at"] for s in shown["timeline"]],
+                         [1767254400100, 1767254400500, 1767254401000, 1767254402200])
         digest = self.cli("digest", "opencode", str(self.artifacts / "oc-stop/events.jsonl"))
         self.assertEqual(json.loads(digest.stdout), dict(session="ses_sample", final="Sample result.", status="stop",
                                                          error=None))
         digest = self.cli("digest", "opencode", str(self.artifacts / "oc-error/events.jsonl"))
         self.assertEqual(json.loads(digest.stdout), dict(session="ses_sample", final=None, status=None,
                                                          error="Model unavailable: sample/none"))
+        digest = self.cli("digest", "opencode", str(self.artifacts / "oc-cut/events.jsonl"))
+        self.assertEqual(json.loads(digest.stdout), dict(session="ses_sample", final=None, status=None,
+                                                         error="Model unavailable: sample/none"))
         digest = self.cli("digest", "text", str(self.artifacts / "plain/events.jsonl"))
-        self.assertEqual(json.loads(digest.stdout), dict(session=None, final="Working...\n\nAll done.\n", status=None,
-                                                         error=None))
+        self.assertEqual(json.loads(digest.stdout)["final"],
+                         'Working...\n\n{"type": "step", "kind": "command"}\nAll done.\n')
         self.assertEqual(self.cli("digest", "codex", "x").returncode, 2)
 
     def test_install_and_uninstall_three_hosts_isolated(self):
@@ -1466,6 +1494,9 @@ class MultiHostTests(RunCase):
             for path in (self.registry / "runs").glob("codex-*.json"):
                 record = json.loads(path.read_text())
                 if record.get("child_pid"):
+                    # Its agent waits on a gate nobody opens: it must not outlive the test.
+                    self.addCleanup(subprocess.run, ["kill", "-9", str(record["child_pid"])],
+                                    stderr=subprocess.DEVNULL)
                     return proc, record
             time.sleep(0.02)
         self.fail("codex-run did not register child_pid")

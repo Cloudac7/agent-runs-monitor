@@ -1004,7 +1004,7 @@ class OpenCodeLog(EventLog):
                 self.final_parts.append(text)
                 self.final = "".join(self.final_parts)
             self.add_step(part.get("id"), "message" if tag == "text" else "reasoning", text,
-                          at=start if start is not None else self.at,
+                          at=self.placed(start, end),
                           duration=(end - start) / 1000 if start is not None and end is not None else None)
         elif tag == "step_finish":
             tokens = part.get("tokens") or {}
@@ -1030,6 +1030,12 @@ class OpenCodeLog(EventLog):
         start, end = times.get("start"), times.get("end")
         return (start if isinstance(start, int) else None), (end if isinstance(end, int) else None)
 
+    def placed(self, start, end):
+        # add_step takes a finished step's time with its duration as the end.
+        if end is not None:
+            return end
+        return start if start is not None else self.at
+
     def tool_use(self, part):
         state = part.get("state") or {}
         name = part.get("tool") or "tool"
@@ -1051,16 +1057,62 @@ class OpenCodeLog(EventLog):
         else:
             kind, text = "tool", (name + " " + agy_tool_info(params)).rstrip()
         start, end = self.times(state)
-        self.final_parts = []
+        self.final_parts, self.final = [], None  # text before a tool call was not the reply
+        if status == "running":
+            end = None
         self.add_step(part.get("id") or part.get("partID"), kind, text, status,
-                      at=start if start is not None else self.at,
+                      at=self.placed(start, end),
                       duration=(end - start) / 1000 if status != "running" and start is not None
                       and end is not None else None,
                       detail=str(detail) if detail is not None else None)
 
 
+GENERIC_KINDS = {"command", "tool", "message", "reasoning", "error", "other"}
+
+
 class GenericLog(EventLog):
-    """Output of a CLI with no parser of its own: each non-empty line is model output."""
+    """Runs of an unknown kind recorded without a parser (custom runners of
+    earlier versions): step JSON lines ({"type": "step", "kind", "text",
+    "status", "at", ...}), other JSON, or plain text."""
+
+    def decode(self, line):
+        event = json_event(line)
+        if not isinstance(event, dict):
+            text = line.decode("utf-8", errors="replace").strip()
+            if not text:
+                return None
+            event = {"type": "text", "text": text}
+        if id(line) in self.stamps:
+            event["_at"] = self.stamps[id(line)]
+        return event
+
+    def partial_events(self, lines):
+        tail = [line for line in lines if line.strip()][-RECENT_STEPS:]
+        return (e for e in map(self.decode, tail) if e is not None)
+
+    def feed(self, event):
+        tag = event.get("type")
+        if tag == "step":
+            kind = event.get("kind") or "other"
+            if kind not in GENERIC_KINDS:
+                kind = "other"
+            status = event.get("status") or "ok"
+            at = event.get("at") if event.get("at") is not None else self.at
+            detail = event.get("detail")
+            self.add_step(event.get("id"), kind, str(event.get("text") or ""), status,
+                          at=at, duration=event.get("duration_s"),
+                          detail=str(detail) if detail is not None else None)
+        elif tag == "text":
+            self.add_step(None, "message", str(event.get("text") or ""), "ok", at=self.at)
+        else:
+            kind = "error" if tag == "error" else "other"
+            status = "error" if kind == "error" else "ok"
+            text = event.get("message") or event.get("text") or json.dumps(event, ensure_ascii=False)
+            self.add_step(None, kind, str(text), status, at=self.at)
+
+
+class TextLog(GenericLog):
+    """Output of a runner declared with parser "text": each non-empty line is model output."""
 
     def decode(self, line):
         text = line.decode("utf-8", errors="replace").strip()
@@ -1071,13 +1123,6 @@ class GenericLog(EventLog):
             event["_at"] = self.stamps[id(line)]
         return event
 
-    def partial_events(self, lines):
-        tail = [line for line in lines if line.strip()][-RECENT_STEPS:]
-        return (e for e in map(self.decode, tail) if e is not None)
-
-    def feed(self, event):
-        self.add_step(None, "message", event["text"], "ok", at=self.at)
-
 
 # (parser, external): a run's own output (events.jsonl) or a subagent transcript.
 LOG_TYPES = {
@@ -1085,7 +1130,7 @@ LOG_TYPES = {
     ("agy", True): AgyLog,
     ("claude", True): ClaudeStreamLog,
     ("opencode", True): OpenCodeLog,
-    ("text", True): GenericLog,
+    ("text", True): TextLog,
     ("claude", False): ClaudeLog,
     ("agy", False): AgyTranscriptLog,
 }
@@ -1238,7 +1283,7 @@ def external_state(record, log, last, event_time, has_final, clock, thresholds, 
     if record["state"] != "running":
         status = log.result_status or record.get("result_status")
         known = log.complete or "result_status" in record
-        return ended_state(record, log.failure, status, has_final, known)
+        return ended_state(record, log.failure or record.get("failure"), status, has_final, known)
     if not alive(snapshot, record["wrapper_pid"], record["wrapper_lstart"]):
         return "orphaned", "进程异常退出，未正常结束"
     if record["kind"] == "codex" and log.reconnect:
@@ -1314,7 +1359,7 @@ def superseded_run(record, snapshot, clock, limit):
             state = "orphaned"
     else:
         # Records from before final_bytes existed cannot tell; trust the exit code.
-        state, why = ended_state(record, None, record.get("result_status"),
+        state, why = ended_state(record, record.get("failure"), record.get("result_status"),
                                  record.get("final_bytes", 1) > 0, "result_status" in record)
         if why:
             reason = why + "；" + reason

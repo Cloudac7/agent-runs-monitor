@@ -44,6 +44,9 @@ ADD_DIRS=()
 PROMPT_ARGS=()
 
 while [ $# -gt 0 ]; do
+  case "$1" in  # 取值的选项缺了值时 shift 2 会失败而不前进，循环就停不下来
+    -C|-m|-e|--mode|--add-dir|-r|-o|-T|-f) [ $# -ge 2 ] || { echo "claude-run: $1 缺少取值" >&2; exit 2; } ;;
+  esac
   case "$1" in
     -C) WORKDIR="$2"; shift 2 ;;
     -m) MODEL="$2"; shift 2 ;;
@@ -53,8 +56,7 @@ while [ $# -gt 0 ]; do
     --add-dir) ADD_DIRS+=("$2"); shift 2 ;;
     -r) RESUME="$2"; shift 2 ;;
     -o) OUTDIR="$2"; shift 2 ;;
-    -T) [ $# -ge 2 ] || { echo "claude-run: -T 缺少标题" >&2; exit 2; }
-        TITLE="$2"; shift 2 ;;
+    -T) TITLE="$2"; shift 2 ;;
     -f) PROMPT_FILE="$2"; shift 2 ;;
     --no-preamble) PREAMBLE=0; shift ;;
     --dry-run) DRYRUN=1; shift ;;
