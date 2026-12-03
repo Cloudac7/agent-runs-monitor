@@ -25,6 +25,9 @@ elif kind == "opencode":  # the built-in declaration gives it the prompt on stdi
     sys.stdin.read()
 elif not os.path.samestat(os.stat(os.devnull), os.fstat(0)):
     sys.exit("expected /dev/null on stdin")
+if "STUB_PROXY" in os.environ:  # the proxy settings the agent sees
+    Path(os.environ["STUB_PROXY"]).write_text(json.dumps(
+        {name: os.environ.get(name) for name in ("HTTPS_PROXY", "NO_PROXY", "no_proxy")}))
 if "STUB_ENV" in os.environ:  # a variable the runner declares
     Path(os.environ["STUB_ENV"]).write_text(os.environ.get("RUNNER_SAMPLE", ""))
 if "STUB_SIGNAL_LOG" in os.environ:
