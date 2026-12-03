@@ -5,7 +5,9 @@ import os
 from pathlib import Path
 import runpy
 import shlex
+import signal
 import sqlite3
+import subprocess
 import sys
 import time
 from unittest.mock import patch
@@ -15,7 +17,7 @@ from support import CLI, FIXTURES, LSTART, ROOT, RunCase
 
 SUMMARY = set(("id kind source title subtype model effort state state_reason session terminal background "
                "started_at ended_at last_event_at steps current exit_code workdir run_dir paths resume_cmd").split())
-DETAIL = SUMMARY | set(("sandbox mode external_session review_target resume_of tokens timeline "
+DETAIL = SUMMARY | set(("sandbox mode external_session review_target resume_of tokens telemetry timeline "
                         "stderr_tail final_preview prompt_preview").split())
 STEP = {"i", "kind", "text", "status", "duration_s", "at", "detail"}
 DEAD_PID = 99999999
@@ -991,3 +993,251 @@ class MultiHostTests(RunCase):
         self.assertFalse((fake_home / ".config/herdr-app/mods/agent-runs").exists())
         self.assertFalse((fake_home / ".gemini/config/hooks.json").exists())
         self.assertEqual(json.loads((fake_home / ".codex/hooks.json").read_text()), {})
+
+    def test_telemetry_codex_claude_and_agy_semantics(self):
+        # Codex: input_tokens (30) already includes cached_input_tokens (10); duration 2.0s; output 11.
+        self.external("codex-tel", "codex", started_at=self.now - 2000, ended_at=self.now)
+        codex_tel = self.data("show", "codex-tel")["telemetry"]
+        self.assertEqual(codex_tel, dict(duration_s=2.0, cache_hit_pct=33.3, output_tps=5.5))
+
+        # agy: input (23) and cached (9) are separate -> total_in=32, hit=28.1%, output=8 / 2.0s = 4.0.
+        self.external("agy-tel", "agy", started_at=self.now - 2000, ended_at=self.now)
+        agy_tel = self.data("show", "agy-tel")["telemetry"]
+        self.assertEqual(agy_tel, dict(duration_s=2.0, cache_hit_pct=28.1, output_tps=4.0))
+
+        # Claude subagent: input (19) + cached (7) = 26 -> hit=26.9%.
+        self.agent("sess-tel", "tel")
+        claude_tel = self.data("show", "claude-tel")["telemetry"]
+        self.assertEqual(claude_tel["cache_hit_pct"], 26.9)
+        self.assertIsNotNone(claude_tel["duration_s"])
+
+        # Sub-1s run suppresses noisy output_tps; missing tokens leaves both rates null.
+        self.external("codex-fast", "codex", started_at=self.now - 500, ended_at=self.now)
+        fast_tel = self.data("show", "codex-fast")["telemetry"]
+        self.assertEqual(fast_tel, dict(duration_s=0.5, cache_hit_pct=33.3, output_tps=None))
+
+        self.external("codex-empty", "codex", started_at=self.now - 5000, ended_at=self.now)
+        (self.artifacts / "codex-empty/events.jsonl").write_text("")
+        empty_tel = self.data("show", "codex-empty")["telemetry"]
+        self.assertEqual(empty_tel, dict(duration_s=5.0, cache_hit_pct=None, output_tps=None))
+
+    def test_thrashing_detection_across_engines_and_truncated_logs(self):
+        # 1. External Codex >256 KiB log with 3 failing commands (interleaved with reasoning + trailing message).
+        self.external("codex-thrash", "codex", state="running", exit_code=None, ended_at=None)
+        filler = (json.dumps({"type": "noise", "text": "x" * 1000}) + "\n").encode() * 300
+        codex_events = [
+            {"type": "thread.started", "thread_id": "t-thrash"},
+            {"type": "item.started", "item": {"id": "c1", "type": "command_execution", "command": "/bin/zsh -lc 'pytest -q'"}},
+            {"type": "item.completed", "item": {"id": "c1", "type": "command_execution", "command": "/bin/zsh -lc 'pytest -q'", "exit_code": 1}},
+            {"type": "item.completed", "item": {"id": "r1", "type": "reasoning", "text": "retry"}},
+            {"type": "item.started", "item": {"id": "c2", "type": "command_execution", "command": "/bin/zsh -lc 'pytest -q'"}},
+            {"type": "item.completed", "item": {"id": "c2", "type": "command_execution", "command": "/bin/zsh -lc 'pytest -q'", "exit_code": 1}},
+            {"type": "item.started", "item": {"id": "c3", "type": "command_execution", "command": "/bin/zsh -lc 'pytest -q'"}},
+            {"type": "item.completed", "item": {"id": "c3", "type": "command_execution", "command": "/bin/zsh -lc 'pytest -q'", "exit_code": 2}},
+            {"type": "item.completed", "item": {"id": "m1", "type": "agent_message", "text": "Still failing"}},
+        ]
+        (self.artifacts / "codex-thrash/events.jsonl").write_bytes(
+            filler + ("\n".join(json.dumps(e) for e in codex_events) + "\n").encode())
+
+        # 2. External agy >256 KiB log with 4 failing tool steps + trailing agent_response.
+        self.external("agy-thrash", "agy", state="running", exit_code=None, ended_at=None)
+        agy_events = [
+            {"event": "step_update", "step_update": {"step_index": i, "step_type": "tool",
+             "state": "ERROR", "tool_name": "run_command", "tool_info": {"command": "pytest -q"}}}
+            for i in range(1, 5)
+        ] + [
+            {"event": "step_update", "step_update": {"step_index": 5, "step_type": "agent_response",
+             "state": "ACTIVE", "text": "Investigating"}},
+        ]
+        (self.artifacts / "agy-thrash/events.jsonl").write_bytes(
+            filler + ("\n".join(json.dumps(e) for e in agy_events) + "\n").encode())
+
+        # 3. Live Claude subagent with 3 identical failing tool calls.
+        self.session("s-thrash")
+        claude_log = self.agent("s-thrash", "thrash", finished=False)
+        claude_lines = []
+        for idx in range(3):
+            tid = "tu-%d" % idx
+            claude_lines.append(json.dumps({"type": "assistant", "timestamp": "2026-12-03T01:00:0%dZ" % idx,
+                                            "message": {"content": [{"type": "tool_use", "id": tid,
+                                                                     "name": "Bash", "input": {"description": "run tests"}}]}}))
+            claude_lines.append(json.dumps({"type": "user", "timestamp": "2026-12-03T01:00:0%dZ" % idx,
+                                            "message": {"content": [{"type": "tool_result", "tool_use_id": tid,
+                                                                     "is_error": True, "content": "fail"}]}}))
+        claude_log.write_text("\n".join(claude_lines) + "\n")
+
+        # 4. Live Codex subagent with 3 identical failing commandExecution items.
+        self.put("sessions", "codex-host-t", dict(
+            schema=1, host="codex", session_id="codex-host-t", cwd=str(self.work),
+            pid=os.getpid(), lstart=LSTART, hc_terminal="t3",
+            started_at=self.now - 10000, updated_at=self.now))
+        state, history = self.make_codex_dbs()
+        now_s = self.now // 1000
+        state.executemany("INSERT INTO threads VALUES (" + ",".join("?" * 21) + ")", [
+            ("codex-host-t", "", now_s - 60, now_s, "cli", "openai", str(self.work), "Main", "{}", "never",
+             0, "", None, None, "gpt-6.2-astra", "max", None, self.now - 60000, self.now, "user", "codex_cli_rs"),
+            ("sub-thrash", "", now_s - 20, now_s, "subagent", "openai", str(self.work), "Looping", "{}", "never",
+             0, "", "Loop", "worker", "gpt-6.2-sol", "high", None, self.now - 20000, self.now, "subagent", "codex_cli_rs"),
+        ])
+        state.execute("INSERT INTO thread_spawn_edges VALUES (?, ?, ?)", ("codex-host-t", "sub-thrash", "open"))
+        state.commit()
+        state.close()
+        history.execute("INSERT INTO thread_turns VALUES (" + ",".join("?" * 10) + ")",
+                        ("sub-thrash", "turn-1", 1, "inProgress", None, now_s - 20, None, None, None, None))
+        history.executemany("INSERT INTO thread_items VALUES (" + ",".join("?" * 9) + ")", [
+            ("sub-thrash", "turn-1", "cmd-%d" % i, i + 1, self.now - 5000 + i * 500,
+             json.dumps({"command": "cargo test", "status": "completed", "exitCode": 1}),
+             "commandExecution", self.now - 5000 + i * 500, self.now - 4800 + i * 500)
+            for i in range(3)
+        ])
+        history.commit()
+        history.close()
+
+        # 5. Live agy subagent with 3 identical failing read_file calls.
+        self.put("sessions", "agy-host-t", dict(
+            schema=1, host="agy", session_id="agy-host-t", cwd=str(self.work),
+            pid=os.getpid(), lstart=LSTART, hc_terminal="t5",
+            started_at=self.now - 10000, updated_at=self.now))
+        con = self.make_agy_db()
+        recent_iso = time.strftime("%Y-%m-%d %H:%M:%S+00:00", time.gmtime(self.now / 1000))
+        con.execute("INSERT INTO conversation_summaries VALUES (" + ",".join("?" * 14) + ")",
+                    ("agy-loop", "Looping agy", "", 6, recent_iso, json.dumps(["file://" + str(self.work)]),
+                     "CASCADE_RUN_STATUS_RUNNING", "", "p", "research", "agy-host-t", 1, 1, 0))
+        con.commit()
+        con.close()
+        tdir = self.agy_home / "brain/agy-loop/.system_generated/logs"
+        tdir.mkdir(parents=True)
+        agy_sub_lines = []
+        for idx in range(3):
+            agy_sub_lines.append(json.dumps({
+                "step_index": idx * 2, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE",
+                "created_at": "2026-12-03T01:00:0%dZ" % idx,
+                "tool_calls": [{"name": "read_file", "args": {"Path": '"/missing.txt"'}}]}))
+            agy_sub_lines.append(json.dumps({
+                "step_index": idx * 2 + 1, "source": "MODEL", "type": "GENERIC", "status": "ERROR",
+                "created_at": "2026-12-03T01:00:0%dZ" % idx, "content": "not found"}))
+        (tdir / "transcript.jsonl").write_text("\n".join(agy_sub_lines) + "\n")
+
+        # 6. Negative controls: only 2 errors, 3 distinct errors, 3 Reconnecting errors, and finished run.
+        self.external("codex-two", "codex", state="running", exit_code=None, ended_at=None)
+        (self.artifacts / "codex-two/events.jsonl").write_text("\n".join(json.dumps(e) for e in codex_events[1:6]) + "\n")
+        self.external("codex-diff", "codex", state="running", exit_code=None, ended_at=None)
+        (self.artifacts / "codex-diff/events.jsonl").write_text("\n".join(json.dumps({
+            "type": "item.completed", "item": {"id": "d%d" % i, "type": "command_execution",
+                                               "command": "cmd-%d" % i, "exit_code": 1}
+        }) for i in range(3)) + "\n")
+        self.external("codex-reconn", "codex", state="running", exit_code=None, ended_at=None)
+        (self.artifacts / "codex-reconn/events.jsonl").write_text("\n".join(json.dumps({
+            "type": "error", "message": "Reconnecting... %d/5" % (i + 1)
+        }) for i in range(3)) + "\n")
+        self.external("codex-done-err", "codex", state="done", exit_code=0)
+        (self.artifacts / "codex-done-err/events.jsonl").write_text(
+            "\n".join(json.dumps(e) for e in codex_events) + "\n")
+
+        by_id = {r["id"]: r for r in self.data("ls")["runs"]}
+        expected = {
+            "codex-thrash": "连续 3 次重复失败：pytest -q",
+            "agy-thrash": "连续 4 次重复失败：run_command pytest -q",
+            "claude-thrash": "连续 3 次重复失败：Bash run tests",
+            "codex-sub-sub-thrash": "连续 3 次重复失败：cargo test",
+            "agy-sub-agy-loop": "连续 3 次重复失败：read_file /missing.txt",
+        }
+        for rid, reason in expected.items():
+            with self.subTest(run=rid):
+                self.assertEqual((by_id[rid]["state"], by_id[rid]["state_reason"]), ("stalled", reason))
+                detail = self.data("show", rid)
+                self.assertEqual((detail["state"], detail["state_reason"]), ("stalled", reason))
+                ignore = {"steps"} if rid == "codex-thrash" else set()
+                self.assertEqual({k: detail[k] for k in SUMMARY - ignore}, {k: by_id[rid][k] for k in SUMMARY - ignore})
+        self.assertIsNone(by_id["codex-thrash"]["steps"])
+        self.assertEqual(self.data("show", "codex-thrash")["steps"], 5)
+        # show --events 2 on live Codex subagent must still detect thrashing consistently.
+        short = self.data("show", "codex-sub-sub-thrash", "--events", "2")
+        self.assertEqual((short["state"], short["state_reason"]), ("stalled", expected["codex-sub-sub-thrash"]))
+
+        self.assertEqual(by_id["codex-two"]["state"], "running")
+        self.assertEqual(by_id["codex-diff"]["state"], "running")
+        self.assertEqual(by_id["codex-reconn"]["state"], "reconnecting")
+        self.assertEqual(by_id["codex-done-err"]["state"], "done")
+
+    def test_stop_command_graceful_force_safety_and_errors(self):
+        # 1. Graceful stop of a live codex-run wrapper via SIGTERM.
+        gate = self.base / "stop-gate"
+        siglog = self.base / "siglog"
+        env = dict(self.env, STUB_GATE=str(gate), STUB_SIGNAL_LOG=str(siglog))
+        proc = subprocess.Popen([str(self.tools / "codex-run"), "-C", str(self.work), "Hold run"],
+                                cwd=self.work, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        def cleanup_proc():
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=5)
+            proc.stdout.close()
+            proc.stderr.close()
+        self.addCleanup(cleanup_proc)
+        deadline = time.monotonic() + 5.0
+        run_id = None
+        while time.monotonic() < deadline:
+            files = list((self.registry / "runs").glob("codex-*.json")) if (self.registry / "runs").exists() else []
+            if files:
+                rec = json.loads(files[0].read_text())
+                if rec.get("child_pid"):
+                    run_id = rec["run_id"]
+                    break
+            time.sleep(0.02)
+        self.assertIsNotNone(run_id, "codex-run did not register child_pid")
+        res = self.cli("stop", run_id, "--json")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        payload = json.loads(res.stdout)
+        self.assertEqual((payload["stopped"], payload["state"], payload["signal"]), (True, "killed", "TERM"))
+        self.assertEqual(proc.wait(timeout=5), 143)
+        self.assertEqual(siglog.read_text(), "SIGTERM")
+
+        # 2. SIGTERM timeout (exit 1) followed by --force --timeout 0 (SIGKILL + registry update).
+        stubborn = subprocess.Popen(
+            [sys.executable, "-c",
+             "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+             "while True: time.sleep(1)"],
+            start_new_session=True)
+        self.addCleanup(lambda: stubborn.kill() if stubborn.poll() is None else None)
+        self.external("codex-stubborn", "codex", state="running", exit_code=None, ended_at=None,
+                      wrapper_pid=stubborn.pid, wrapper_lstart=LSTART, pgid=os.getpgid(stubborn.pid), child_pid=None)
+        timed_out = self.cli("stop", "codex-stubborn", "--timeout", "0", "--json")
+        self.assertEqual(timed_out.returncode, 1)
+        t_data = json.loads(timed_out.stdout)
+        self.assertEqual((t_data["stopped"], t_data["state"], t_data["signal"]), (False, "running", "TERM"))
+        self.assertIsNone(stubborn.poll())
+
+        forced = self.cli("stop", "codex-stubborn", "--force", "--timeout", "0", "--json")
+        self.assertEqual(forced.returncode, 0, forced.stderr)
+        f_data = json.loads(forced.stdout)
+        self.assertEqual((f_data["stopped"], f_data["state"], f_data["signal"]), (True, "killed", "KILL"))
+        self.assertEqual(stubborn.wait(timeout=5), -signal.SIGKILL)
+        detail = self.data("show", "codex-stubborn")
+        self.assertEqual((detail["state"], detail["state_reason"], detail["exit_code"]), ("killed", "收到 SIGKILL", 137))
+
+        # 3. PID reuse safety (mismatched lstart must not signal current process).
+        self.external("codex-reused", "codex", state="running", exit_code=None, ended_at=None,
+                      wrapper_pid=os.getpid(), wrapper_lstart="Mon Jan  1 00:00:00 2020")
+        reused = self.cli("stop", "codex-reused", "--force", "--timeout", "0", "--json")
+        self.assertEqual(reused.returncode, 0)
+        self.assertEqual((json.loads(reused.stdout)["stopped"], json.loads(reused.stdout)["state"]), (False, "orphaned"))
+
+        # 4. Already-finished external run -> exit 0, stopped=False.
+        self.external("codex-finished", "codex", state="done", exit_code=0)
+        done_res = self.cli("stop", "codex-finished", "--json")
+        self.assertEqual(done_res.returncode, 0)
+        self.assertEqual((json.loads(done_res.stdout)["stopped"], json.loads(done_res.stdout)["state"]), (False, "done"))
+
+        # 5. Built-in subagent -> exit 2; missing / invalid id -> exit 3.
+        self.agent("s-stop", "sub1", finished=False)
+        sub_res = self.cli("stop", "claude-sub1", "--json")
+        self.assertEqual(sub_res.returncode, 2)
+        self.assertFalse(json.loads(sub_res.stdout)["stopped"])
+        sub_txt = self.cli("stop", "claude-sub1")
+        self.assertEqual(sub_txt.returncode, 2)
+        self.assertIn("内置子代理", sub_txt.stderr)
+
+        for bad in ("missing-run-id", "../escape"):
+            miss = self.cli("stop", bad, "--json")
+            self.assertEqual(miss.returncode, 3)
+            self.assertFalse(json.loads(miss.stdout)["stopped"])
