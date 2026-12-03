@@ -322,6 +322,9 @@ class AgentRunTests(RunCase):
     def test_options_map_to_what_the_runner_declares(self):
         argv, stdin = self.base / "argv.json", self.base / "stdin.txt"
         for options, added in ((["-m", "provider/model"], ["-m", "provider/model"]),
+                               # The effort joins the model name: provider/model#variant.
+                               (["-m", "provider/model", "-e", "high"], ["-m", "provider/model#high"]),
+                               (["-m", "provider/model#max"], ["-m", "provider/model#max"]),
                                (["--mode", "auto"], ["--auto"]),
                                (["--mode", "plan"], ["--agent", "plan"]),
                                (["-r", "ses_1"], ["-s", "ses_1"]),
@@ -342,15 +345,48 @@ class AgentRunTests(RunCase):
                          % (str(self.work).replace(" ", "\\ "), (self.base / "dry/prompt.md")))
         self.assertIn("[Run mode]", (self.base / "dry/prompt.md").read_text())
 
+    def test_model_and_effort_recorded_then_replaced_by_what_opencode_used(self):
+        for n, (options, model, effort) in enumerate(((["-m", "provider/model#max"], "provider/model", "max"),
+                                       (["-m", "provider/model", "-e", "high"], "provider/model", "high"),
+                                       (["-m", "provider/model"], "provider/model", None),
+                                       ([], None, None))):
+            with self.subTest(options=options):
+                out = self.base / ("run-%d" % n)
+                result = self.agent_run("opencode", "-o", str(out), *options, "--no-preamble", "t")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn("model=%s%s mode=" % (model or "default", " effort=" + effort if effort else ""),
+                              result.stderr)
+                record, = [r for r in map(json.loads, map(Path.read_bytes, (self.registry / "runs").glob("*.json")))
+                           if r["run_dir"] == str(out)]
+                self.assertEqual((record["model"], record["effort"], record.get("model_actual")), (model, effort, None))
+        # opencode's own database says what it used: the wrapper records that when the run ends.
+        self.opencode_replies(("ses_sample", dict(id="sample-model", providerID="sample")))
+        out = self.base / "used"
+        result = self.agent_run("opencode", "-o", str(out), "-m", "provider/model#max", "--no-preamble", "t")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        record, = [r for r in map(json.loads, map(Path.read_bytes, (self.registry / "runs").glob("*.json")))
+                   if r["run_dir"] == str(out)]
+        self.assertEqual((record["model"], record["effort"], record["model_actual"]),
+                         ("sample/sample-model", "default", True))
+        listed = {r["id"]: r for r in self.data("ls")["runs"]}
+        self.assertEqual((listed[record["run_id"]]["model"], listed[record["run_id"]]["effort"]),
+                         ("sample/sample-model", "default"))
+
     def test_declaration_and_option_errors_register_nothing(self):
         env = self.runners({"bad": {"command": "x"}, "codex": {"command": ["codex"]},
                             "gone": {"command": ["no-such-tool"]}, "odd": {"command": ["opencode"], "modes": {"a": "x"}},
                             "nullmode": {"command": ["opencode"], "modes": {"plan": None}},
                             "fmt": {"command": ["opencode"], "parser": "xml"},
-                            "env": {"command": ["opencode"], "env": {"A": 1}}})
+                            "env": {"command": ["opencode"], "env": {"A": 1}},
+                            "sep": {"command": ["opencode"], "model": ["-m", "{}"], "effort_in_model": 1},
+                            "both": {"command": ["opencode"], "model": ["-m", "{}"], "effort": ["-e", "{}"],
+                                     "effort_in_model": "#"}})
         for argv, code, message in (
                 (["nosuch", "t"], 2, "没有名为 nosuch 的 runner"),
-                (["opencode", "-e", "high", "t"], 2, "runner opencode 不支持 -e"),
+                (["opencode", "-e", "high", "t"], 2, "-e 须与 -m 一起给"),
+                (["opencode", "-m", "p/m#max", "-e", "high", "t"], 2, "-m p/m#max 已带强度，不要再给 -e"),
+                (["sep", "t"], 2, "effort_in_model 须是非空字符串"),
+                (["both", "t"], 2, "不能再声明 effort"),
                 (["opencode", "--mode", "yolo", "t"], 2, "--mode 只接受 auto|default|plan"),
                 (["bad", "t"], 2, "缺少 command"),
                 (["codex", "t"], 2, "请用专用包装脚本 codex-run"),

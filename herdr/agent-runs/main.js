@@ -849,11 +849,13 @@ export default class AgentRuns extends View {
       r.state_reason,
       live ? (r.last_event_at ? `最近活动 ${ago(now - r.last_event_at)}` : null) : `${ago(now - endAt(r))}结束`,
     ].filter(Boolean).join(" · ");
+    // "default"：该模型自己的默认推理强度（如 opencode 未指定 variant）
+    const effort = r.effort === "default" ? "默认强度" : r.effort;
     const specLine = [
       r.model,
       isSubagent(r)
-        ? [r.background ? "后台子代理" : "前台子代理", r.effort].filter(Boolean).join(" · ")
-        : [r.mode, r.effort, r.sandbox].filter(Boolean).join(" · ") || null,
+        ? [r.background ? "后台子代理" : "前台子代理", effort].filter(Boolean).join(" · ")
+        : [r.mode, effort, r.sandbox].filter(Boolean).join(" · ") || null,
     ].filter(Boolean).join(" · ");
     const tabs = [["timeline", "动态", null], ["brief", "简报", null], ["result", "结果", null], ...(isSubagent(r) ? [] : [["log", "日志", "stderr"]])];
     if (!tabs.some(([k]) => k === this.tab)) this.tab = "timeline";

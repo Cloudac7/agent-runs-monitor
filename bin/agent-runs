@@ -1409,9 +1409,14 @@ def external_run(record, snapshot, clock, thresholds, limit):
             state, reason = "stalled", thrash
     ext_session = record.get("external_session") or log.external_session
     resume_cmd = resume_command(record, ext_session)
+    model, effort = log.model or record["model"], record.get("effort")
+    if record_parser(record) == "opencode" and not record.get("model_actual"):
+        # Running, or ended without the wrapper's digest (stopped): ask opencode.
+        used = opencode_model(ext_session)
+        if used:
+            model, effort = used
     run = dict(id=record["run_id"], kind=kind, source="external", title=record["title"],
-               subtype=record["mode"], model=log.model or record["model"],
-               effort=record.get("effort"), state=state, state_reason=reason,
+               subtype=record["mode"], model=model, effort=effort, state=state, state_reason=reason,
                session=record_session(record), terminal=record.get("hc_terminal"),
                background=True, started_at=record["started_at"], ended_at=record["ended_at"],
                last_event_at=last, steps=log.count(), current=log.current_summary(),
@@ -1479,6 +1484,42 @@ def claude_run(meta_path, sid, session, snapshot, clock, thresholds, limit, cuto
                    timeline=log.timeline(limit), stderr_tail="", final_preview=preview,
                    prompt_preview=truncate_preview(log.prompt))
     return run
+
+
+def opencode_db():
+    base = os.environ.get("XDG_DATA_HOME") or str(Path.home() / ".local/share")
+    return Path(base) / "opencode" / "opencode.db"
+
+
+OPENCODE_DB = {}
+
+
+def opencode_model(session):
+    """(model, effort) of the latest reply in an opencode session, from opencode's own
+    database: its events do not say. opencode 2.2.5 keeps replies as session_message
+    rows of type assistant, data.model = {"id", "providerID", "variant"}; no variant is
+    the model's default effort ("default"). None when unknown: no database, another
+    layout, no reply yet."""
+    if not isinstance(session, str) or not session:
+        return None
+    try:
+        if "con" not in OPENCODE_DB:  # one connection per listing
+            path = opencode_db()
+            OPENCODE_DB["con"] = open_sqlite_ro(path) if present(path) else None
+        con = OPENCODE_DB["con"]
+        if con is None:
+            return None
+        row = con.execute("SELECT data FROM session_message WHERE session_id = ? AND type = 'assistant' "
+                          "ORDER BY seq DESC LIMIT 1", (session,)).fetchone()
+        model = json.loads(row[0]).get("model") if row else None
+    except (sqlite3.Error, OSError, ValueError, AttributeError):
+        return None
+    if not isinstance(model, dict) or not isinstance(model.get("id"), str) or not model["id"]:
+        return None
+    provider = model.get("providerID")
+    name = "%s/%s" % (provider, model["id"]) if isinstance(provider, str) and provider else model["id"]
+    variant = model.get("variant")
+    return name, (variant if isinstance(variant, str) and variant else "default")
 
 
 def open_sqlite_ro(path):
@@ -2334,16 +2375,19 @@ DIGEST_PARSERS = ("claude", "opencode", "text")
 
 
 def digest_events(parser, path):
-    """Session id, final reply, result status and error of a finished run, read
-    from its events.jsonl with the parser the listing uses (for agent-run)."""
+    """Session id, final reply, result status, error, and the model and effort the
+    run used when the CLI keeps them (opencode), of a finished run, read from its
+    events.jsonl with the parser the listing uses (for agent-run)."""
     if parser == "text":
         try:
             text = path.read_text(encoding="utf-8", errors="replace")
         except FileNotFoundError:
             text = ""
-        return dict(session=None, final=text or None, status=None, error=None)
+        return dict(session=None, final=text or None, status=None, error=None, model=None, effort=None)
     log, _ = parse_log(path, parser, True, external=True)
-    return dict(session=log.external_session, final=log.final, status=log.result_status, error=log.failure)
+    used = opencode_model(log.external_session) if parser == "opencode" else None
+    return dict(session=log.external_session, final=log.final, status=log.result_status, error=log.failure,
+                model=used[0] if used else None, effort=used[1] if used else None)
 
 
 def print_warnings(result):
