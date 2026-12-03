@@ -971,7 +971,8 @@ class MultiHostTests(RunCase):
         (fake_home / ".local/bin/codex-run").symlink_to(fake_home / ".claude/scripts/codex-run")
         (fake_home / ".codex/hooks.json").write_text('{"hooks":{"SessionStart":[],"SubagentStop":[]}}\n')
 
-        env = dict(HOME=str(fake_home), PATH=os.environ["PATH"], LC_ALL="C")
+        # The user's own locale: bash 3.2 then reads a byte of "（" right after $name as part of it.
+        env = dict(HOME=str(fake_home), PATH=os.environ["PATH"], LC_ALL="zh_CN.UTF-8")
         inst = self.invoke([str(ROOT / "install.sh")], env=env)
         self.assertEqual(inst.returncode, 0, inst.stderr)
         for name in ("codex-run", "agy-run", "claude-run"):
