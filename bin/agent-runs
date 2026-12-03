@@ -1555,8 +1555,28 @@ def open_sqlite_ro(path, timeout=1.0):
     """Another tool's database (Codex, agy, opencode), read without writing to it. A
     read-write connection, even query_only, that closes last checkpoints the tool's WAL
     into its database and removes the WAL. mode=ro reads the WAL as well, and touches
-    only the -shm index, as every reader does (creating -shm and -wal if missing)."""
-    return sqlite3.connect("file:%s?mode=ro" % quote(str(path)), uri=True, timeout=timeout)
+    only the -shm index, as every reader does.
+
+    A WAL database without its -wal file (its tool closed it cleanly, as agy does) has
+    everything in the database file. mode=ro cannot open it in older SQLite builds, macOS's
+    own 3.51 among them ("unable to open database file"); later builds create empty -wal
+    and -shm files in the tool's directory. It is read as immutable instead: no WAL, no
+    locks, no files made. A tool that starts meanwhile writes to a new WAL, not to the
+    database file, until it checkpoints."""
+    uri = "file:%s?mode=ro" % quote(str(path))
+    if not os.path.exists(str(path) + "-wal") and sqlite_wal_mode(path):
+        uri += "&immutable=1"
+    return sqlite3.connect(uri, uri=True, timeout=timeout)
+
+
+def sqlite_wal_mode(path):
+    """Whether a database file is in WAL mode: header bytes 18 and 19 (the write and read
+    format versions) are 2. False if it cannot be read: connecting then says why."""
+    try:
+        with open(path, "rb") as f:
+            return f.read(20)[18:20] == b"\x02\x02"
+    except OSError:
+        return False
 
 
 def codex_item_step(index, item_type, item_json, created_ms, started_ms, completed_ms):
