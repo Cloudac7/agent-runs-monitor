@@ -20,6 +20,7 @@
 - 登记失败（磁盘、权限、jq 出错）只向 stderr 打一行 `agent-runs: registry ...` 警告，不影响 agent 运行和退出码。这是本工具唯一的容错要求。
 - `--dry-run` 不登记。
 - 取值的选项缺了值（如命令行以 `-m` 结尾）时报 `<脚本>: <选项> 缺少取值`，退出码 2（此前会卡在参数循环里）。
+- `-f` 的提示文件（或标准输入）读不了时报 `<脚本>: 读不了提示文件 …`，退出码 2，不登记也不启动：简报里常写着范围与约束，不能只带着命令行上的片段开跑。
 
 ## 1. 登记目录
 
@@ -72,7 +73,7 @@ _registry/
 }
 ```
 
-`agent-run` 的记录另有几项（由包装脚本经 `REGISTRY_EXTRA` 并入，`failure` 在结束时写入）：`"parser"`（`claude | opencode | text`，CLI 据此解析 events.jsonl）与 `"resumable"`（runner 声明了 `resume` 时为 true，CLI 据此给出 `resume_cmd`），以及解析出错误时的 `"failure"`（如 opencode 的 error 事件；列表的尾读可能看不到它，运行目录也可能被复用，所以记进登记，已结束的 run 据此判 failed）；`mode` 为所用的 `--mode` 取值（未声明 modes 时为 `"default"`）。没有 `parser` 的记录按 `kind` 选解析器；未知 `kind`（早先版本的自定义 runner）按兼容的结构化读法：`{"type":"step","kind":…,"text":…,"status":…}` 行照旧成为步骤，其余行按文本。
+`agent-run` 的记录另有几项（由包装脚本经 `REGISTRY_EXTRA` 并入，`failure` 在结束时写入）：`"parser"`（`claude | opencode | text`，CLI 据此解析 events.jsonl）与 `"resumable"`（runner 声明了 `resume` 时为 true，CLI 据此给出 `resume_cmd`），以及解析出错误时的 `"failure"`（如 opencode 的 error 事件；列表的尾读可能看不到它，运行目录也可能被复用，所以记进登记，已结束的 run 据此判 failed）；`mode` 为所用的 `--mode` 取值（未声明 modes 时为 `"default"`）。没有 `parser` 的记录，`kind` 为 codex/agy/claude 的按各自的解析器；其他 `kind`（早先版本的自定义 runner，名字也可能就叫 opencode）按兼容的结构化读法：`{"type":"step","kind":…,"text":…,"status":…}` 行照旧成为步骤，其余行按文本。
 
 状态写入时机：
 - 启动：在 prompt.md 写好、命令即将执行时写 `state=running`（此时 child_pid 可为 null），子进程起来后立即回填 `child_pid`。
@@ -121,7 +122,7 @@ hook 永远退出 0；Claude / Codex hook 不向 stdout 输出，`agy-*` hook �
 
 ### 1.4 `agent-run` 与 `runners.json`
 
-`agent-run RUNNER [选项] [PROMPT...]` 按声明调起任意非交互 CLI；`agent-run --list` 列出声明及是否已安装。选项与其他包装脚本一致（`-C`、`-m`、`-e`、`--mode`、`-r ID|last`、`-o`、`-T`、`-f`、`--no-preamble`、`--dry-run`），另有 `-a ARG`（原样追加给该 CLI，可重复）。runner 没有声明的选项直接拒绝（退出码 2），不登记。产物、stderr 启动行（`agent-run: runner=… model=… mode=… workdir=… run_dir=…`）与 stdout 结束输出（`== agent-run <runner> finished ==`、`exit:`、`run_dir:`、`session:`（可续接时附续接命令）、`final.md` 全文；没有最终答复时先列解析出的错误（如 opencode 的 error 事件，它不写 stderr），再列 stderr.log 末尾）同其他包装脚本。
+`agent-run RUNNER [选项] [PROMPT...]` 按声明调起任意非交互 CLI；`agent-run --list` 列出声明及是否已安装。选项与其他包装脚本一致（`-C`、`-m`、`-e`、`--mode`、`-r ID|last`、`-o`、`-T`、`-f`、`--no-preamble`、`--dry-run`），另有 `-a ARG`（原样追加给该 CLI，可重复）。runner 没有声明的选项直接拒绝（退出码 2），不登记。`--list` 判断是否已安装时与启动前一样带着声明的 `env` 查找；写坏的单条声明只显示为未安装，文件本身不是对象时退出码 2。产物、stderr 启动行（`agent-run: runner=… model=… mode=… workdir=… run_dir=…`）与 stdout 结束输出（`== agent-run <runner> finished ==`、`exit:`、`run_dir:`、`session:`（可续接时附续接命令）、`final.md` 全文；没有最终答复时先列解析出的错误（如 opencode 的 error 事件，它不写 stderr），再列 stderr.log 末尾）同其他包装脚本。
 
 声明来自两处，同名时整条以后者为准：脚本旁的 `runners.json`（内置），`$AGENT_RUNS_RUNNERS` 或 `~/.config/agent-runs/runners.json`（用户）。runner 名只能含字母、数字、`-`、`_`，且不能是 `codex`、`agy`、`claude`（它们有专用脚本）。
 
@@ -144,7 +145,7 @@ hook 永远退出 0；Claude / Codex hook 不向 stdout 输出，`agy-*` hook �
 }
 ```
 
-命令行按 `command` + `model` + `effort` + 所选 mode + `resume`/`resume_last` + `-a` 的参数 + `prompt` 拼出。启动前在 `-C` 目录、带着声明的 `env` 查找 `command[0]`（`env` 可改 `PATH`，命令也可以是 `./tool`），找不到时退出码 127。`--dry-run` 与续接提示里的路径、会话 id 按 shell 转义。结束后包装脚本调用 `agent-runs digest <parser> events.jsonl` 取会话 id、最终答复（写入 final.md）、结果状态和错误，与列表用同一套解析。
+命令行按 `command` + `model` + `effort` + 所选 mode + `resume`/`resume_last` + `-a` 的参数 + `prompt` 拼出。启动前在 `-C` 目录、带着声明的 `env` 查找 `command[0]`（`env` 可改 `PATH`，命令也可以是 `./tool`），找不到时退出码 127。`--dry-run` 与续接提示里的路径、会话 id 按 shell 转义；提示从标准输入给时，`--dry-run` 在命令后显示 `< prompt.md` 的重定向。结束后包装脚本调用 `agent-runs digest <parser> events.jsonl` 取会话 id、最终答复（写入 final.md）、结果状态和错误，与列表用同一套解析。
 
 内置的 opencode 用 `--standalone`：私有服务进程是包装脚本的后代，停止时随之结束（默认的后台服务不是）。非交互运行时 opencode 会自动拒绝需要询问的权限：`default` 按用户配置，`auto` 批准未明确拒绝的权限，`plan` 用只读的 plan agent。
 
@@ -290,7 +291,7 @@ agent-runs hook codex-session-start    # Codex SessionStart（读 stdin，stdout
 **OpenCode `events.jsonl`**（`opencode run --format json`，parser `opencode`）
 - 每行一个完成的 part，都带 `sessionID`（→ external session）与毫秒 `timestamp`。
 - 步骤的 `at` 取 part 自带的开始时间（`time.start`），没有时取事件的 `timestamp`。
-- `tool_use`：`part.tool` 为 `bash`/`shell` → command（text 取 `state.input.command`），其他 → tool（text = 工具名 + 路径类或第一个字符串参数）。`state.status`：`completed` → ok（`state.metadata.metadata.exit` 非 0 → error，detail "退出码 N"）；`error` → error，detail 取 `state.error`；`pending`/`running` → running。耗时取 `state.time.end - start`。
+- `tool_use`：`part.tool` 为 `bash`/`shell` → command（text 取 `state.input.command`），其他 → tool（text = 工具名 + 路径类或第一个字符串参数）。`state.status`：`completed` → ok（`state.metadata.metadata.exit` 非 0 → error，detail "退出码 N"）；`error` → error，detail 取 `state.error`；`pending`/`running` → running。耗时取 `state.time.end - start`。同一调用的多次更新按 `partID` 合并（`id` 是调用 id，有的模型每条消息都从 `functions.bash:0` 编号，跨消息会重复）；没有 `partID` 时用消息 id 加调用 id。
 - `text` → message（同时累积为最终答复：最后一次工具调用之后的文本；工具调用会清掉此前的文本，之后没有文本则没有最终答复）；`reasoning` → reasoning；耗时取 `part.time`。
 - `step_finish` → 累加 tokens（`tokens.input`、`output`、`cache.read`→cached、`reasoning`），`reason` 记为结果状态，结束时不是 `stop` 判 failed。
 - `error`（如模型不可用）→ error 步骤，并使已结束的 run 判 failed（原因为错误消息）。

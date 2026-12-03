@@ -48,6 +48,8 @@ with Path(os.environ.get("STUB_EVENTS", fixture)).open() as events:
         if index == 0 and "STUB_GATE" in os.environ:
             gate = Path(os.environ["STUB_GATE"])
             while not gate.exists():
+                if not gate.parent.exists():  # the test is over and its directory removed
+                    sys.exit(1)
                 time.sleep(0.01)
 if kind == "codex" and "STUB_NO_FINAL" not in os.environ:
     Path(sys.argv[sys.argv.index("-o") + 1]).write_bytes(b"Sample result.")

@@ -82,9 +82,12 @@ WORKDIR="$(cd "$WORKDIR" && pwd)"
 
 PROMPT="${PROMPT_ARGS[*]}"
 if [ -n "$PROMPT_FILE" ]; then
-  if [ "$PROMPT_FILE" = "-" ]; then FILE_TEXT="$(cat)"; else
+  # 读不了（无权限等）就停下：简报里常写着范围与约束，缺了它不能开跑
+  if [ "$PROMPT_FILE" = "-" ]; then
+    FILE_TEXT="$(cat)" || { echo "agy-run: 读不了标准输入里的提示" >&2; exit 2; }
+  else
     [ -f "$PROMPT_FILE" ] || { echo "agy-run: 找不到提示文件 $PROMPT_FILE" >&2; exit 2; }
-    FILE_TEXT="$(cat "$PROMPT_FILE")"
+    FILE_TEXT="$(cat "$PROMPT_FILE")" || { echo "agy-run: 读不了提示文件 ${PROMPT_FILE}" >&2; exit 2; }
   fi
   if [ -n "$PROMPT" ]; then PROMPT="$PROMPT
 

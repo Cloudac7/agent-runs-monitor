@@ -373,6 +373,25 @@ class AgentRunTests(RunCase):
         self.assertIn("bad\t未安装\t", listed.stdout.splitlines())
         broken = self.runners(["not", "an", "object"])
         self.assertEqual(self.agent_run("--list", env=broken).returncode, 2)
+        # An entry that is not an object at all affects only itself.
+        listed = self.agent_run("--list", env=self.runners({"toolx": False}))
+        self.assertEqual(listed.returncode, 0, listed.stderr)
+        self.assertEqual(listed.stdout.splitlines(), ["opencode\t已安装\tOpenCode（opencode run）", "toolx\t未安装\t"])
+
+    def test_unreadable_prompt_file_starts_nothing(self):
+        brief = self.base / "brief.md"
+        brief.write_text("Only touch docs/.\n")
+        brief.chmod(0)
+        self.addCleanup(brief.chmod, 0o644)
+        for wrapper in ("agent-run", "codex-run", "agy-run", "claude-run"):
+            with self.subTest(wrapper=wrapper):
+                args = ["opencode"] if wrapper == "agent-run" else []
+                argv = self.base / "argv.json"
+                result = self.invoke([wrapper, *args, "Task", "-f", str(brief)], env=dict(STUB_ARGV=str(argv)))
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertIn("%s: 读不了提示文件 %s" % (wrapper, brief), result.stderr)
+                self.assertFalse(argv.exists())
+        self.assertFalse((self.registry / "runs").exists())
 
     def test_command_found_where_and_how_it_runs(self):
         # Through PATH from the declared env, and relative to -C.
@@ -391,6 +410,13 @@ class AgentRunTests(RunCase):
                                         env=dict(env, STUB_EVENTS=str(output)))
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertTrue(result.stdout.endswith("--- final.md ---\nDone.\n"), result.stdout)
+        # --list looks with the same env: a PATH of the declaration's own counts, one that leaves
+        # the tool out does too.
+        env = self.runners({"p": {"command": ["toolp"], "env": {"PATH": "%s:/usr/bin:/bin" % private}},
+                            "hidden": {"command": ["opencode"], "env": {"PATH": "/usr/bin:/bin"}}})
+        listed = self.agent_run("--list", env=env).stdout.splitlines()
+        self.assertIn("p\t已安装\t", listed)
+        self.assertIn("hidden\t未安装\t", listed)
 
     def test_wrappers_refuse_an_option_without_its_value(self):
         for wrapper in ("codex-run", "agy-run", "claude-run"):
@@ -413,6 +439,10 @@ class AgentRunTests(RunCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(json.loads(files["argv"].read_text()), ["--quiet"])
         self.assertEqual((files["stdin"].read_text(), files["env"].read_text()), ("Sample task.\n", "on"))
+        # The preview shows where the prompt comes from.
+        dry = self.agent_run("toolx", "-o", str(self.base / "dry"), "--dry-run", "Sample task.", env=env)
+        self.assertEqual(dry.stdout, "cd %s &&\nenv RUNNER_SAMPLE=on toolx --quiet < %s\n"
+                         % (str(self.work).replace(" ", "\\ "), self.base / "dry/prompt.md"))
         self.assertEqual(result.stdout, "== agent-run toolx finished ==\nexit:    0\nrun_dir: %s\nsession: unknown\n"
                          "--- final.md ---\nWorking...\nAll done.\n" % out)
         record = self.record("toolx")
