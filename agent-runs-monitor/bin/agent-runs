@@ -1557,16 +1557,20 @@ def open_sqlite_ro(path, timeout=1.0):
     into its database and removes the WAL. mode=ro reads the WAL as well, and touches
     only the -shm index, as every reader does.
 
-    A WAL database without its -wal file (its tool closed it cleanly, as agy does) has
-    everything in the database file. mode=ro cannot open it in older SQLite builds, macOS's
-    own 3.51 among them ("unable to open database file"); later builds create empty -wal
-    and -shm files in the tool's directory. It is read as immutable instead: no WAL, no
-    locks, no files made. A tool that starts meanwhile writes to a new WAL, not to the
-    database file, until it checkpoints."""
-    uri = "file:%s?mode=ro" % quote(str(path))
-    if not os.path.exists(str(path) + "-wal") and sqlite_wal_mode(path):
-        uri += "&immutable=1"
-    return sqlite3.connect(uri, uri=True, timeout=timeout)
+    A WAL database without its -wal file (its tool closed it cleanly, as agy does):
+    mode=ro cannot open it in older SQLite builds, macOS's own 3.51 among them ("unable
+    to open database file"), as they cannot make the -wal file themselves; later builds
+    make an empty one. Make it for them, empty, as those builds do: reads then take the
+    usual locks, so a tool starting or checkpointing meanwhile is safe. Nothing in the
+    database changes. The paths are the symlink-resolved ones SQLite uses."""
+    path = os.path.realpath(str(path))
+    if sqlite_wal_mode(path):
+        try:
+            os.close(os.open(path + "-wal", os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+                             os.stat(path).st_mode & 0o666))
+        except OSError:  # already there, or the directory is read-only: connecting says
+            pass
+    return sqlite3.connect("file:%s?mode=ro" % quote(path), uri=True, timeout=timeout)
 
 
 def sqlite_wal_mode(path):
