@@ -3,7 +3,7 @@
 在 Herdr 右侧面板里查看 Claude Code、Gemini（`agy`）、Codex CLI 三类会话派出的内置子代理与外部 agent（`codex-run`、`agy-run`、`claude-run`）的实时工作情况。
 
 - 规格与验收：`docs/SPEC.md`
-- CLI：`bin/agent-runs ls|show|hook`（Python 3.9+，只用标准库）
+- CLI：`bin/agent-runs ls|show|stop|hook`（Python 3.9+，只用标准库）
 - 包装脚本：`scripts/codex-run`、`scripts/agy-run`、`scripts/claude-run`、`scripts/agent-run-registry.sh`（支持 `-T 标题`，运行登记在 `~/.cache/agent-runs/_registry/`）
 - Herdr mod：`herdr/agent-runs/`
 - 设计稿与审查记录：`design/`
@@ -15,7 +15,9 @@
 ./install.sh --uninstall # 恢复安装前的包装脚本，去掉软链和三端 hook
 ```
 
-安装用软链改名替换包装脚本，正在运行的 `codex-run` / `agy-run` / `claude-run` 不受影响。三端 hook 对新开的会话生效：`SessionStart` 把会话对应到 Herdr 终端，子代理相关 hook 让面板立即刷新（注：Codex 首次启用新增 hook 时会提示一次信任确认）。已在运行的 Claude 会话仍会从 `~/.claude/sessions` 自动发现。
+安装用软链改名替换包装脚本，正在运行的 `codex-run` / `agy-run` / `claude-run` 不受影响。三端 hook 对新开的会话生效：`SessionStart` 把会话对应到 Herdr 终端，子代理相关 hook 让面板立即刷新。已在运行的 Claude 会话仍会从 `~/.claude/sessions` 自动发现。
+
+> **Codex CLI Hook 信任提示**：Codex CLI 首次加载 `~/.codex/hooks.json` 里的新增 hook 时会弹出一次信任/同意确认，**必须同意该 hook 后**，`SessionStart` 才会把 Codex 会话登记并绑定到对应的 Herdr 终端。未同意前（或安装前已开启的 Codex 会话），其派出的子代理仍可通过 `~/.codex/state_5.sqlite` 正确归属到该会话，但该会话不会绑定终端（无法在面板的“本会话”视图自动绑定，也无法点击“跳转终端”）；同意后重开或恢复会话即恢复正常。
 
 ## 测试
 

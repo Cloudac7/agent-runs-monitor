@@ -92,7 +92,7 @@ _registry/
 由三端各自的 `SessionStart` hook 写入：
 - **Claude Code**（`~/.claude/settings.json`）：`agent-runs hook session-start`（stdin 含 `session_id`、`transcript_path`、`cwd`、`source`；stdout 为空）。另读 `~/.claude/sessions/<pid>.json` 补上 hook 装好前就在运行的会话。
 - **Gemini（`agy`）**（`~/.gemini/config/hooks.json`）：`agent-runs hook agy-session-start`（stdin 为 camelCase JSON：`conversationId`、`cwd`、`workspacePaths`、`transcriptPath`；stdout 必须输出 `{}`）。另登记 `PostToolUse`（`matcher: "invoke_subagent|swarm"`）调用 `agent-runs hook agy-ping`（触碰 `agy.ping` 并输出 `{}`）。
-- **Codex CLI**（`~/.codex/hooks.json`）：`agent-runs hook codex-session-start`（stdin 含 `session_id`/`thread_id`、`cwd`、`transcript_path`、`source`，缺省读 `$CODEX_THREAD_ID`；stdout 为空）。另登记 `SubagentStop` 调用 `agent-runs hook ping`。
+- **Codex CLI**（`~/.codex/hooks.json`）：`agent-runs hook codex-session-start`（stdin 含 `session_id`/`thread_id`、`cwd`、`transcript_path`、`source`，缺省读 `$CODEX_THREAD_ID`；stdout 为空）。另登记 `SubagentStop` 调用 `agent-runs hook ping`。Codex CLI 首次使用新增 hook 时会提示确认/信任：**只有在用户同意该 hook 后**，`codex-session-start` 才会写入 `sessions/<session_id>.json` 并绑定 `hc_terminal`；未同意前（或安装前已启动的会话）不会有终端绑定（`terminal` 为 `null`，面板的 `本会话` 自动绑定与 `跳转终端` 不可用），不过其派出的内置子代理仍可通过 `state_5.sqlite` 正确归属到对应 Codex 会话。
 
 `agy` / `codex` 的 hook 会沿父进程链向上查找长驻宿主进程（`agy` / `codex`）记入 `pid` / `lstart`（找不着时退回父进程 pid）。
 
@@ -246,7 +246,7 @@ agent-runs hook codex-session-start    # Codex SessionStart（读 stdin，stdout
 
 **Codex 内置子代理**（`$CODEX_HOME`，缺省 `~/.codex`）
 - 发现：以只读查询模式（`PRAGMA query_only = ON`）读取 `state_5.sqlite`（`thread_spawn_edges` + `threads`）与 `thread_history_1.sqlite`（`thread_turns` + `thread_items`）。过滤掉父线程或自身 `originator == "Codex Desktop"` 的记录；交互式终端 Codex（`codex_cli_rs`）与 `codex-run`（`codex_exec`）派出的子代理都会列出。
-- 归属：沿 `thread_spawn_edges` 向上追溯，若命中已登记的外部 `codex-run`（按 `external_session` 匹配）则沿用该外部 run 的 `session`、`terminal` 与存活状态；若命中 `_registry/sessions/` 中的 Codex 会话则沿用该会话的终端与进程查活；否则视为未登记会话。
+- 归属：沿 `thread_spawn_edges` 向上追溯，若命中已登记的外部 `codex-run`（按 `external_session` 匹配）则沿用该外部 run 的 `session`、`terminal` 与存活状态；若命中 `_registry/sessions/` 中的 Codex 会话则沿用该会话的终端与进程查活；否则视为未登记会话（交互式终端 Codex 的会话与终端绑定依赖 `~/.codex/hooks.json` 中的 `SessionStart` hook，需在 Codex 首次提示时同意信任后才生效，未同意前子代理仍会归属到该会话但 `terminal` 为 `null`）。
 - 状态：按 `thread_turns` 最新一条的 `status` 判定：`completed`→`done`、`failed`→`failed`、`interrupted`→`killed`（原因“已中断”）、`inProgress` 或无 turn→若所属父会话已结束判 `orphaned`，否则按 `last_event_at` 套用 `running`/`quiet`/`stalled`（未登记且超 `stall_after` 判 `orphaned`）。
 - 步骤与详情：`ls` 只查步数与最后一条 `thread_items`；`show` 取最近 N 条 `thread_items`（`commandExecution`、`agentMessage`、`reasoning`、`mcpToolCall`、`webSearch`、`fileChange`、`imageView`、`userMessage`、`subAgentActivity`、`collabAgentToolCall` 等），`final_preview` 取 `final_agent_item_id` 或最后一条 `agentMessage`；若 `rollout_path` 存在，尾读 `token_count` 汇总 tokens，必要时首读非加密 `agent_message` 补简报。
 
