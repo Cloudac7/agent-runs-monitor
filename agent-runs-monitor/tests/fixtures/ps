@@ -4,6 +4,8 @@ import os
 from pathlib import Path
 import sys
 
+if "-p" not in sys.argv:  # a whole-table listing (process tree): the real ps
+    os.execv("/bin/ps", ["ps", *sys.argv[1:]])
 columns = sys.argv[sys.argv.index("-o") + 1]
 pids = sys.argv[sys.argv.index("-p") + 1]
 if "TEST_PS_LOG" in os.environ:

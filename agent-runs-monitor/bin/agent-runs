@@ -1987,6 +1987,22 @@ def wait_pid_exit(pid, timeout_s, record_path=None):
         time.sleep(0.05)
 
 
+def process_tree(root):
+    """root and every process below it, from one ps snapshot, root first."""
+    ps = subprocess.run(["ps", "-axo", "pid=,ppid="], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                        text=True, env=dict(os.environ, LC_ALL="C"))
+    children = {}
+    for line in ps.stdout.splitlines():
+        pid, ppid = map(int, line.split())
+        children.setdefault(ppid, []).append(pid)
+    tree, todo = [], [root]
+    while todo:
+        pid = todo.pop()
+        tree.append(pid)
+        todo.extend(children.get(pid, ()))
+    return tree
+
+
 def stop_run(ident, force=False, timeout_s=5):
     if not ident or Path(ident).name != ident or ident in (".", ".."):
         return 3, dict(id=ident, stopped=False, state=None, signal=None, message="找不到 " + ident)
@@ -2023,19 +2039,14 @@ def stop_run(ident, force=False, timeout_s=5):
                            message="已发送 SIGTERM，进程仍在退出中")
     # Re-verify PID lstart before SIGKILL so a recycled PID is never touched.
     if alive(processes([pid]), pid, lstart):
-        latest = read_json(path)
-        child = latest.get("child_pid")
-        pgid = latest.get("pgid")
-        if child is not None and pgid is not None:
+        # A KILL to the wrapper reaches none of its children: the agent, the
+        # agent's own processes and the wrapper's timestamp helper would all
+        # outlive it. The wrapper goes first, so it starts nothing more.
+        for target in process_tree(pid):
             try:
-                if os.getpgid(child) == pgid:
-                    os.kill(child, signal.SIGKILL)
+                os.kill(target, signal.SIGKILL)
             except ProcessLookupError:
                 pass
-        try:
-            os.kill(pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
         wait_pid_exit(pid, 0.5)
     latest = read_json(path)
     if latest["state"] == "running":

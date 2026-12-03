@@ -1252,6 +1252,62 @@ class MultiHostTests(RunCase):
             self.assertEqual(miss.returncode, 3)
             self.assertFalse(json.loads(miss.stdout)["stopped"])
 
+    def start_held_codex_run(self, **env):
+        gate = self.base / "hold-gate"
+        proc = subprocess.Popen([str(self.tools / "codex-run"), "-C", str(self.work), "Hold run"],
+                                cwd=self.work, env=dict(self.env, STUB_GATE=str(gate), **env),
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.addCleanup(lambda: proc.poll() is None and (proc.kill(), proc.wait(timeout=5)))
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            for path in (self.registry / "runs").glob("codex-*.json"):
+                record = json.loads(path.read_text())
+                if record.get("child_pid"):
+                    return proc, record
+            time.sleep(0.02)
+        self.fail("codex-run did not register child_pid")
+
+    def children_of(self, pid):
+        ps = subprocess.run(["/bin/ps", "-axo", "pid=,ppid=,command="], capture_output=True, text=True)
+        rows = (line.split(None, 2) for line in ps.stdout.splitlines())
+        return {int(row[0]): row[2] for row in rows if int(row[1]) == pid}
+
+    def assertGone(self, *pids):
+        deadline = time.monotonic() + 3.0
+        for pid in pids:
+            while True:
+                try:
+                    os.kill(pid, 0)
+                except ProcessLookupError:
+                    break
+                self.assertLess(time.monotonic(), deadline, "process %d still running" % pid)
+                time.sleep(0.02)
+
+    def test_force_stop_kills_the_whole_tree(self):
+        grandchild_file = self.base / "grandchild.pid"
+        proc, record = self.start_held_codex_run(STUB_IGNORE_TERM="1", STUB_GRANDCHILD=str(grandchild_file))
+        while not grandchild_file.exists():
+            time.sleep(0.02)
+        grandchild = int(grandchild_file.read_text())
+        self.addCleanup(lambda: subprocess.run(["kill", "-9", str(grandchild)], stderr=subprocess.DEVNULL))
+        stamper = [pid for pid, command in self.children_of(proc.pid).items() if "perl" in command]
+        self.assertEqual(len(stamper), 1)
+
+        result = self.cli("stop", record["run_id"], "--force", "--timeout", "0", "--json")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)["state"], "killed")
+        self.assertEqual(proc.wait(timeout=5), -signal.SIGKILL)
+        self.assertGone(record["child_pid"], grandchild, stamper[0])
+
+    def test_timestamp_helper_stops_when_the_wrapper_is_killed(self):
+        proc, record = self.start_held_codex_run()
+        self.addCleanup(lambda: subprocess.run(["kill", "-9", str(record["child_pid"])], stderr=subprocess.DEVNULL))
+        stamper = [pid for pid, command in self.children_of(proc.pid).items() if "perl" in command]
+        self.assertEqual(len(stamper), 1)
+        proc.send_signal(signal.SIGKILL)
+        self.assertEqual(proc.wait(timeout=5), -signal.SIGKILL)
+        self.assertGone(stamper[0])
+
     def test_session_switching_active_resolution_and_external_hook_guard(self):
         # 1. Same process (pid, lstart, hc_terminal) switches from s1 (with a run) to empty s2.
         self.session("s1", terminal="t1", started_at=self.now - 10000, updated_at=self.now - 5000)

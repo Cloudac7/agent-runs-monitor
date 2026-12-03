@@ -19,6 +19,12 @@ if "STUB_SIGNAL_LOG" in os.environ:
     for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
         if signal.getsignal(sig) != signal.SIG_IGN:
             signal.signal(sig, received)
+if "STUB_IGNORE_TERM" in os.environ:
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+if "STUB_GRANDCHILD" in os.environ:  # a process of the agent's own, e.g. a shell command it runs
+    import subprocess
+    grandchild = subprocess.Popen(["sleep", "60"])
+    Path(os.environ["STUB_GRANDCHILD"]).write_text(str(grandchild.pid))
 print("Sample diagnostic.", file=sys.stderr)
 with Path(os.environ.get("STUB_EVENTS", fixture)).open() as events:
     for index, line in enumerate(events):
