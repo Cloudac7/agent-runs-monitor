@@ -82,6 +82,15 @@ function hms(ms) {
 }
 const kilo = (n) => (n >= 1000000 ? `${(n / 1000000).toFixed(1)}M` : n >= 1000 ? `${Math.round(n / 1000)}k` : String(n));
 const shortSid = (sid) => (sid ? String(sid).slice(0, 8) : "");
+// 时刻：今天 18:16；其他日子 12/02 18:16。
+function hm(ms) {
+  const d = new Date(ms);
+  const t = `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  return d.toDateString() === new Date().toDateString() ? t : `${pad(d.getMonth() + 1)}/${pad(d.getDate())} ${t}`;
+}
+// 会话怎样接续到下一段：/clear 换成新会话；/branch（记录里是 fork）从此处分出新会话，原会话仍可回去。
+const VIA = { clear: "/clear", fork: "/branch" };
+const viaCmd = (via) => VIA[via] ?? `/${via ?? "?"}`;
 const base = (p) => String(p ?? "").replace(/\/+$/, "").split("/").pop();
 const lines = (s) => String(s ?? "").replace(/\s+$/, "").split("\n");
 
@@ -162,6 +171,7 @@ export default class AgentRuns extends View {
     this.detailFor = null;
     this.detailError = null;
     this.showOld = false;
+    this.openSegments = new Set(); // 「本会话」里展开了已结束项的更早各段（会话 id）
     this.copied = null; // 刚复制的按钮 id，显示"已复制 ✓"
     this.prev = null; // id -> state，判断通知用
     this.busy = false;
@@ -461,6 +471,18 @@ export default class AgentRuns extends View {
     return best;
   }
 
+  // 会话经 /clear、/branch 而来的更早各段，由近到远：{ sid, via, until, next }。
+  // until 是下一段开始的时刻，只有此前启动的运行算这段的；next 是接续它的会话。
+  chainOf(sid) {
+    const out = [];
+    let next = sid;
+    for (const l of this.sessionMap().get(sid)?.lineage ?? []) {
+      out.push({ sid: l.session_id, via: l.via, until: l.until, next });
+      next = l.session_id;
+    }
+    return out;
+  }
+
   boundSession() {
     if (this.pinnedSession) {
       return { sid: this.pinnedSession, session: this.sessionMap().get(this.pinnedSession) ?? null, pinned: true };
@@ -475,6 +497,11 @@ export default class AgentRuns extends View {
     if (this.mode === "pin") return { ok: true, tip: `跳转到终端 ${terminal}` };
     if (session) {
       if (session.active && session.hc_terminal === terminal) return { ok: true, tip: `跳转到活跃会话所在终端 (${terminal})` };
+      // 同一条会话链：这个会话已 /clear 或 /branch 成该终端现在的会话。
+      const now = this.activeSessionOn(terminal);
+      if (now?.lineage?.some((l) => l.session_id === sid)) {
+        return { ok: true, tip: `跳转到终端 ${terminal}（已接续为会话 ${shortSid(now.session_id)}）` };
+      }
       if (session.alive) return { ok: false, tip: "该终端已切换到其他会话，无法跳转" };
       return { ok: false, tip: "该会话已结束，无法跳转" };
     }
@@ -491,7 +518,10 @@ export default class AgentRuns extends View {
     const runs = this.data?.runs ?? [];
     if (this.scope === "all") return runs;
     const bound = this.boundSession();
-    if (bound.sid) return runs.filter((r) => r.session === bound.sid);
+    if (bound.sid) {
+      const chain = this.chainOf(bound.sid);
+      return runs.filter((r) => r.session === bound.sid || chain.some((g) => g.sid === r.session && r.started_at < g.until));
+    }
     return this.term ? runs.filter((r) => !r.session && r.terminal === this.term) : [];
   }
 
@@ -544,8 +574,10 @@ export default class AgentRuns extends View {
       .child(label);
     const bound = this.scope === "session" ? this.boundSession() : null;
     const badgeText = bound ? (bound.sid ? shortSid(bound.sid) : this.term) : null;
+    const earlier = bound?.sid ? this.chainOf(bound.sid).length : 0;
     const badgeTip = bound?.session
-      ? [kindOf(bound.session.host).label, bound.session.project, bound.session.hc_terminal, `会话 ${shortSid(bound.sid)}`].filter(Boolean).join(" · ")
+      ? [kindOf(bound.session.host).label, bound.session.project, bound.session.hc_terminal, `会话 ${shortSid(bound.sid)}`,
+        earlier ? `含 /clear、/branch 前的 ${earlier} 段` : null].filter(Boolean).join(" · ")
       : (bound?.sid ? `会话 ${shortSid(bound.sid)}` : this.term ? `终端 ${this.term}` : null);
     const runs = this.scoped();
     const buckets = BUCKETS.map((b) => [b, runs.filter((r) => b.has(r.state)).length]).filter(([b, n]) => n > 0 || this.filter === b.key);
@@ -646,7 +678,13 @@ export default class AgentRuns extends View {
         : this.hint(t, "还没有聚焦的终端", "点一下运行 Agent 的终端，这里就会绑定并显示该会话派出的 Agent。", go);
     }
     const bucket = BUCKETS.find((b) => b.key === this.filter);
-    const picked = bucket ? runs.filter((r) => bucket.has(r.state)) : runs;
+    const filtered = bucket ? runs.filter((r) => bucket.has(r.state)) : runs;
+    // 「本会话」：当前会话照旧；它经 /clear、/branch 而来的更早各段另列在后面。
+    const bound = this.scope === "session" ? this.boundSession() : null;
+    const chain = bound?.sid ? this.chainOf(bound.sid) : [];
+    const segSids = new Set(chain.map((g) => g.sid));
+    const picked = filtered.filter((r) => !segSids.has(r.session));
+    const older = filtered.filter((r) => segSids.has(r.session));
     const pinRank = (r) => (this.isPinned(r.id) ? 0 : 1);
     const live = picked.filter((r) => LIVE.has(r.state))
       .sort((a, b) => pinRank(a) - pinRank(b) || URGENCY[a.state] - URGENCY[b.state] || a.started_at - b.started_at);
@@ -680,6 +718,11 @@ export default class AgentRuns extends View {
       return 0;
     });
     const rows = [];
+    if (bound?.sid && chain.length && !groups.some((g) => g.sid === bound.sid)) {
+      // 当前会话自己还没有运行，更早各段有：先给出当前会话，免得旧运行看着像它的。
+      rows.push(this.groupHeader(t, { key: bound.sid, session: bound.session, sid: bound.sid, terminal: bound.session?.hc_terminal ?? null, runs: [], pinned: false }));
+      if (!bucket) rows.push(div().px(12).pl(28).py(4).text_size(12).text_color(t.dim).child(`${viaCmd(chain[0].via)} 后暂无新运行`));
+    }
     for (const g of groups) {
       rows.push(this.groupHeader(t, g));
       g.runs.forEach((r, i) => {
@@ -687,11 +730,26 @@ export default class AgentRuns extends View {
         rows.push(this.row(t, r));
       });
     }
+    const segRows = [];
+    for (const seg of chain) {
+      const mine = older.filter((r) => r.session === seg.sid);
+      if (!mine.length) continue;
+      // 收起时仍列出：还在跑的、到 /clear 或 /branch 时还在跑而之后才结束的（成败都要看到）、置顶的。
+      const sticky = (r) => LIVE.has(r.state) || endAt(r) > seg.until || this.isPinned(r.id);
+      const open = this.openSegments.has(seg.sid) || Boolean(bucket);
+      const folded = mine.filter((r) => !sticky(r));
+      const shown = (open ? mine : mine.filter(sticky)).sort((a, b) =>
+        (LIVE.has(b.state) - LIVE.has(a.state)) || (LIVE.has(a.state) ? URGENCY[a.state] - URGENCY[b.state] || a.started_at - b.started_at : endAt(b) - endAt(a)));
+      segRows.push(this.segmentHeader(t, seg, folded, open, !bucket));
+      for (const r of shown) segRows.push(this.row(t, r));
+    }
+
     if (hiddenOld > 0 || (this.showOld && !bucket && regularEnded.length > RECENT_DONE)) {
       rows.push(div().id("ar-more").px(12).py(6).text_size(12).text_color(t.dim).cursor_pointer().hover((s) => s.text_color(t.foreground))
         .on_click((_e, cx) => { this.showOld = !this.showOld; cx.notify(); })
         .child(this.showOld ? "收起更早结束的 ▾" : `更早结束的 ${hiddenOld} 项 ▸`));
     }
+    if (segRows.length) rows.push(div().mx(12).mt(8).h(1).bg(t.border), ...segRows);
     rows.push(h_flex().px(12).pt(6).gap(6).flex_wrap().text_size(11.5).text_color(t.dim)
       .child(this.history ? "显示全部历史" : "显示运行中及最近 24 小时")
       .child(div().id("ar-hist").cursor_pointer().text_color(t.muted).hover((s) => s.text_color(t.accent))
@@ -707,7 +765,36 @@ export default class AgentRuns extends View {
     return v_flex().id("ar-list").flex_1().min_h(0).pb(8).overflow_y_scrollbar().children(rows);
   }
 
+  // 「本会话」里一段更早的会话：怎样接续到下一段、何时；已结束的项可展开。
+  segmentHeader(t, seg, folded, open, toggle) {
+    const at = hm(seg.until);
+    const tip = seg.via === "fork"
+      ? `${at} 从会话 ${shortSid(seg.sid)} /branch 出会话 ${shortSid(seg.next)}；只列分支前启动的运行，之后的在「全部」里`
+      : `会话 ${shortSid(seg.sid)} 在 ${at} ${viaCmd(seg.via)} 后接续为会话 ${shortSid(seg.next)}；只列此前启动的运行`;
+    const failed = folded.filter((r) => r.state === "failed" || r.state === "orphaned").length;
+    return h_flex().id(`ar-seg-${seg.sid}`).px(12).pt(8).pb(3).gap(6).items_center().text_size(11.5).text_color(t.dim)
+      .child(div().id(`ar-seg-l-${seg.sid}`).flex_1().min_w(0).truncate().text_color(t.muted).tooltip(tip)
+        .child(`${viaCmd(seg.via)} 前 · ${at} · ${shortSid(seg.sid)}`))
+      .when(toggle && folded.length > 0, (el) => el.child(div().id(`ar-seg-t-${seg.sid}`).flex_none().px(4).rounded(4).cursor_pointer()
+        .hover((s) => s.bg(t.hover).text_color(t.foreground))
+        .on_click((_e, cx) => {
+          if (this.openSegments.has(seg.sid)) this.openSegments.delete(seg.sid);
+          else this.openSegments.add(seg.sid);
+          cx.notify();
+        })
+        .child(open ? "收起 ▾" : `已结束 ${folded.length} 项${failed ? `（${failed} 项失败）` : ""} ▸`)));
+  }
+
   groupHeader(t, g) {
+    const from = this.scope === "all" ? g.session?.lineage?.[0] : null;
+    const head = this.groupLine(t, g);
+    return from
+      ? v_flex().id(`ar-gw-${g.key}`).child(head)
+        .child(div().px(12).pl(20).pb(2).text_size(11).text_color(t.dim).child(`↳ ${viaCmd(from.via)} 自 ${shortSid(from.session_id)}`))
+      : head;
+  }
+
+  groupLine(t, g) {
     const first = g.runs[0] ?? null;
     const name = g.session?.project || (first?.workdir ? base(first.workdir) : null) || (g.sid ? `会话 ${shortSid(g.sid)}` : "未关联会话");
     const host = g.session?.host ? kindOf(g.session.host).label : null;

@@ -179,27 +179,36 @@ def presence_locked(path):
         os.close(fd)
 
 
-def claude_code_sessions(config, known):
-    """Sessions Claude Code itself lists as running (~/.claude/sessions/<pid>.json),
-    for those the SessionStart hook did not register (started before it was installed)."""
+def claude_code_processes(config):
+    """Running Claude Code processes as Claude Code itself lists them
+    (~/.claude/sessions/<pid>.json), each with the session it is in now: Claude Code
+    rewrites the file at once on /clear and /branch (checked with 2.1.335)."""
     records = []
     for path in (config / "sessions").glob("*.json"):
         try:
             record = read_json(path)
-        except ValueError:  # being rewritten by Claude Code
+            # procStart is UTC in ps's lstart layout; ps reports local time.
+            start = calendar.timegm(time.strptime(record["procStart"], "%a %b %d %H:%M:%S %Y"))
+        except (OSError, ValueError, KeyError, TypeError):  # being rewritten, or gone with its process
             continue
-        if record.get("sessionId") and record["sessionId"] not in known:
+        if record.get("sessionId") and isinstance(record.get("pid"), int):
+            record["lstart"] = time.strftime("%a %b %e %H:%M:%S %Y", time.localtime(start))
             records.append(record)
+    return records
+
+
+def claude_code_sessions(config, known, running):
+    """Sessions of running Claude Code processes the SessionStart hook did not register
+    (started before it was installed)."""
+    records = [r for r in running if r["sessionId"] not in known]
     found = terminals([r["pid"] for r in records])
     sessions = {}
     for r in records:
-        # procStart is UTC in ps's lstart layout; ps reports local time.
-        start = calendar.timegm(time.strptime(r["procStart"], "%a %b %d %H:%M:%S %Y"))
         project = re.sub(r"[^A-Za-z0-9]", "-", r["cwd"])
         sessions[r["sessionId"]] = dict(
             host="claude", session_id=r["sessionId"], hc_terminal=found.get(r["pid"]),
             started_at=r["startedAt"], updated_at=r["startedAt"], cwd=r["cwd"], claude_pid=r["pid"],
-            claude_lstart=time.strftime("%a %b %e %H:%M:%S %Y", time.localtime(start)),
+            claude_lstart=r["lstart"],
             subagents_dir=str(config / "projects" / project / r["sessionId"] / "subagents"))
     return sessions
 
@@ -224,7 +233,15 @@ def write_session(sid, record):
     try:
         fcntl.flock(lock, fcntl.LOCK_EX)
         stamp = now_ms()
-        record["started_at"] = read_json(target)["started_at"] if target.exists() else stamp
+        if target.exists():
+            old = read_json(target)
+            record["started_at"] = old["started_at"]
+            # A compaction or resume rewrites the record; where the session came from stays.
+            for key in ("parent_session", "parent_via"):
+                if key not in record and old.get(key):
+                    record[key] = old[key]
+        else:
+            record["started_at"] = stamp
         record["updated_at"] = stamp
         tmp = tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=directory, delete=False)
         try:
@@ -246,11 +263,37 @@ def session_start():
     sid = data["session_id"]
     transcript = Path(data["transcript_path"])
     pid = int(os.environ.get("CLAUDE_PID") or os.getppid())
+    lstart = processes([pid]).get(pid)
     record = dict(schema=1, host="claude", session_id=sid, transcript_path=str(transcript),
                   subagents_dir=str(transcript.with_suffix("") / "subagents"), cwd=data["cwd"],
-                  source=data["source"], claude_pid=pid, claude_lstart=processes([pid]).get(pid),
+                  source=data["source"], claude_pid=pid, claude_lstart=lstart,
                   hc_terminal=os.environ.get("HC_TERMINAL_ID") or None)
+    if data["source"] in ("clear", "fork"):  # /clear and /branch (fork) continue in this process
+        before = previous_session(sid, pid, lstart)
+        if before:
+            record.update(parent_session=before, parent_via=data["source"])
     write_session(sid, record)
+
+
+def previous_session(sid, pid, lstart):
+    """The session a Claude Code process was in before switching to sid: the newest one
+    registered for it. Every switch (startup, resume, clear, branch, compaction) runs
+    SessionStart, so the newest record of the process is the session it left."""
+    if not lstart:
+        return None
+    best = None
+    for path in (registry_root() / "sessions").glob("*.json"):
+        try:
+            record = read_json(path)
+            if (record["session_id"] == sid or session_host(record) != "claude"
+                    or session_pid(record) != pid or (session_lstart(record) or "").strip() != lstart.strip()):
+                continue
+            rank = (record.get("updated_at") or record["started_at"], record["started_at"])
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            continue
+        if best is None or rank > best[0]:
+            best = (rank, record["session_id"])
+    return best[1] if best else None
 
 
 def agy_session_start():
@@ -2098,7 +2141,10 @@ def inventory(clock, thresholds, cutoff=None, terminal=None, sid=None, wanted=No
         record = read_json(path)
         sessions[record["session_id"]] = record
     config = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")
-    sessions.update(claude_code_sessions(config, sessions))
+    running = claude_code_processes(config)
+    sessions.update(claude_code_sessions(config, sessions, running))
+    # (pid, lstart) -> the session that Claude Code process is in now
+    current = {(r["pid"], r["lstart"]): r["sessionId"] for r in running}
     external, all_external, newest = [], [], {}
     for path in (root / "runs").glob("*.json"):
         record = read_json(path)
@@ -2212,6 +2258,11 @@ def inventory(clock, thresholds, cutoff=None, terminal=None, sid=None, wanted=No
                           else alive(snapshot, session_pid(s), session_lstart(s)))
         for s in sessions.values()
     }
+    def standing(s):
+        # The session its process says it is in now; failing that, the newest record.
+        here = current.get((session_pid(s), (session_lstart(s) or "").strip())) == s["session_id"]
+        return (here, recency(s))
+
     proc_winners = {}
     for s in sessions.values():
         s_id = s["session_id"]
@@ -2219,7 +2270,7 @@ def inventory(clock, thresholds, cutoff=None, terminal=None, sid=None, wanted=No
         if raw_alive[s_id] and pid is not None:
             key = (pid, (session_lstart(s) or "").strip(), s.get("hc_terminal"))
             prev = proc_winners.get(key)
-            if prev is None or recency(s) > recency(prev):
+            if prev is None or standing(s) > standing(prev):
                 proc_winners[key] = s
     proc_winner_ids = {s["session_id"] for s in proc_winners.values()}
     session_alive = {
@@ -2242,13 +2293,27 @@ def inventory(clock, thresholds, cutoff=None, terminal=None, sid=None, wanted=No
         for s in sessions.values()
     }
 
+    def lineage(s):
+        """The sessions s came from by /clear or /branch, nearest first, each with the
+        time its successor started: its runs from then on are not s's history."""
+        chain, seen, cur = [], {s["session_id"]}, s
+        while cur.get("parent_session") and cur["parent_session"] not in seen and len(chain) < 32:
+            seen.add(cur["parent_session"])
+            chain.append(dict(session_id=cur["parent_session"], via=cur.get("parent_via"),
+                              until=cur["started_at"]))
+            cur = sessions.get(cur["parent_session"])
+            if cur is None:
+                break
+        return chain
+
     represented = {r["session"] for r in runs}
     groups = [dict(session_id=s["session_id"], host=session_host(s), hc_terminal=s.get("hc_terminal"),
                    cwd=s["cwd"], project=Path(s["cwd"]).name if s["cwd"] else "",
                    alive=session_alive[s["session_id"]],
                    active=session_active[s["session_id"]],
                    started_at=s["started_at"],
-                   updated_at=s.get("updated_at") or s["started_at"])
+                   updated_at=s.get("updated_at") or s["started_at"],
+                   lineage=lineage(s))
               for s in sessions.values()
               if (s["session_id"] in represented
                   or (session_active[s["session_id"]]

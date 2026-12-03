@@ -38,7 +38,8 @@ class CliTests(RunCase):
         self.assertGreaterEqual(result["now"], self.now)
         self.assertEqual(result["sessions"], [dict(session_id=sid, host="claude", hc_terminal="t1", cwd=str(self.work),
                                                     project=self.work.name, alive=True, active=True,
-                                                    started_at=session["started_at"], updated_at=session["updated_at"])])
+                                                    started_at=session["started_at"], updated_at=session["updated_at"],
+                                                    lineage=[])])
         self.assertEqual({r["kind"] for r in result["runs"]}, {"codex", "agy", "claude"})
         for run in result["runs"]:
             kind = run["kind"]
@@ -221,6 +222,52 @@ class CliTests(RunCase):
             self.assertEqual((run["terminal"], run["state"]), ("t9", "running"))
             group, = [g for g in data["sessions"] if g["session_id"] == "native"]
             self.assertTrue(group["alive"])
+
+    def test_sessions_carry_where_they_came_from_by_clear_and_branch(self):
+        # One Claude Code process: startup, /clear, /branch. Each session's runs stay its own;
+        # the listing says what each came from, nearest first, and when its successor began.
+        t1, t2, t3 = self.now - 9000, self.now - 6000, self.now - 3000
+        self.session("first", started_at=t1, updated_at=t1)
+        self.session("cleared", started_at=t2, updated_at=t2, source="clear",
+                     parent_session="first", parent_via="clear")
+        self.session("branched", started_at=t3, updated_at=t3, source="fork",
+                     parent_session="cleared", parent_via="fork")
+        # Links that loop, or lead to a session no longer registered, end the chain.
+        self.session("loop-a", "t7", parent_session="loop-b", parent_via="clear")
+        self.session("loop-b", "t7", parent_session="loop-a", parent_via="clear")
+        self.session("orphan", "t8", parent_session="gone", parent_via="fork")
+        for sid in ("first", "cleared", "loop-a", "orphan"):
+            self.agent(sid, "in-" + sid)
+        groups = {g["session_id"]: g for g in self.data("ls")["sessions"]}
+        self.assertEqual(groups["branched"]["lineage"], [dict(session_id="cleared", via="fork", until=t3),
+                                                         dict(session_id="first", via="clear", until=t2)])
+        self.assertEqual(groups["cleared"]["lineage"], [dict(session_id="first", via="clear", until=t2)])
+        self.assertEqual(groups["first"]["lineage"], [])
+        self.assertEqual([(g["active"], g["alive"]) for g in (groups["branched"], groups["cleared"], groups["first"])],
+                         [(True, True), (False, False), (False, False)])
+        self.assertEqual([link["session_id"] for link in groups["loop-a"]["lineage"]], ["loop-b"])
+        self.assertEqual(groups["orphan"]["lineage"], [dict(session_id="gone", via="fork", until=self.now - 4000)])
+
+    def test_current_session_is_the_one_claude_code_names_for_its_process(self):
+        # Claude Code's own file says which session the process is in, whatever the
+        # registry's timestamps say (a hook that failed or ran late).
+        local = time.mktime(time.strptime(LSTART, "%a %b %d %H:%M:%S %Y"))
+        sessions = self.config / "sessions"
+        sessions.mkdir(parents=True)
+        (sessions / ("%d.json" % os.getpid())).write_text(json.dumps(dict(
+            pid=os.getpid(), sessionId="named", cwd=str(self.work), startedAt=self.now - 5000,
+            procStart=time.strftime("%a %b %e %H:%M:%S %Y", time.gmtime(local)))))
+        self.session("named", updated_at=self.now - 5000)
+        self.session("newer", updated_at=self.now)
+        groups = {g["session_id"]: g for g in self.data("ls")["sessions"]}
+        self.assertEqual((groups["named"]["active"], groups["named"]["alive"]), (True, True))
+        self.assertNotIn("newer", groups)  # neither active nor with runs
+        # A file being rewritten, or one of another process, changes nothing.
+        (sessions / ("%d.json" % os.getpid())).write_text("{")
+        (sessions / "1.json").write_text(json.dumps(dict(pid=1, sessionId="named", procStart="Thu Jan  1 00:00:00 1970",
+                                                         cwd="/", startedAt=0)))
+        groups = {g["session_id"]: g for g in self.data("ls")["sessions"]}
+        self.assertEqual(set(groups), {"newer"})
 
     def test_hook_ping_touches_the_registry(self):
         result = self.cli("hook", "ping", stdin="{}")
@@ -610,6 +657,33 @@ class HookTests(RunCase):
                 self.assertGreater(stored["updated_at"], first)
                 self.assertEqual(stored["hc_terminal"], "t2")
         self.assertEqual(list(path.parent.iterdir()), [path])
+
+    def test_clear_and_branch_record_the_session_the_process_left(self):
+        env = dict(CLAUDE_PID=str(os.getpid()), HC_TERMINAL_ID="t2")
+        def start(sid, source, **extra):
+            data = dict(self.payload(source), session_id=sid)
+            result = self.cli("hook", "session-start", stdin=json.dumps(data), env=dict(env, **extra))
+            self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "", ""))
+            return json.loads((self.registry / "sessions" / (sid + ".json")).read_bytes())
+        # Another process's newer session is not this one's past.
+        self.put("sessions", "elsewhere", dict(schema=1, host="claude", session_id="elsewhere", claude_pid=1,
+                                               claude_lstart=LSTART, started_at=self.now + 10**6,
+                                               updated_at=self.now + 10**6, cwd=str(self.work)))
+        first = start("first", "startup")
+        self.assertNotIn("parent_session", first)
+        cleared = start("cleared", "clear")
+        self.assertEqual((cleared["parent_session"], cleared["parent_via"]), ("first", "clear"))
+        # /resume back to the first session, then /branch: the branch comes from it.
+        start("first", "resume")
+        branched = start("branched", "fork")
+        self.assertEqual((branched["parent_session"], branched["parent_via"]), ("first", "fork"))
+        # A compaction (or a resume elsewhere) rewrites the record and keeps the link.
+        compacted = start("cleared", "compact")
+        self.assertEqual((compacted["source"], compacted["parent_session"], compacted["parent_via"]),
+                         ("compact", "first", "clear"))
+        self.assertEqual(compacted["started_at"], cleared["started_at"])
+        # Startup and resume are no continuation of what the process showed before.
+        self.assertNotIn("parent_session", start("fresh", "resume"))
 
     def test_concurrent_hooks_preserve_first_start(self):
         data = self.payload()
