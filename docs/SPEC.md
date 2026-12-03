@@ -134,7 +134,7 @@ agent-runs hook codex-session-start    # Codex SessionStart（读 stdin，stdout
 - 阈值缺省：`--quiet-after 180`、`--stall-after 600`、`--reconnect-stall 180`（秒）。
 - 无 `--json` 时打印人读的表格（宽度随意，供 Claude 主控和人在终端里看）。
 - `show` 的 id 不存在：stderr 报错，退出码 3。
-- `stop <id>`：只停止登记在 `runs/<id>.json` 中的外部 run。先用 `ps` 核验 `wrapper_pid` 与 `wrapper_lstart`，防 PID 复用误杀。默认发送 `SIGTERM` 并等待最多 `--timeout` 秒（缺省 5）；退出返回 0，超时未退出返回 1（`已发送 SIGTERM，进程仍在退出中`）。带 `--force` 时，若 `--timeout 0` 直接升级，否则等待超时后复核 `lstart`，对同进程组的 `child_pid` 与 `wrapper_pid` 发 `SIGKILL` 并原子回填 `state=killed`、`signal=KILL`、`exit_code=137`。已结束或进程已不在的 run 幂等返回 0（`stopped: false`）；内置子代理拒绝停止并返回退出码 2；找不到 id 返回退出码 3。
+- `stop <id>`：只停止登记在 `runs/<id>.json` 中的外部 run。先用 `ps` 核验 `wrapper_pid` 与 `wrapper_lstart`，防 PID 复用误杀。默认发送 `SIGTERM` 并等待最多 `--timeout` 秒（缺省 5）；退出返回 0，超时未退出返回 1（`已发送 SIGTERM，进程仍在退出中`）。带 `--force` 时，若 `--timeout 0` 直接升级，否则等待超时后复核 `lstart`，对包装脚本及其全部后代进程（agent、agent 自己起的进程、打时间戳的旁路进程；取自同一次 `ps -axo pid,ppid` 快照）发 `SIGKILL` 并原子回填 `state=killed`、`signal=KILL`、`exit_code=137`。已结束或进程已不在的 run 幂等返回 0（`stopped: false`）；内置子代理拒绝停止并返回退出码 2；找不到 id 返回退出码 3。
 - 排序：未结束的在前（按 started_at 升序），已结束的在后（按 ended_at 降序）。
 - 性能：`ls` 每个事件文件只从尾部读（≤256 KiB）；尾部没有会话 id 时另读首行（≤64 KiB）；20 条记录、单个 events.jsonl 2 MiB 时 `ls --json` < 200 ms（本机）。
 
@@ -214,7 +214,7 @@ agent-runs hook codex-session-start    # Codex SessionStart（读 stdin，stdout
 {"i": 12, "kind": "command", "text": "pytest -q tests/", "status": "ok",   // running | ok | error
  "duration_s": 3.2, "at": null, "detail": "退出码 0"}                        // at：毫秒，来源无时间则 null；detail 可为 null
 
-步骤时间（只在 `show` 里给）：`at` 是这一步开始的时刻。Claude 取记录自带的 `timestamp`；Codex 和 agy 的事件没有时间，取包装脚本记下的到达时间 `events.times`（每行 `<该行结束处的字节偏移> <毫秒>`，由与 agent 并行的一个 perl 进程每 0.2 s 读一次 events.jsonl 写出，events.jsonl 本身不变；之前的运行没有这个文件，则为 null）。`duration_s`：来源给出的（agy 的 `duration_seconds`）优先；先出现后完成的步骤（命令、工具、agy 的同一 step_index）取两次之间的间隔；只出现一次的步骤（模型输出）取与前一个事件的间隔。Codex/agy 的精度约 0.2 s。
+步骤时间（只在 `show` 里给）：`at` 是这一步开始的时刻。Claude 取记录自带的 `timestamp`；Codex 和 agy 的事件没有时间，取包装脚本记下的到达时间 `events.times`（每行 `<该行结束处的字节偏移> <毫秒>`，由与 agent 并行的一个 perl 进程每 0.2 s 读一次 events.jsonl 写出，events.jsonl 本身不变；包装脚本收到 TERM 或已不在（被 KILL）时它读完余下内容后退出；之前的运行没有这个文件，则为 null）。`duration_s`：来源给出的（agy 的 `duration_seconds`）优先；先出现后完成的步骤（命令、工具、agy 的同一 step_index）取两次之间的间隔；只出现一次的步骤（模型输出）取与前一个事件的间隔。Codex/agy 的精度约 0.2 s。
 ```
 `text` 截到 300 字符，可多行；`detail` 截到 300 字符。
 
