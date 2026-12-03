@@ -1,0 +1,139 @@
+#!/bin/bash
+# claude-run — 非交互调起 Claude Code CLI 执行任务，产物落盘，便于其他智能体后台运行后读取。
+# 兼容 macOS 自带 bash 3.2。
+set -o pipefail
+. "$(dirname "$(readlink -f "$0")")/agent-run-registry.sh"
+
+usage() {
+  cat <<'EOF'
+用法: claude-run [选项] [PROMPT...]
+
+  PROMPT 可直接写在命令行；也可用 -f 从文件读入（-f - 表示 stdin）。两者同时给出时，先命令行后文件。
+
+选项:
+  -C DIR        工作目录（默认当前目录）
+  -m MODEL      模型（默认 $CLAUDE_RUN_MODEL 或沿用 Claude 自身配置；支持 opus/sonnet 等别名或完整名）
+  -e EFFORT     推理强度 low|medium|high|xhigh|max（默认 $CLAUDE_RUN_EFFORT 或 high）
+  --mode MODE   权限模式 auto|acceptEdits|plan|dontAsk|bypassPermissions|manual（默认 auto）
+  --yolo        --dangerously-skip-permissions：跳过所有权限检查
+  --add-dir DIR 额外允许访问的目录（可重复）
+  -r ID|last    续接已有会话（session id，或 last 表示当前目录最近一次）
+  -o DIR        产物目录（默认 $AGENT_RUNS_DIR 或 ~/.cache/agent-runs 下自动建子目录）
+  -T TITLE      运行标题（最多 60 个字符，默认从提示正文提取）
+  --no-preamble 不附加“非交互运行”提示
+  --dry-run     只打印将执行的命令
+  -h            帮助
+
+产物（在产物目录中）: prompt.md  events.jsonl  stderr.log  final.md  session.txt
+结束时 stdout 打印 run_dir / session / exit 以及 final.md 全文。
+EOF
+}
+
+MODEL="${CLAUDE_RUN_MODEL:-}"
+EFFORT="${CLAUDE_RUN_EFFORT:-high}"
+MODE="auto"
+YOLO=0
+WORKDIR="$PWD"
+OUTDIR=""
+TITLE=""
+RESUME=""
+PROMPT_FILE=""
+PREAMBLE=1
+DRYRUN=0
+ADD_DIRS=()
+PROMPT_ARGS=()
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -C) WORKDIR="$2"; shift 2 ;;
+    -m) MODEL="$2"; shift 2 ;;
+    -e) EFFORT="$2"; shift 2 ;;
+    --mode) MODE="$2"; shift 2 ;;
+    --yolo) YOLO=1; shift ;;
+    --add-dir) ADD_DIRS+=("$2"); shift 2 ;;
+    -r) RESUME="$2"; shift 2 ;;
+    -o) OUTDIR="$2"; shift 2 ;;
+    -T) [ $# -ge 2 ] || { echo "claude-run: -T 缺少标题" >&2; exit 2; }
+        TITLE="$2"; shift 2 ;;
+    -f) PROMPT_FILE="$2"; shift 2 ;;
+    --no-preamble) PREAMBLE=0; shift ;;
+    --dry-run) DRYRUN=1; shift ;;
+    -h|--help) usage; exit 0 ;;
+    --) shift; while [ $# -gt 0 ]; do PROMPT_ARGS+=("$1"); shift; done ;;
+    -*) echo "claude-run: 未知选项 $1" >&2; usage >&2; exit 2 ;;
+    *) PROMPT_ARGS+=("$1"); shift ;;
+  esac
+done
+
+case "$EFFORT" in low|medium|high|xhigh|max) ;; *) echo "claude-run: -e 只接受 low|medium|high|xhigh|max" >&2; exit 2 ;; esac
+case "$MODE" in auto|acceptEdits|plan|dontAsk|bypassPermissions|manual) ;; *) echo "claude-run: --mode 只接受 auto|acceptEdits|plan|dontAsk|bypassPermissions|manual" >&2; exit 2 ;; esac
+
+command -v claude >/dev/null 2>&1 || { echo "claude-run: 找不到 claude 命令" >&2; exit 127; }
+[ -d "$WORKDIR" ] || { echo "claude-run: 工作目录不存在: $WORKDIR" >&2; exit 2; }
+WORKDIR="$(cd "$WORKDIR" && pwd)"
+
+PROMPT="${PROMPT_ARGS[*]}"
+if [ -n "$PROMPT_FILE" ]; then
+  if [ "$PROMPT_FILE" = "-" ]; then FILE_TEXT="$(cat)"; else
+    [ -f "$PROMPT_FILE" ] || { echo "claude-run: 找不到提示文件 $PROMPT_FILE" >&2; exit 2; }
+    FILE_TEXT="$(cat "$PROMPT_FILE")"
+  fi
+  if [ -n "$PROMPT" ]; then PROMPT="$PROMPT
+
+$FILE_TEXT"; else PROMPT="$FILE_TEXT"; fi
+fi
+[ -n "$PROMPT" ] || { echo "claude-run: 缺少任务提示（命令行或 -f）" >&2; usage >&2; exit 2; }
+PROMPT_BODY="$PROMPT"
+if [ "$PREAMBLE" = 1 ]; then
+  PROMPT="$PROMPT
+
+[Run mode] You are running non-interactively; nobody can answer questions or permission prompts mid-run. Do not stop to ask: for execution details, make reasonable assumptions, state them in your final message, and finish the task. Do only what this brief asks, then stop. Decisions that belong to the controlling agent are not yours: accepting or rejecting review findings, changes outside the stated scope, choices between approaches, and follow-up work beyond the brief. List them under 'Pending decisions' in your final message without acting on them; the controller will instruct you. Working directory: $WORKDIR"
+fi
+
+if [ -z "$OUTDIR" ]; then
+  OUTDIR="${AGENT_RUNS_DIR:-$HOME/.cache/agent-runs}/claude-$(date +%Y%m%d-%H%M%S)-$$"
+fi
+mkdir -p "$OUTDIR" || exit 1
+OUTDIR="$(cd "$OUTDIR" && pwd)"
+printf '%s\n' "$PROMPT" > "$OUTDIR/prompt.md"
+
+CMD=(claude -p --output-format stream-json --verbose
+  --effort "$EFFORT" --permission-mode "$MODE" --permission-prompts none)
+[ -n "$MODEL" ] && CMD+=(--model "$MODEL")
+[ "$YOLO" = 1 ] && CMD+=(--dangerously-skip-permissions)
+for d in ${ADD_DIRS[@]+"${ADD_DIRS[@]}"}; do CMD+=(--add-dir "$d"); done
+if [ -n "$RESUME" ]; then
+  if [ "$RESUME" = "last" ]; then CMD+=(--continue); else CMD+=(--resume "$RESUME"); fi
+fi
+CMD+=(-- "$PROMPT")
+
+if [ "$DRYRUN" = 1 ]; then
+  echo "cd $WORKDIR &&"
+  printf '%q ' "${CMD[@]:0:${#CMD[@]}-1}"; echo "<prompt: $OUTDIR/prompt.md>"
+  exit 0
+fi
+
+echo "claude-run: model=${MODEL:-default} effort=$EFFORT mode=$MODE workdir=$WORKDIR run_dir=$OUTDIR" >&2
+run_agent claude "$MODE" "" ""
+RC=$?
+
+jq -r 'select(.type == "result") | .result // empty' "$OUTDIR/events.jsonl" 2>/dev/null > "$OUTDIR/final.md"
+STATUS="$(jq -r 'select(.type == "result") | if .is_error then (if (.subtype // "") != "" and .subtype != "success" then .subtype else "error" end) else (.subtype // "success") end' "$OUTDIR/events.jsonl" 2>/dev/null | tail -1)"
+SESSION="$(jq -r 'select(.session_id != null) | .session_id' "$OUTDIR/events.jsonl" 2>/dev/null | head -1)"
+[ -z "$SESSION" ] && [ -n "$RESUME" ] && [ "$RESUME" != "last" ] && SESSION="$RESUME"
+printf '%s\n' "$SESSION" > "$OUTDIR/session.txt"
+registry_finish "$RC" "$SESSION" "$STATUS"
+
+echo "== claude-run finished =="
+echo "exit:    $RC   status: ${STATUS:-unknown}"
+echo "run_dir: $OUTDIR"
+echo "session: ${SESSION:-unknown}   (续接: claude-run -C $WORKDIR -r ${SESSION:-<id>} \"...\")"
+if [ -s "$OUTDIR/final.md" ]; then
+  echo "--- final.md ---"
+  cat "$OUTDIR/final.md"
+  [ -n "$(tail -c1 "$OUTDIR/final.md")" ] && echo
+else
+  echo "--- 无最终答复；stderr.log 末尾 ---"
+  tail -n 30 "$OUTDIR/stderr.log"
+fi
+exit $RC

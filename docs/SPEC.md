@@ -1,18 +1,18 @@
 # agent-runs-monitor 规格（v1：P1 数据层 + P2 Herdr 面板）
 
-目标：在 Herdr 右侧面板里看到 Claude Code 派出去的三类 agent 的实时情况：
-Claude 内置子代理（Agent 工具）、Codex（`codex-run`）、Gemini（`agy-run`）。
+目标：在 Herdr 右侧面板里看到 Claude Code、Gemini（`agy`）、Codex CLI 三类主控会话派出的所有 agent 的实时情况：
+包括三端各自的内置子代理，以及通过包装脚本调起的外部 agent（`codex-run`、`agy-run`、`claude-run`）。
 
 ## 0. 组成与边界
 
 | 部分 | 路径 | 说明 |
 |---|---|---|
-| 包装脚本 | `scripts/codex-run`、`scripts/agy-run` | 现有脚本，增加运行登记、`-T` 标题、信号处理 |
-| 登记助手 | `scripts/agent-run-registry.sh` | 两个包装脚本 `source` 的共用函数 |
+| 包装脚本 | `scripts/codex-run`、`scripts/agy-run`、`scripts/claude-run` | 非交互调起 Codex / agy / Claude CLI，统一运行登记、`-T` 标题、信号处理 |
+| 登记助手 | `scripts/agent-run-registry.sh` | 三个包装脚本 `source` 的共用函数 |
 | CLI | `bin/agent-runs` | Python 3.9+，只用标准库；单文件 |
 | 测试 | `tests/` | `python3 -m unittest discover -s tests`；不依赖 pytest |
 | Herdr mod | `herdr/agent-runs/` | `mod.json` + `main.js`（gpui-kit），只通过 CLI 取数据 |
-| 安装 | `install.sh` | 软链到 `~/.claude/scripts/`、`~/.local/bin/`、`~/.config/herdr-app/mods/`；登记 Claude Code hook（SessionStart、SubagentStart、SubagentStop） |
+| 安装 | `install.sh` | 软链包装脚本与 CLI 到 `~/.local/bin/`（并保留 `~/.claude/scripts/` 软链），复制 mod 到 `~/.config/herdr-app/mods/`，登记 Claude / Gemini / Codex 三端 hook |
 
 不变量：
 - 包装脚本已有的参数、stderr 启动行、stdout 结束输出、`final.md`/`session.txt`/`events.jsonl` 的内容与格式**完全不变**。Claude 主控依赖它们。
@@ -26,8 +26,8 @@ Claude 内置子代理（Agent 工具）、Codex（`codex-run`）、Gemini（`ag
 ```
 _registry/
   runs/<run_id>.json          外部 agent，每次运行一个
-  sessions/<session_id>.json  Claude 会话，SessionStart hook 写
-  claude.ping                 SubagentStart/SubagentStop hook 触碰，只为唤醒面板的目录监听
+  sessions/<session_id>.json  主控会话（Claude / agy / Codex），由各自 SessionStart hook 写
+  claude.ping / agy.ping      子代理开始/结束或 PostToolUse hook 触碰，只为唤醒面板的目录监听
 ```
 
 所有写入都是"写同目录临时文件 → mv"，原子替换。时间一律为 epoch 毫秒（整数）。
@@ -40,13 +40,13 @@ _registry/
 {
   "schema": 1,
   "run_id": "codex-20261202-153000-12345",
-  "kind": "codex",                      // codex | agy
-  "mode": "exec",                       // codex: exec | review | resume；agy: auto | accept-edits | plan
+  "kind": "codex",                      // codex | agy | claude
+  "mode": "exec",                       // codex: exec | review | resume；agy: auto | accept-edits | plan；claude: auto | acceptEdits | plan | dontAsk | bypassPermissions | manual
   "title": "后端：agent-runs CLI",
   "state": "running",                   // running | done | failed | killed
-  "model": "gpt-6.2-astra",
-  "effort": "max",
-  "sandbox": "workspace-write",         // codex 的沙箱；agy 为 null
+  "model": "gpt-6.2-astra",             // 可为 null（如 claude-run 未指定 -m 时沿用默认配置）
+  "effort": "max",                      // 可为 null
+  "sandbox": "workspace-write",         // codex 的沙箱；agy / claude 为 null
   "workdir": "/abs/path",
   "run_dir": "/abs/path",
   "review_target": null,                // codex --review 的目标，否则 null
@@ -54,16 +54,18 @@ _registry/
   "wrapper_pid": 12345,
   "wrapper_lstart": "Wed Dec  2 15:30:00 2026",   // ps -o lstart= -p $$ 原样
   "pgid": 12340,
-  "child_pid": 12350,                   // codex/agy 进程；启动后回填
+  "child_pid": 12350,                   // codex/agy/claude 进程；启动后回填
   "started_at": 1796204400000,
   "ended_at": null,
   "exit_code": null,
   "signal": null,                       // "TERM" | "INT" | "HUP" | null
   "final_bytes": null,                  // 结束时 final.md 的字节数（运行目录可能被后续运行复用）
-  "result_status": null,                // agy 结束时 result 事件的 status；codex 为 null
+  "result_status": null,                // agy / claude 结束时 result 事件的状态；codex 为 null
   "external_session": null,             // 结束时从 session.txt 回填
-  "claude_session": "34341b8f-...",     // $CLAUDE_CODE_SESSION_ID 或 null
+  "claude_session": "34341b8f-...",     // $CLAUDE_CODE_SESSION_ID 或 null（保留兼容）
   "claude_pid": 60478,                  // $CLAUDE_PID 或 null
+  "parent_host": "claude",              // claude | agy | codex | null（依次检测 $CLAUDE_CODE_SESSION_ID、$ANTIGRAVITY_CONVERSATION_ID、$CODEX_THREAD_ID）
+  "parent_session": "34341b8f-...",     // 所属主控会话 id，无则 null
   "hc_terminal": "t2x"                  // $HC_TERMINAL_ID 或 null
 }
 ```
@@ -75,7 +77,7 @@ _registry/
   为此子进程改为后台启动 + `wait`（bash 在前台子进程运行时会推迟 trap）；stdin 仍是 `/dev/null`，重定向不变。
 - SIGKILL 无法登记，由 CLI 推断为 `orphaned`（见 3.2）。
 
-### 1.2 `-T TITLE`（两个脚本都加）
+### 1.2 `-T TITLE`（三个脚本都支持）
 
 标题缺省规则，依次取第一个非空者，截到 60 个字符：
 1. `-T` 的值；
@@ -87,27 +89,31 @@ _registry/
 
 ### 1.3 `sessions/<session_id>.json`
 
-由 `agent-runs hook session-start` 写入（Claude Code SessionStart 命令 hook，stdin 为 hook JSON：`session_id`、`transcript_path`、`cwd`、`source` 等）。
+由三端各自的 `SessionStart` hook 写入：
+- **Claude Code**（`~/.claude/settings.json`）：`agent-runs hook session-start`（stdin 含 `session_id`、`transcript_path`、`cwd`、`source`；stdout 为空）。另读 `~/.claude/sessions/<pid>.json` 补上 hook 装好前就在运行的会话。
+- **Gemini（`agy`）**（`~/.gemini/config/hooks.json`）：`agent-runs hook agy-session-start`（stdin 为 camelCase JSON：`conversationId`、`cwd`、`workspacePaths`、`transcriptPath`；stdout 必须输出 `{}`）。另登记 `PostToolUse`（`matcher: "invoke_subagent|swarm"`）调用 `agent-runs hook agy-ping`（触碰 `agy.ping` 并输出 `{}`）。
+- **Codex CLI**（`~/.codex/hooks.json`）：`agent-runs hook codex-session-start`（stdin 含 `session_id`/`thread_id`、`cwd`、`transcript_path`、`source`，缺省读 `$CODEX_THREAD_ID`；stdout 为空）。另登记 `SubagentStop` 调用 `agent-runs hook ping`。
 
-hook 装好之前就在运行的会话没有这个文件。CLI 另读 Claude Code 自己的运行中会话登记 `~/.claude/sessions/<pid>.json`（`pid`、`sessionId`、`cwd`、`startedAt`、`procStart`），补上本目录里没有的会话：终端取该进程环境里的 `HC_TERMINAL_ID`（`ps -wwE`），`procStart` 是 UTC，换成本地时间后与 `ps` 的 lstart 比对判断存活。全局扫描到的 `subagents/` 目录按目录上一级的会话 id 对应到会话。
+`agy` / `codex` 的 hook 会沿父进程链向上查找长驻宿主进程（`agy` / `codex`）记入 `pid` / `lstart`（找不着时退回父进程 pid）。
 
 ```json
 {
   "schema": 1,
+  "host": "claude",                    // claude | agy | codex（旧记录缺省按 claude 处理）
   "session_id": "34341b8f-...",
   "transcript_path": "/Users/x/.claude/projects/<proj>/<sid>.jsonl",
-  "subagents_dir": "/Users/x/.claude/projects/<proj>/<sid>/subagents",
+  "subagents_dir": "/Users/x/.claude/projects/<proj>/<sid>/subagents",  // 仅 claude
   "cwd": "/abs/path",
-  "source": "startup",                 // startup | resume | clear | compact
-  "claude_pid": 60478,                 // $CLAUDE_PID；没有则用 hook 进程的父进程 pid
-  "claude_lstart": "Wed Dec  2 ...",   // 该 pid 的 ps lstart
+  "source": "startup",                 // claude/codex 有；agy 无
+  "claude_pid": 60478,                 // claude 写 claude_pid/claude_lstart；agy/codex 写 pid/lstart
+  "claude_lstart": "Wed Dec  2 ...",
   "hc_terminal": "t2x",                // $HC_TERMINAL_ID 或 null
   "started_at": 1796204400000,         // 首次写入时间；同一 session 再次触发时保留
   "updated_at": 1796204400000
 }
 ```
 
-hook 永远退出 0、不向 stdout 输出（stdout 会进 Claude 上下文）。
+hook 永远退出 0；Claude / Codex hook 不向 stdout 输出，`agy-*` hook 始终向 stdout 输出 `{}`。
 
 ## 2. CLI：`agent-runs`
 
@@ -115,8 +121,11 @@ hook 永远退出 0、不向 stdout 输出（stdout 会进 Claude 上下文）�
 agent-runs ls   [--json] [--terminal T] [--session SID] [--since DUR | --all]
                 [--quiet-after S] [--stall-after S] [--reconnect-stall S]
 agent-runs show <id> [--json] [--events N]
-agent-runs hook session-start          # 读 stdin
-agent-runs hook ping                   # 读掉 stdin，触碰 _registry/claude.ping
+agent-runs hook session-start          # Claude SessionStart（读 stdin，stdout 为空）
+agent-runs hook ping                   # Claude SubagentStart/Stop、Codex SubagentStop
+agent-runs hook agy-session-start      # agy SessionStart（读 stdin，stdout 输出 {}）
+agent-runs hook agy-ping               # agy PostToolUse（触碰 agy.ping，stdout 输出 {}）
+agent-runs hook codex-session-start    # Codex SessionStart（读 stdin，stdout 为空）
 ```
 
 - `--since` 缺省 `24h`（支持 `30m`、`24h`、`7d`），按 `max(started_at, last_event_at)` 过滤；**未结束的永远列出**。`--all` 不过滤。
@@ -134,7 +143,7 @@ agent-runs hook ping                   # 读掉 stdin，触碰 _registry/claude.
   "now": 1796204460000,
   "thresholds": {"quiet_after": 180, "stall_after": 600, "reconnect_stall": 180},
   "sessions": [
-    {"session_id": "...", "hc_terminal": "t2x", "cwd": "/abs", "project": "my-project",
+    {"session_id": "...", "host": "claude", "hc_terminal": "t2x", "cwd": "/abs", "project": "my-project",
      "alive": true, "started_at": 1796204400000}
   ],
   "runs": [ AgentRun, ... ]
@@ -147,19 +156,20 @@ agent-runs hook ping                   # 读掉 stdin，触碰 _registry/claude.
 
 ```json
 {
-  "id": "codex-20261202-153000-12345",     // Claude 子代理：claude-<agentId>
-  "kind": "codex",                          // codex | agy | claude
-  "title": "后端：agent-runs CLI",           // Claude：meta.description
-  "subtype": "exec",                        // codex/agy：mode；claude：agentType（如 Explore）
-  "model": "gpt-6.2-astra",                 // claude：meta.model，可能为 null
+  "id": "codex-20261202-153000-12345",     // 外部 run：<kind>-<ts>-<pid>；内置子代理：claude-<id> / codex-sub-<tid> / agy-sub-<cid>
+  "kind": "codex",                          // codex | agy | claude（引擎类型）
+  "source": "external",                     // external（包装脚本）| subagent（内置子代理）
+  "title": "后端：agent-runs CLI",           // Claude 子代理：meta.description；Codex：title/agent_path/nickname；agy：title/简报首行/agent_name
+  "subtype": "exec",                        // external：mode；subagent：agentType / agent_role / agent_nickname / agent_name
+  "model": "gpt-6.2-astra",                 // 可能为 null
   "effort": "max",                          // 可为 null
   "state": "running",
-  "state_reason": null,                     // 人读的一句话，如 "12 分钟无新事件"、"Reconnecting... 3/5"、"exit 1"
-  "session": "34341b8f-...",                // 所属 Claude 会话，可为 null
-  "terminal": "t2x",                        // 可为 null；跟随会话：有所属会话的取该会话当前的 hc_terminal
-                                            // （会话换了终端，如 Herdr 重启后续接，run 一起跟过去），
+  "state_reason": null,                     // 人读的一句话，如 "12 分钟无新事件"、"Reconnecting... 3/5"、"退出码 1"
+  "session": "34341b8f-...",                // 所属主控会话（Claude / agy / Codex），可为 null
+  "terminal": "t2x",                        // 可为 null；跟随所属主控会话当前的 hc_terminal（会话换终端时一起跟过去），
+                                            // `codex-run`/`agy-run` 内部派生的子代理继续沿用该外部 run 的会话与终端，
                                             // 没有会话或会话不在登记里的取 run 登记的 hc_terminal
-  "background": true,                       // claude：meta.requestShape == "background"；外部 agent 恒 true
+  "background": true,                       // Claude 子代理：meta.requestShape == "background"；其余恒 true
   "started_at": 1796204400000,
   "ended_at": null,
   "last_event_at": 1796204455000,           // 事件文件（及 stderr.log）最新 mtime
@@ -217,12 +227,29 @@ agent-runs hook ping                   # 读掉 stdin，触碰 _registry/claude.
 - `step_update.step_update`：按 `step_index` 归并（后来的覆盖前面的）。kind：`step_type` 为 `agent_response` → message；`user_input` → other（text "收到任务"）；有 `tool_name` → tool，text = `tool_name` + 空格 + `tool_info` 的简短摘要（tool_info 若是对象，取其中第一个字符串值或路径类字段）。`state == "DONE"` → ok，含 `ERROR`/`FAIL` → error，其他 → running。`duration_s` 取 `duration_seconds`。`usage` 累加（input_tokens、output_tokens、thinking_tokens→reasoning、cache_read_tokens→cached）。`steps` = 最大 step_index + 1。
 - `result.result.status` 非 `SUCCESS` → failed（进程已结束时）。
 
+**外部 `claude-run` `events.jsonl`**（`claude -p --output-format stream-json --verbose`）
+- `system`（`subtype == "init"`）→ `external_session`（`session_id`）、`model`。
+- `assistant` / `user` → 与 Claude 子代理相同的 `tool_use` / `tool_result` / `text` 与 `message.usage` 解析；事件无 `timestamp` 时回退到包装脚本记录的 `events.times`。
+- `result` → `result_status`（`is_error` 时记错误 `subtype` 或 `"error"`，否则 `subtype` 或 `"success"`）；`is_error` 为真时追加一条 `error` 步骤；非 `success` 时判为 `failed`。
+
 **Claude 子代理**（`<subagents_dir>/agent-<agentId>.jsonl` + `.meta.json`）
-- 发现：`sessions/*.json` 里的 `subagents_dir`；另外扫描 `~/.claude/projects/*/*/subagents/*.meta.json`（`$CLAUDE_CONFIG_DIR` 优先于 `~/.claude`），只取 `--since` 窗口内有修改的，这些没有登记会话的子代理 session/terminal 为 null（session 可从路径中的目录名得到，terminal 为 null）。
+- 发现：`sessions/*.json` 里的 `subagents_dir`；另外扫描 `~/.claude/projects/*/*/subagents/*.meta.json`（`$CLAUDE_CONFIG_DIR` 优先于 `~/.claude`），只取 `--since` 窗口内有修改的，这些没有登记会话的子代理 session 可从路径中的目录名得到、terminal 为 null。
 - meta：`agentType`→subtype，`description`→title，`model`，`requestShape`→background，`finished: true` → 已结束（**运行中 meta 没有 finished 字段**）。
 - transcript 每行一条记录，`timestamp` 为 ISO 时间；`message.content` 中的 `tool_use`（name + input 摘要：Bash 取 `description` 否则 `command`；Read/Edit/Write 取 `file_path`；Grep/Glob 取 `pattern`；其他取第一个字符串参数）→ tool 步骤；对应 `tool_result` 的 `is_error: true` → error；assistant 的 text → message。started_at = 第一条记录时间；at = 记录时间。
 - tokens：assistant 记录的 `message.usage` 累加（input_tokens、output_tokens、cache_read_input_tokens→cached）。
-- final：`finished` 时为最后一条 assistant text（放进 `final_preview`）；`paths.final` 为 null。
+- final：`finished` 时为最后一条 assistant text（或 `SubagentHandback` 的 `message`），放进 `final_preview`；`paths.final` 为 null。
+
+**Codex 内置子代理**（`$CODEX_HOME`，缺省 `~/.codex`）
+- 发现：以只读查询模式（`PRAGMA query_only = ON`）读取 `state_5.sqlite`（`thread_spawn_edges` + `threads`）与 `thread_history_1.sqlite`（`thread_turns` + `thread_items`）。过滤掉父线程或自身 `originator == "Codex Desktop"` 的记录；交互式终端 Codex（`codex_cli_rs`）与 `codex-run`（`codex_exec`）派出的子代理都会列出。
+- 归属：沿 `thread_spawn_edges` 向上追溯，若命中已登记的外部 `codex-run`（按 `external_session` 匹配）则沿用该外部 run 的 `session`、`terminal` 与存活状态；若命中 `_registry/sessions/` 中的 Codex 会话则沿用该会话的终端与进程查活；否则视为未登记会话。
+- 状态：按 `thread_turns` 最新一条的 `status` 判定：`completed`→`done`、`failed`→`failed`、`interrupted`→`killed`（原因“已中断”）、`inProgress` 或无 turn→若所属父会话已结束判 `orphaned`，否则按 `last_event_at` 套用 `running`/`quiet`/`stalled`（未登记且超 `stall_after` 判 `orphaned`）。
+- 步骤与详情：`ls` 只查步数与最后一条 `thread_items`；`show` 取最近 N 条 `thread_items`（`commandExecution`、`agentMessage`、`reasoning`、`mcpToolCall`、`webSearch`、`fileChange`、`imageView`、`userMessage`、`subAgentActivity`、`collabAgentToolCall` 等），`final_preview` 取 `final_agent_item_id` 或最后一条 `agentMessage`；若 `rollout_path` 存在，尾读 `token_count` 汇总 tokens，必要时首读非加密 `agent_message` 补简报。
+
+**Gemini（`agy`）内置子代理**（`$ANTIGRAVITY_APP_DATA_DIR`，缺省 `~/.gemini/antigravity-cli`）
+- 发现：以只读查询模式读取 `conversation_summaries.db` 中 `parent_conversation_id`（或 `conversation_parents`）非空的记录，配合 `brain/<conversation_id>/.system_generated/logs/transcript.jsonl`。
+- 归属：沿父会话链向上追溯，优先匹配外部 `agy-run` 或 `_registry/sessions/` 中的 `agy` 会话；若均未命中，对 `presence/<root_id>.lock` 做非阻塞 `flock` 探测判断父 `agy` 进程是否存活。
+- 状态：`killed`→`killed`（“已停止”）；`status == "CASCADE_RUN_STATUS_IDLE"` 且非 `not_fully_idle`→`done`；运行中时若父会话已结束判 `orphaned`，否则套用 `running`/`quiet`/`stalled`。
+- transcript 解析：首行 `SYSTEM_MESSAGE` / `USER_INPUT` 提取简报与 `started_at`（截断读取时补读首行以保留标题）；`PLANNER_RESPONSE` 累加 `input_tokens`/`output_tokens`/`cache_read_tokens`，把 `tool_calls` 记为 `tool` 步骤（与后续 `GENERIC` 配对计算耗时和错误状态），其中 `send_message` 的 `Message` 与最终 `content` 作为回复文本（优先取 `send_message` 放进 `final_preview`）。
 
 ### 2.5 状态判定（`state`）
 
@@ -232,12 +259,12 @@ agent-runs hook ping                   # 读掉 stdin，触碰 _registry/claude.
   - 最近事件是含 `Reconnecting` 的 `error`：距该事件文件 mtime 超过 `reconnect_stall` → `stalled`（reason "重连超过 N 分钟"），否则 `reconnecting`；
   - 否则按 `now - last_event_at`：`< quiet_after` → `running`；`< stall_after` → `quiet`；否则 `stalled`。
 - 不存活 → `orphaned`（reason "进程已不在，未登记结束"）。
-- 登记为 `done`：`exit_code==0`，且（agy）`result.status` 为 SUCCESS、`final.md` 非空 → `done`；final.md 为空 → `failed`（reason "无最终答复"）。
-- 登记为 `failed` → `failed`（reason "exit N"）；`killed` → `killed`（reason "收到 SIGTERM" 等）。
+- 登记为 `done`：`exit_code==0`，且（agy）`result.status` 为 SUCCESS /（外部 claude）为 success、`final.md` 非空 → `done`；final.md 为空 → `failed`（reason "没有最终答复"）。
+- 登记为 `failed` → `failed`（reason "退出码 N"）；`killed` → `killed`（reason "收到 SIGTERM" 等）。
 
-Claude 子代理：
-- `finished: true` → `done`。
-- 未结束：所属会话有登记且 `claude_pid`+`claude_lstart` 查活失败 → `orphaned`；否则按 transcript mtime 套用 running/quiet/stalled；**无登记会话**且 mtime 超过 `stall_after` → `orphaned`。
+内置子代理（Claude / Codex / agy）：
+- 正常完成 → `done`；Codex turn 失败 → `failed`；Codex `interrupted` 或 agy `killed` → `killed`。
+- 未结束：所属会话（或父外部 run）查活失败 → `orphaned`；否则按最近活动时间套用 running/quiet/stalled；**无登记会话且无法确认存活**且超 `stall_after` → `orphaned`。
 
 `state` 全集：`running | reconnecting | quiet | stalled | done | failed | killed | orphaned`。
 
@@ -261,9 +288,9 @@ Claude 子代理：
 - 只调用 CLI：`exec(<home>/.local/bin/agent-runs, ["ls","--json", ...])`、`show`。不直接解析事件文件。
 - 刷新：有未结束的 run 时每 2.5 s 一次 `ls`；全部结束时 10 s；另 `watchFolder(_registry)` 触发即刷（runs 与 sessions 都在其下）；刷新进行中再有请求则结束后补一次。窗口不可见时定时和监听都暂停。所有 IO 在 `cx.spawn` 里，`render` 只读内存状态；`checking()` 时不启动任何 IO。
 - 范围：默认"本终端"——聚焦终端的 `HC` 地址（`focused().terminal`）；聚焦不在终端上时保留上一个。可切"全部"。
-- 列表：顶部状态汇总；按会话分组；未结束的在前；已结束的折叠为"更早 (n)"。
-- 详情：动态（时间线，从旧到新，每步右侧为"开始时刻 · 耗时"；打开或停在底部时跟随最新一步）/ 简报 / 结果 / stderr 四页；动作：跳转主控终端、打开目录、复制路径、复制续接命令；可展开成整页标签。
-- 通知：面板看到某 run 从未结束变为 done/failed/orphaned，或进入 stalled，弹 `notify()`：标题为"<类型><状态>"（如"Codex已完成"），正文一行为"<运行标题> · <状态原因>"（Herdr 通知只显示正文第一行）。不通知：前台 Claude 子代理（主控本来就在等它）、killed（主动停止的）、30 s 内就结束的。首次加载不补发历史通知；多个面板副本之间同一事件只发一次；同一 run 恢复后再次卡住会再提醒。点通知在新标签里钉住该 run。Dock 角标显示当前处于 stalled 的数量（恢复或结束后自动消失）；失败类只用 toast 提示。
+- 列表：顶部状态汇总；按会话分组（分组标题带主控类型 Claude/Gemini/Codex 与终端）；未结束的在前；已结束的折叠为"更早 (n)"。
+- 详情：动态（时间线，从旧到新，每步右侧为"开始时刻 · 耗时"；打开或停在底部时跟随最新一步）/ 简报 / 结果 / stderr（仅外部 run 显示）四页；动作：跳转终端、打开目录、复制路径、复制续接命令（仅外部 run 显示）；可展开成整页标签。
+- 通知：面板看到某 run 从未结束变为 done/failed/orphaned，或进入 stalled，弹 `notify()`：标题为"<类型><状态>"（如"Codex已完成"），正文一行为"<运行标题> · <状态原因>"（Herdr 通知只显示正文第一行）。不通知：前台内置子代理（主控本来就在等它）、killed（主动停止的）、30 s 内就结束的。首次加载不补发历史通知；多个面板副本之间同一事件只发一次；同一 run 恢复后再次卡住会再提醒。点通知在新标签里钉住该 run。Dock 角标显示当前处于 stalled 的数量（恢复或结束后自动消失）；失败类只用 toast 提示。
 
 ## 4. 验收（P1）
 

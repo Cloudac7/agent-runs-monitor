@@ -27,14 +27,18 @@ class RunCase(unittest.TestCase):
         self.tools = self.base / "bin"
         for directory in (self.work, self.tools, self.base / "home"):
             directory.mkdir()
-        for kind in ("codex", "agy"):
+        for kind in ("codex", "agy", "claude"):
             (self.tools / kind).symlink_to(FIXTURES / "fake-agent")
             (self.tools / (kind + "-run")).symlink_to(ROOT / "scripts" / (kind + "-run"))
         (self.tools / "ps").symlink_to(FIXTURES / "ps")
+        self.codex_home = self.base / "codex"
+        self.agy_home = self.base / "agy"
         self.env = dict(PATH=str(self.tools) + os.pathsep + os.environ["PATH"],
                         HOME=str(self.base / "home"), TMPDIR=str(self.base),
                         AGENT_RUNS_REGISTRY=str(self.registry), AGENT_RUNS_DIR=str(self.artifacts),
-                        CLAUDE_CONFIG_DIR=str(self.config), LC_ALL="C")
+                        CLAUDE_CONFIG_DIR=str(self.config),
+                        CODEX_HOME=str(self.codex_home),
+                        ANTIGRAVITY_APP_DATA_DIR=str(self.agy_home), LC_ALL="C")
         self.now = time.time_ns() // 1_000_000
 
     def invoke(self, argv, *, env=None, stdin=None):

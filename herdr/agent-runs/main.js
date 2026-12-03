@@ -1,8 +1,8 @@
-// Agent 运行：Claude Code 派出的子代理、Codex（codex-run）、Gemini（agy-run）的实时情况。
+// Agent 运行：Claude / Gemini / Codex 会话的内置子代理与外部调用（codex-run、agy-run、claude-run）实时情况。
 // 数据只来自 `agent-runs ls|show --json`（见 docs/SPEC.md）；本 mod 不解析事件文件。
 // 三种形态：右侧停靠（dock）、整页标签（page，props.expanded）、钉出的单项浮窗（pin，props.pin）。
 
-import { View, div } from "gpui-kit";
+import { View, div, svg } from "gpui-kit";
 import { h_flex, v_flex, ScrollHandle, TextView } from "gpui-base";
 import { checking, closeOverlay, exec, focused, home, notify, openOverlay, props, run, setBadge, setShared, settings, shared, theme, watchFolder, window } from "herdr";
 
@@ -42,6 +42,7 @@ const KIND = {
 };
 const kindOf = (k) => KIND[k] ?? { label: String(k), color: null };
 const stateOf = (s) => STATE[s] ?? { label: String(s), tone: "idle", glyph: "?" };
+const isSubagent = (r) => r.source === "subagent";
 
 const pad = (n) => String(n).padStart(2, "0");
 // 时长：45s、8m 12s、1h 04m。
@@ -94,7 +95,7 @@ function endAt(r) {
 function defaultTab(r) {
   if (!r || LIVE.has(r.state)) return "timeline";
   if (r.state === "done") return "result";
-  return r.kind === "claude" ? "timeline" : "log";
+  return isSubagent(r) ? "timeline" : "log";
 }
 
 export default class AgentRuns extends View {
@@ -239,7 +240,7 @@ export default class AgentRuns extends View {
   }
 
   // 运行结束或进入疑似卡住时发通知；同一事件在多个副本间只发一次。
-  // 不通知：前台 Claude 子代理（主控本来就在等它）、主动停止的、30 秒内就结束的。
+  // 不通知：前台内置子代理（主控本来就在等它）、主动停止的、30 秒内就结束的。
   // Dock 角标为当前疑似卡住的数量。
   announce() {
     const runs = this.data.runs;
@@ -249,7 +250,7 @@ export default class AgentRuns extends View {
         if (before === undefined || before === r.state) continue;
         const ended = LIVE.has(before) && !LIVE.has(r.state);
         if (!ended && r.state !== "stalled") continue;
-        if (r.kind === "claude" && !r.background) continue;
+        if (isSubagent(r) && !r.background) continue;
         if (r.state === "killed") continue;
         if (ended && endAt(r) - r.started_at < NOTIFY_MIN_MS) continue;
         // 卡住按"进入卡住时的最近活动时间"区分：恢复后再次卡住会再提醒。
@@ -316,10 +317,11 @@ export default class AgentRuns extends View {
     return v_flex().flex_none().border_b(1).border_color(t.border)
       .child(h_flex().px(12).pt(10).pb(6).gap(8).items_center()
         .child(h_flex().flex_1().min_w(0).gap(6).items_center()
+          .child(svg("mods/agent-runs/icon.svg").size(15).flex_none().text_color(t.muted))
           .child(div().flex_none().font_semibold().child("Agent 运行"))
           .when(this.scope === "terminal" && Boolean(this.term), (el) => el.child(div().min_w(0).truncate().text_size(11.5).text_color(t.dim).child(this.term))))
         .child(h_flex().flex_none().p(2).rounded(6).bg(t.surface)
-          .child(seg("terminal", "本终端", "只看聚焦终端里 Claude 派出的 Agent"))
+          .child(seg("terminal", "本终端", "只看聚焦终端里的会话派出的 Agent"))
           .child(seg("all", "全部", "所有终端与会话")))
         .child(this.iconBtn(t, "ar-refresh", this.busy ? "…" : "↻", "立即刷新", (_e, cx) => this.refreshNow(cx)))
         // 整页本身就是标签，用标签的 ✕ 关闭；这里只在停靠面板里给"展开"。
@@ -383,8 +385,8 @@ export default class AgentRuns extends View {
       const others = all.filter((r) => LIVE.has(r.state)).length;
       const go = [others ? `查看全部（${others} 项运行中）` : "查看全部", (_e, cx) => this.toAll(cx)];
       return this.term
-        ? this.hint(t, "这个终端暂无 Agent 运行记录", "Claude 子代理、Codex（codex-run）、Gemini（agy-run）运行后会出现在这里。", go)
-        : this.hint(t, "还没有聚焦的终端", "点一下 Claude 所在的终端，这里就会显示它派出的 Agent。", go);
+        ? this.hint(t, "这个终端暂无 Agent 运行记录", "Claude、Gemini（agy）、Codex 的子代理或外部调用（codex-run / agy-run / claude-run）运行后会出现在这里。", go)
+        : this.hint(t, "还没有聚焦的终端", "点一下运行 Agent 的终端，这里就会显示它派出的子代理或外部 Agent。", go);
     }
     const bucket = BUCKETS.find((b) => b.key === this.filter);
     const picked = bucket ? runs.filter((r) => bucket.has(r.state)) : runs;
@@ -426,8 +428,9 @@ export default class AgentRuns extends View {
 
   groupHeader(t, g) {
     const first = g.runs[0];
-    const name = g.session?.project ?? (first.kind !== "claude" && first.workdir ? base(first.workdir) : null) ?? (g.sid ? `会话 ${shortSid(g.sid)}` : "未关联会话");
-    const bits = [g.terminal, g.sid && name !== `会话 ${shortSid(g.sid)}` ? `会话 ${shortSid(g.sid)}` : null].filter(Boolean).join(" · ");
+    const name = g.session?.project ?? (first.workdir ? base(first.workdir) : null) ?? (g.sid ? `会话 ${shortSid(g.sid)}` : "未关联会话");
+    const host = g.session?.host ? kindOf(g.session.host).label : null;
+    const bits = [host, g.terminal, g.sid && name !== `会话 ${shortSid(g.sid)}` ? `会话 ${shortSid(g.sid)}` : null].filter(Boolean).join(" · ");
     return h_flex().id(`ar-g-${g.key}`).px(12).pt(8).pb(3).gap(6).items_center().text_size(11.5).text_color(t.dim)
       .child(h_flex().flex_1().min_w(0).gap(4)
         .child(div().flex_none().max_w(180).truncate().text_color(t.muted).child(name))
@@ -448,9 +451,9 @@ export default class AgentRuns extends View {
     return div().flex_none().px(5).rounded(3).border(1).border_color(t.border).text_size(10.5).text_color(k.color ?? t.foreground).child(k.label);
   }
 
-  // Claude 子代理的类型（Explore 等）作小标签；general-purpose 不标。
+  // 内置子代理的类型/角色（Explore、research、Rawls 等）作小标签；general-purpose 不标。
   subtypeTag(t, r) {
-    return r.kind === "claude" && r.subtype && r.subtype !== "general-purpose"
+    return isSubagent(r) && r.subtype && r.subtype !== "general-purpose"
       ? div().flex_none().text_size(10.5).text_color(t.dim).child(r.subtype)
       : null;
   }
@@ -522,12 +525,14 @@ export default class AgentRuns extends View {
     ].filter(Boolean).join(" · ");
     const meta = [
       r.model,
-      r.kind === "claude" ? (r.background ? "后台子代理" : "前台子代理") : [r.mode, r.effort, r.sandbox].filter(Boolean).join(" · ") || null,
+      isSubagent(r)
+        ? [r.background ? "后台子代理" : "前台子代理", r.effort].filter(Boolean).join(" · ")
+        : [r.mode, r.effort, r.sandbox].filter(Boolean).join(" · ") || null,
       `${live ? "已运行" : "耗时"} ${dur((LIVE.has(r.state) ? now : endAt(r)) - r.started_at)}`,
       r.steps != null ? `${r.steps} 步` : null,
       r.tokens ? `${kilo((r.tokens.input ?? 0) + (r.tokens.output ?? 0))} tokens` : null,
     ].filter(Boolean).join(" · ");
-    const tabs = [["timeline", "动态", null], ["brief", "简报", null], ["result", "结果", null], ...(r.kind === "claude" ? [] : [["log", "日志", "stderr"]])];
+    const tabs = [["timeline", "动态", null], ["brief", "简报", null], ["result", "结果", null], ...(isSubagent(r) ? [] : [["log", "日志", "stderr"]])];
     if (!tabs.some(([k]) => k === this.tab)) this.tab = "timeline";
     const tag = this.subtypeTag(t, r);
     return v_flex().flex_1().min_h(0)
@@ -604,7 +609,7 @@ export default class AgentRuns extends View {
       .when(fileOk, (el) => el.child(this.button(t, "ar-file", file[1], () => { exec("open", [file[0]]); })))
       .child(this.button(t, "ar-open", "打开运行目录", () => { exec("open", [r.run_dir]); }))
       .child(this.button(t, "ar-copy", "复制目录路径", (_e, cx) => this.copy(cx, "ar-copy", r.run_dir)))
-      .when(r.kind !== "claude", (el) => el.child(this.button(t, "ar-resume", "复制续接命令", (_e, cx) => this.copy(cx, "ar-resume", r.resume_cmd), Boolean(r.resume_cmd),
+      .when(!isSubagent(r), (el) => el.child(this.button(t, "ar-resume", "复制续接命令", (_e, cx) => this.copy(cx, "ar-resume", r.resume_cmd), Boolean(r.resume_cmd),
         r.resume_cmd ? (LIVE.has(r.state) ? "运行中续接会与当前运行冲突，等它结束再用" : null) : "还没有可续接的会话 id")))
       .when(Boolean(r.terminal), (el) => el.child(this.button(t, "ar-goto", "跳转终端 ↗", () => run("pane.focus", { terminal: r.terminal }))));
   }
