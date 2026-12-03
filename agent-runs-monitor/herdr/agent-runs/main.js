@@ -171,7 +171,8 @@ export default class AgentRuns extends View {
     this.detailFor = null;
     this.detailError = null;
     this.showOld = false;
-    this.openSegments = new Set(); // 「本会话」里展开了已结束项的更早各段（会话 id）
+    this.openSegments = new Set(); // 「本会话」里展开了已结束项的更早各段（"段 id>下一段 id"）
+    this.lineages = new Map(); // 会话 id -> 见过的 lineage：24 小时列表不再列出该会话时仍可用
     this.copied = null; // 刚复制的按钮 id，显示"已复制 ✓"
     this.prev = null; // id -> state，判断通知用
     this.busy = false;
@@ -328,6 +329,7 @@ export default class AgentRuns extends View {
       if (r.code !== 0) this.error = r.stderr.trim() || `agent-runs 退出码 ${r.code}`;
       else {
         this.data = JSON.parse(r.stdout);
+        for (const s of this.data.sessions ?? []) if (s.lineage?.length) this.lineages.set(s.session_id, s.lineage);
         this.error = null;
         this.announce();
       }
@@ -476,7 +478,7 @@ export default class AgentRuns extends View {
   chainOf(sid) {
     const out = [];
     let next = sid;
-    for (const l of this.sessionMap().get(sid)?.lineage ?? []) {
+    for (const l of this.sessionMap().get(sid)?.lineage ?? this.lineages.get(sid) ?? []) {
       out.push({ sid: l.session_id, via: l.via, until: l.until, next });
       next = l.session_id;
     }
@@ -495,13 +497,13 @@ export default class AgentRuns extends View {
     if (!terminal) return { ok: false, tip: "没有关联的终端" };
     if (!this.liveTerminals().has(terminal)) return { ok: false, tip: "终端已关闭，无法跳转" };
     if (this.mode === "pin") return { ok: true, tip: `跳转到终端 ${terminal}` };
+    if (session?.active && session.hc_terminal === terminal) return { ok: true, tip: `跳转到活跃会话所在终端 (${terminal})` };
+    // 同一条会话链：这个会话已 /clear 或 /branch 成该终端现在的会话（它自己的登记可能已不在）。
+    const now = sid ? this.activeSessionOn(terminal) : null;
+    if (now?.lineage?.some((l) => l.session_id === sid)) {
+      return { ok: true, tip: `跳转到终端 ${terminal}（已接续为会话 ${shortSid(now.session_id)}）` };
+    }
     if (session) {
-      if (session.active && session.hc_terminal === terminal) return { ok: true, tip: `跳转到活跃会话所在终端 (${terminal})` };
-      // 同一条会话链：这个会话已 /clear 或 /branch 成该终端现在的会话。
-      const now = this.activeSessionOn(terminal);
-      if (now?.lineage?.some((l) => l.session_id === sid)) {
-        return { ok: true, tip: `跳转到终端 ${terminal}（已接续为会话 ${shortSid(now.session_id)}）` };
-      }
       if (session.alive) return { ok: false, tip: "该终端已切换到其他会话，无法跳转" };
       return { ok: false, tip: "该会话已结束，无法跳转" };
     }
@@ -735,8 +737,9 @@ export default class AgentRuns extends View {
       const mine = older.filter((r) => r.session === seg.sid);
       if (!mine.length) continue;
       // 收起时仍列出：还在跑的、到 /clear 或 /branch 时还在跑而之后才结束的（成败都要看到）、置顶的。
-      const sticky = (r) => LIVE.has(r.state) || endAt(r) > seg.until || this.isPinned(r.id);
-      const open = this.openSegments.has(seg.sid) || Boolean(bucket);
+      // 结束时刻不明的（异常中断）也列出：最后输出的时刻不说明它何时停的。
+      const sticky = (r) => LIVE.has(r.state) || r.ended_at == null || r.ended_at > seg.until || this.isPinned(r.id);
+      const open = this.openSegments.has(`${seg.sid}>${seg.next}`) || Boolean(bucket);
       const folded = mine.filter((r) => !sticky(r));
       const shown = (open ? mine : mine.filter(sticky)).sort((a, b) =>
         (LIVE.has(b.state) - LIVE.has(a.state)) || (LIVE.has(a.state) ? URGENCY[a.state] - URGENCY[b.state] || a.started_at - b.started_at : endAt(b) - endAt(a)));
@@ -778,8 +781,9 @@ export default class AgentRuns extends View {
       .when(toggle && folded.length > 0, (el) => el.child(div().id(`ar-seg-t-${seg.sid}`).flex_none().px(4).rounded(4).cursor_pointer()
         .hover((s) => s.bg(t.hover).text_color(t.foreground))
         .on_click((_e, cx) => {
-          if (this.openSegments.has(seg.sid)) this.openSegments.delete(seg.sid);
-          else this.openSegments.add(seg.sid);
+          const key = `${seg.sid}>${seg.next}`;
+          if (this.openSegments.has(key)) this.openSegments.delete(key);
+          else this.openSegments.add(key);
           cx.notify();
         })
         .child(open ? "收起 ▾" : `已结束 ${folded.length} 项${failed ? `（${failed} 项失败）` : ""} ▸`)));
