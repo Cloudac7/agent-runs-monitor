@@ -1158,6 +1158,20 @@ class MultiHostTests(RunCase):
         lock.execute("ROLLBACK")
         self.assertEqual({r["model"] for r in self.data("ls")["runs"]}, {"sample/sample-model"})
 
+    def test_one_opencode_connection_per_database_file(self):
+        # Runs may reach one database by different paths (a recorded one, a symlink).
+        # Opening it again would read its header, and closing that descriptor drops the
+        # first connection's locks (POSIX): a writer could then remove the WAL under it.
+        path = self.opencode_replies(("ses_sample", self.now - 1000, dict(id="sample-model", providerID="sample")))
+        alias = self.base / "alias.db"
+        alias.symlink_to(path)
+        cli = runpy.run_path(str(CLI))
+        model = cli["opencode_model"]
+        self.assertEqual([model("ses_sample", recorded=str(where)) for where in (path, alias)],
+                         [("sample/sample-model", "default")] * 2)
+        self.assertEqual(list(cli["OPENCODE_DBS"]), [os.path.realpath(path)])
+        cli["OPENCODE_DBS"][os.path.realpath(path)].close()
+
     def test_opencode_database_is_only_read(self):
         # opencode is not running and its last reply is still in the WAL: a read-write
         # connection closing last would move it into the database and remove the WAL.
