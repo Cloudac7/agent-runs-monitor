@@ -2,7 +2,7 @@
   "opencode": {
     "description": "OpenCode（opencode run）",
     "command": ["opencode", "run", "--format", "json", "--standalone"],
-    "prompt": ["--", "{}"],
+    "prompt": "stdin",
     "model": ["-m", "{}"],
     "modes": {
       "default": [],
