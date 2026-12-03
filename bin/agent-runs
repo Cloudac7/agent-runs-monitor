@@ -326,6 +326,7 @@ def claude_tool_input(name, params):
 class EventLog:
     failure = None  # codex: why the turn failed
     result_status = None  # agy: status of the result event
+    final = None  # the final reply, for digest
 
     def __init__(self):
         self.steps = {}
@@ -825,6 +826,7 @@ class ClaudeStreamLog(ClaudeLog):
             is_err = bool(event.get("is_error"))
             sub = event.get("subtype")
             self.result_status = (sub if sub and sub != "success" else "error") if is_err else (sub or "success")
+            self.final = event.get("result") if event.get("result") is not None else self.final
             if self.tokens is None and event.get("usage"):
                 self.add_usage(event["usage"], "cache_read_input_tokens")
             if is_err and event.get("result"):
@@ -962,52 +964,128 @@ class AgyTranscriptLog(EventLog):
             self.add_step(None, "reasoning", event["thinking"], at=at)
 
 
-GENERIC_KINDS = {"command", "tool", "message", "reasoning", "error", "other"}
+class OpenCodeLog(EventLog):
+    """Output of `opencode run --format json`: one line per finished part
+    (step_start, text, reasoning, tool_use, step_finish) or an error, each
+    with the session id and an epoch-ms timestamp."""
+    STEP_TYPES = ("tool_use", "text", "reasoning", "error")
+
+    def __init__(self):
+        super().__init__()
+        self.final_parts = []  # text written since the last tool call
+
+    def partial_events(self, lines):
+        # Every step is complete in its one line: back to the last RECENT_STEPS.
+        recent = []
+        steps = 0
+        for line in reversed(lines):
+            event = self.decode(line)
+            if event is None:
+                continue
+            recent.append(event)
+            if event.get("type") in self.STEP_TYPES:
+                steps += 1
+                if steps >= RECENT_STEPS:
+                    break
+        return reversed(recent)
+
+    def feed(self, event):
+        self.external_session = event.get("sessionID") or self.external_session
+        if isinstance(event.get("timestamp"), int):
+            self.at = event["timestamp"]
+        tag = event.get("type")
+        part = event.get("part") or {}
+        if tag == "tool_use":
+            self.tool_use(part)
+        elif tag in ("text", "reasoning"):
+            text = part.get("text") or ""
+            start, end = self.times(part)
+            if tag == "text":
+                self.final_parts.append(text)
+                self.final = "".join(self.final_parts)
+            self.add_step(part.get("id"), "message" if tag == "text" else "reasoning", text,
+                          at=start if start is not None else self.at,
+                          duration=(end - start) / 1000 if start is not None and end is not None else None)
+        elif tag == "step_finish":
+            tokens = part.get("tokens") or {}
+            if tokens:
+                self.add_usage(dict(input_tokens=tokens.get("input") or 0, output_tokens=tokens.get("output") or 0,
+                                    cached=(tokens.get("cache") or {}).get("read") or 0,
+                                    reasoning=tokens.get("reasoning") or 0), "cached", "reasoning")
+            self.result_status = part.get("reason") or self.result_status
+        elif tag == "error":
+            error = event.get("error")
+            if isinstance(error, dict):
+                data = error.get("data") if isinstance(error.get("data"), dict) else {}
+                message = (error.get("message") or data.get("message") or error.get("name")
+                           or error.get("type") or json.dumps(error, ensure_ascii=False))
+            else:
+                message = str(error or "error")
+            self.failure = str(message)
+            self.add_step(None, "error", self.failure, "error", at=self.at)
+
+    @staticmethod
+    def times(container):
+        times = container.get("time") if isinstance(container.get("time"), dict) else {}
+        start, end = times.get("start"), times.get("end")
+        return (start if isinstance(start, int) else None), (end if isinstance(end, int) else None)
+
+    def tool_use(self, part):
+        state = part.get("state") or {}
+        name = part.get("tool") or "tool"
+        params = state.get("input") if isinstance(state.get("input"), dict) else {}
+        status, detail = state.get("status"), None
+        if status == "error":
+            status, detail = "error", state.get("error")
+        elif status in ("pending", "running"):
+            status = "running"
+        else:
+            status = "ok"
+            meta = state.get("metadata") if isinstance(state.get("metadata"), dict) else {}
+            inner = meta.get("metadata") if isinstance(meta.get("metadata"), dict) else meta
+            code = inner.get("exit")
+            if isinstance(code, int) and code != 0:
+                status, detail = "error", "退出码 %d" % code
+        if name in ("bash", "shell"):
+            kind, text = "command", str(params.get("command") or name)
+        else:
+            kind, text = "tool", (name + " " + agy_tool_info(params)).rstrip()
+        start, end = self.times(state)
+        self.final_parts = []
+        self.add_step(part.get("id") or part.get("partID"), kind, text, status,
+                      at=start if start is not None else self.at,
+                      duration=(end - start) / 1000 if status != "running" and start is not None
+                      and end is not None else None,
+                      detail=str(detail) if detail is not None else None)
 
 
 class GenericLog(EventLog):
-    """Fallback event parser for custom CLI runners emitting structured step JSON or plain text."""
+    """Output of a CLI with no parser of its own: each non-empty line is model output."""
 
     def decode(self, line):
-        event = json_event(line)
-        if event is None:
-            text = line.decode("utf-8", errors="replace").strip()
-            if not text:
-                return None
-            event = {"type": "text", "text": text}
+        text = line.decode("utf-8", errors="replace").strip()
+        if not text:
+            return None
+        event = {"type": "text", "text": text}
         if id(line) in self.stamps:
             event["_at"] = self.stamps[id(line)]
         return event
 
     def partial_events(self, lines):
-        tail = [line for line in lines if line.strip()][-12:]
+        tail = [line for line in lines if line.strip()][-RECENT_STEPS:]
         return (e for e in map(self.decode, tail) if e is not None)
 
     def feed(self, event):
-        tag = event.get("type")
-        if tag == "step":
-            kind = event.get("kind") or "other"
-            if kind not in GENERIC_KINDS:
-                kind = "other"
-            status = event.get("status") or "ok"
-            at = event.get("at") if event.get("at") is not None else self.at
-            detail = event.get("detail")
-            self.add_step(event.get("id"), kind, str(event.get("text") or ""), status,
-                          at=at, duration=event.get("duration_s"),
-                          detail=str(detail) if detail is not None else None)
-        elif tag == "text":
-            self.add_step(None, "message", str(event.get("text") or ""), "ok", at=self.at)
-        else:
-            kind = "error" if tag == "error" else "other"
-            status = "error" if kind == "error" else "ok"
-            text = event.get("message") or event.get("text") or json.dumps(event, ensure_ascii=False)
-            self.add_step(None, kind, str(text), status, at=self.at)
+        self.add_step(None, "message", event["text"], "ok", at=self.at)
 
 
+# (parser, external): a run's own output (events.jsonl) or a subagent transcript.
 LOG_TYPES = {
     ("codex", True): CodexLog,
     ("agy", True): AgyLog,
     ("claude", True): ClaudeStreamLog,
+    ("opencode", True): OpenCodeLog,
+    ("text", True): GenericLog,
     ("claude", False): ClaudeLog,
     ("agy", False): AgyTranscriptLog,
 }
@@ -1127,22 +1205,31 @@ def idle_state(age, thresholds):
     return "stalled", reason
 
 
+def record_parser(record):
+    """How a run's events.jsonl is read: the parser agent-run recorded, else
+    the one of its kind (codex, agy, claude)."""
+    return record.get("parser") or record["kind"]
+
+
 def ended_state(record, failure, status, has_final, status_known):
     """Outcome of a run whose wrapper recorded its end."""
     state = record["state"]
+    parser = record_parser(record)
     if state == "killed":
         return state, "收到 SIG%s" % record["signal"]
     if state == "failed" or record["exit_code"] != 0:
         return "failed", "退出码 %s" % record["exit_code"]
     if failure is not None:
         return "failed", failure
-    if record["kind"] == "agy" and status not in ("SUCCESS", None):
+    if parser == "agy" and status not in ("SUCCESS", None):
         return "failed", "结果状态 " + status
-    if record["kind"] == "claude" and status not in ("success", None):
+    if parser == "claude" and status not in ("success", None):
+        return "failed", "结果状态 " + status
+    if parser == "opencode" and status not in ("stop", None):
         return "failed", "结果状态 " + status
     if not has_final:
         return "failed", "没有最终答复"
-    if record["kind"] in ("agy", "claude") and status is None and status_known:
+    if parser in ("agy", "claude") and status is None and status_known:
         return "failed", "缺少运行结果"
     return "done", None
 
@@ -1185,17 +1272,22 @@ def truncate_preview(text):
     return text.encode("utf-8")[:PREVIEW_LIMIT].decode("utf-8", errors="ignore")
 
 
-def resume_command(kind, workdir, session):
-    if not session or kind not in ("codex", "agy", "claude"):
+def resume_command(record, session):
+    kind, workdir = record["kind"], shlex.quote(record["workdir"])
+    if not session:
         return None
-    return '%s-run -C %s -r %s "..."' % (kind, shlex.quote(workdir), shlex.quote(session))
+    if kind in ("codex", "agy", "claude"):
+        return '%s-run -C %s -r %s "..."' % (kind, workdir, shlex.quote(session))
+    if record.get("resumable"):
+        return 'agent-run %s -C %s -r %s "..."' % (shlex.quote(kind), workdir, shlex.quote(session))
+    return None
 
 
 def head_external_session(record):
     session = record.get("external_session")
     if session:
         return session
-    kind = record["kind"]
+    parser = record_parser(record)
     path = Path(record["run_dir"]) / "events.jsonl"
     try:
         with path.open("rb") as stream:
@@ -1205,7 +1297,7 @@ def head_external_session(record):
     event = json_event(line)
     if event is None:
         return None
-    head = LOG_TYPES.get((kind, True), GenericLog)()
+    head = LOG_TYPES.get((parser, True), GenericLog)()
     try:
         head.feed(event)
     except (KeyError, TypeError, AttributeError, ValueError):
@@ -1235,7 +1327,7 @@ def superseded_run(record, snapshot, clock, limit):
                last_event_at=record["ended_at"], steps=None, current=None,
                exit_code=record["exit_code"], workdir=record["workdir"], run_dir=record["run_dir"],
                paths=dict(prompt=None, final=None, stderr=None, events=None),
-               resume_cmd=resume_command(record["kind"], record["workdir"], ext_session))
+               resume_cmd=resume_command(record, ext_session))
     if limit is not None:
         run.update(sandbox=record["sandbox"], mode=record["mode"],
                    external_session=ext_session,
@@ -1251,7 +1343,7 @@ def external_run(record, snapshot, clock, thresholds, limit):
     paths = {key: directory / name for key, name in
              (("prompt", "prompt.md"), ("final", "final.md"), ("stderr", "stderr.log"),
               ("events", "events.jsonl"))}
-    log, stat = parse_log(paths["events"], kind, limit is not None, external=True,
+    log, stat = parse_log(paths["events"], record_parser(record), limit is not None, external=True,
                           live=record["state"] == "running")
     event_time = mtime(stat)
     last = max((t for t in (event_time, mtime(file_stat(paths["stderr"]))) if t is not None),
@@ -1264,7 +1356,7 @@ def external_run(record, snapshot, clock, thresholds, limit):
         if thrash:
             state, reason = "stalled", thrash
     ext_session = record.get("external_session") or log.external_session
-    resume_cmd = resume_command(kind, record["workdir"], ext_session)
+    resume_cmd = resume_command(record, ext_session)
     run = dict(id=record["run_id"], kind=kind, source="external", title=record["title"],
                subtype=record["mode"], model=log.model or record["model"],
                effort=record.get("effort"), state=state, state_reason=reason,
@@ -2186,6 +2278,22 @@ def stop_run(ident, force=False, timeout_s=5):
     return 0, dict(id=ident, stopped=True, state=latest["state"], signal="KILL", message="已强制终止")
 
 
+DIGEST_PARSERS = ("claude", "opencode", "text")
+
+
+def digest_events(parser, path):
+    """Session id, final reply, result status and error of a finished run, read
+    from its events.jsonl with the parser the listing uses (for agent-run)."""
+    if parser == "text":
+        try:
+            text = path.read_text(encoding="utf-8", errors="replace")
+        except FileNotFoundError:
+            text = ""
+        return dict(session=None, final=text or None, status=None, error=None)
+    log, _ = parse_log(path, parser, True, external=True)
+    return dict(session=log.external_session, final=log.final, status=log.result_status, error=log.failure)
+
+
 def print_warnings(result):
     for warning in result["warnings"]:
         print("agent-runs: " + warning, file=sys.stderr)
@@ -2220,6 +2328,9 @@ def main():
     stop.add_argument("--force", action="store_true")
     stop.add_argument("--timeout", type=nonnegative, default=5)
     stop.add_argument("--json", action="store_true")
+    digest = commands.add_parser("digest")
+    digest.add_argument("parser", choices=DIGEST_PARSERS)
+    digest.add_argument("events")
     hook = commands.add_parser("hook")
     hook.add_argument("event", choices=["session-start", "ping", "agy-session-start", "agy-ping", "codex-session-start"])
     args = parser.parse_args()
@@ -2239,6 +2350,9 @@ def main():
             print("agent-runs: registry", exc, file=sys.stderr)
         if args.event.startswith("agy-"):
             print("{}")
+        return 0
+    if args.command == "digest":
+        print(json.dumps(digest_events(args.parser, Path(args.events)), ensure_ascii=False))
         return 0
     if args.command == "stop":
         code, result = stop_run(args.id, force=args.force, timeout_s=args.timeout)

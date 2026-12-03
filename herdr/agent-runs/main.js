@@ -39,6 +39,7 @@ const KIND = {
   claude: { label: "Claude", color: "#d97757" },
   codex: { label: "Codex", color: null },
   agy: { label: "Gemini", color: "#7aa2f7" },
+  opencode: { label: "OpenCode", color: "#9ece6a" },
 };
 // 连续出现的已完成只读/检索工具合并成折叠组，减少长动态刷屏；运行中与报错永不折叠。
 const READ_TOOLS = new Set([

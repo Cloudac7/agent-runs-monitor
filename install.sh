@@ -13,7 +13,7 @@ SETTINGS="$HOME/.claude/settings.json"
 AGY_HOOKS="$HOME/.gemini/config/hooks.json"
 CODEX_HOOKS_FILE="$HOME/.codex/hooks.json"
 BACKUP="$SCRIPTS/.agent-runs-backup"
-WRAPPERS=(codex-run agy-run claude-run)
+WRAPPERS=(codex-run agy-run claude-run agent-run)
 # Claude Code hook：SessionStart 把会话对应到 Herdr 终端；子代理开始/结束时 ping 一下，面板立刻刷新。
 CLAUDE_HOOKS=("SessionStart" "$BIN/agent-runs hook session-start"
               "SubagentStart" "$BIN/agent-runs hook ping"

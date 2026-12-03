@@ -1,4 +1,6 @@
-# Shared by codex-run, agy-run and claude-run under /bin/bash 3.2.
+# Shared by codex-run, agy-run, claude-run and agent-run under /bin/bash 3.2.
+# A wrapper may set REGISTRY_EXTRA (a JSON object merged into the record) and
+# RUN_STDIN (a file the agent reads on stdin instead of /dev/null).
 
 registry_warn() {
   if [ "$registry_warned" = 0 ]; then
@@ -21,7 +23,8 @@ registry_write() {
 }
 
 registry_start() {
-  local kind=$1 mode=$2 sandbox=$3 review=$4 dir id lstart pgid p_host="" p_session=""
+  local kind=$1 mode=$2 sandbox=$3 review=$4 dir id lstart pgid p_host="" p_session="" extra=${REGISTRY_EXTRA:-}
+  [ -n "$extra" ] || extra='{}'
   dir=${AGENT_RUNS_REGISTRY:-$HOME/.cache/agent-runs/_registry}/runs
   case "$dir" in /*) ;; *) dir="$PWD/$dir" ;; esac
   id="$kind-$(date +%Y%m%d-%H%M%S)-$$"
@@ -51,7 +54,7 @@ registry_start() {
     --arg lstart "$lstart" --argjson pgid "$pgid" \
     --arg session "${CLAUDE_CODE_SESSION_ID:-}" --arg parent "${CLAUDE_PID:-}" \
     --arg parent_host "$p_host" --arg parent_session "$p_session" \
-    --arg terminal "${HC_TERMINAL_ID:-}" '
+    --arg terminal "${HC_TERMINAL_ID:-}" --argjson extra "$extra" '
     def nullable: if . == "" then null else . end;
     def trim: gsub("^\\s+|\\s+$"; "");
     def title:
@@ -70,7 +73,7 @@ registry_start() {
      exit_code: null, signal: null, external_session: null, claude_session: ($session | nullable),
      claude_pid: ($parent | nullable | if . == null then null else tonumber end),
      parent_host: ($parent_host | nullable), parent_session: ($parent_session | nullable),
-     hc_terminal: ($terminal | nullable)}' <<< "$PROMPT_BODY" || registry_file=
+     hc_terminal: ($terminal | nullable)} + $extra' <<< "$PROMPT_BODY" || registry_file=
 }
 
 # The child stays in the wrapper's process group, so a group-wide kill from
@@ -165,7 +168,7 @@ run_agent() {
     # Empty before either process opens it, so the stamper never reads a
     # previous run's events from a reused output directory.
     : > "$OUTDIR/events.jsonl"
-    AGENT_RUNS_EXTERNAL=1 "${CMD[@]}" < /dev/null > "$OUTDIR/events.jsonl" 2> "$OUTDIR/stderr.log" &
+    AGENT_RUNS_EXTERNAL=1 "${CMD[@]}" < "${RUN_STDIN:-/dev/null}" > "$OUTDIR/events.jsonl" 2> "$OUTDIR/stderr.log" &
     run_child=$!
     registry_child=$run_child
     run_stamp_start
