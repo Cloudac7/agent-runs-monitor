@@ -15,7 +15,7 @@
 ./install.sh --uninstall # 恢复安装前的包装脚本，去掉软链与三端 hook
 ```
 
-安装用软链改名替换包装脚本，正在运行的 `codex-run` / `agy-run` / `claude-run` 不受影响。早先版本的 MCP 服务端已移除：安装或卸载时会去掉它的软链，以及 `install.sh --mcp` 向 Claude / Gemini / Codex 写入的、指向它的 `agent-runs` 登记（同名但指向别处的不动）。三端 hook 对新开的会话生效：`SessionStart` 把会话对应到 Herdr 终端，子代理相关 hook 让面板立即刷新。已在运行的 Claude 会话仍会从 `~/.claude/sessions` 自动发现。
+安装用软链改名替换包装脚本，正在运行的 `codex-run` / `agy-run` / `claude-run` 不受影响。早先版本的 MCP 服务端已移除：安装或卸载时会去掉它的软链，以及 `install.sh --mcp` 向 Claude / Gemini / Codex 写入的、指向它的 `agent-runs` 登记（同名但指向别处的、Codex 里改过命令或缺结束标记的区块都不动）。三端 hook 对新开的会话生效：`SessionStart` 把会话对应到 Herdr 终端，子代理相关 hook 让面板立即刷新。已在运行的 Claude 会话仍会从 `~/.claude/sessions` 自动发现。
 
 > **Codex CLI Hook 信任提示**：Codex CLI 首次加载 `~/.codex/hooks.json` 里的新增 hook 时会弹出一次信任/同意确认，**必须同意该 hook 后**，`SessionStart` 才会把 Codex 会话登记并绑定到对应的 Herdr 终端。未同意前（或安装前已开启的 Codex 会话），其派出的子代理仍可通过 `~/.codex/state_5.sqlite` 正确归属到该会话，但该会话不会绑定终端（无法在面板的“本会话”视图自动绑定，也无法点击“跳转终端”）；同意后重开或恢复会话即恢复正常。
 

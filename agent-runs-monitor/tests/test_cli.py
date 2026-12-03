@@ -1009,11 +1009,17 @@ class MultiHostTests(RunCase):
         self.assertFalse((fake_home / ".gemini/config/mcp_config.json").exists())
         self.assertEqual((fake_home / ".codex/config.toml").read_text(), 'model = "x"\n\n')
         self.assertEqual(sorted(p.name for p in backup.glob("*mcp*")), [])
-        # Another server of the same name is the user's own: left alone.
+        # Another server of the same name is the user's own: left alone, as is a Codex block
+        # whose command was changed or whose end marker is missing.
         own = dict(mcpServers={"agent-runs": dict(command="/opt/agent-runs-mcp")})
         (fake_home / ".gemini/config/mcp_config.json").write_text(json.dumps(own))
+        codex_own = ('# BEGIN agent-runs-monitor MCP\n[mcp_servers.agent-runs]\ncommand = "/opt/agent-runs-mcp"\n'
+                     '# END agent-runs-monitor MCP\nmodel = "x"\n# BEGIN agent-runs-monitor MCP\n'
+                     '[mcp_servers.agent-runs]\ncommand = "%s"\n' % mcp)
+        (fake_home / ".codex/config.toml").write_text(codex_own)
         self.assertEqual(self.invoke([str(ROOT / "install.sh")], env=env).returncode, 0)
         self.assertEqual(json.loads((fake_home / ".gemini/config/mcp_config.json").read_text()), own)
+        self.assertEqual((fake_home / ".codex/config.toml").read_text(), codex_own)
         self.assertEqual(self.invoke([str(ROOT / "install.sh"), "--mcp"], env=env).returncode, 2)
 
         uninst = self.invoke([str(ROOT / "install.sh"), "--uninstall"], env=env)
@@ -1226,6 +1232,9 @@ class MultiHostTests(RunCase):
         init = {"type": "system", "subtype": "init", "session_id": "ext-session", "model": "claude-sample"}
         stream = [init] + [dict(e, session_id="ext-session") for e in earlier + failing]
         (self.artifacts / "claude-ext-loop/events.jsonl").write_text("".join(json.dumps(e) + "\n" for e in stream))
+        # Ended already: repeated failures cannot change its state, so ls keeps to the tail.
+        self.external("claude-ext-ended", "claude", state="failed", exit_code=1)
+        (self.artifacts / "claude-ext-ended/events.jsonl").write_text("".join(json.dumps(e) + "\n" for e in stream))
 
         self.put("sessions", "agy-host-long", dict(
             schema=1, host="agy", session_id="agy-host-long", cwd=str(self.work),
@@ -1273,6 +1282,9 @@ class MultiHostTests(RunCase):
                 self.assertEqual(listed[rid]["title"], shown["title"])
         # No title in the database: both take it from the brief on the first line.
         self.assertEqual(listed["agy-sub-agy-long"]["title"], "Find the bug")
+        self.assertIsNotNone(listed["claude-ext-loop"]["steps"])
+        self.assertIsNone(listed["claude-ext-ended"]["steps"])
+        self.assertEqual(listed["claude-ext-ended"]["state"], "failed")
         # The mixed run is judged from the tail alone, which lacks the first timestamp:
         # ls dates it by the file's creation.
         if hasattr(logs["mixed"].stat(), "st_birthtime"):
@@ -1308,18 +1320,15 @@ class MultiHostTests(RunCase):
         locked.chmod(0)
         self.addCleanup(locked.chmod, 0o755)
         self.external("codex-ok")
+        # A run of a session nobody registered: its Gemini presence lock is looked up too.
+        self.external("codex-ghost", parent_host="agy", parent_session="ghost", started_at=self.now - 5000)
         listing = self.cli("ls", "--json", env=env)
         self.assertEqual(listing.returncode, 0, listing.stderr)
         result = json.loads(listing.stdout)
-        self.assertEqual([r["id"] for r in result["runs"]], ["codex-ok"])
-        # Python 3.9's Path.exists() raises PermissionError there (a warning per source);
-        # newer ones answer False (the source looks empty).
-        if result["warnings"]:
-            self.assertEqual([w.split("：")[0] for w in result["warnings"]],
-                             ["Codex 子代理读取失败", "Gemini 子代理读取失败"])
-            self.assertIn("Permission denied", result["warnings"][0])
-        self.assertEqual(self.cli("show", "codex-sub-anything", env=env).returncode,
-                         1 if result["warnings"] else 3)
+        self.assertEqual(sorted(r["id"] for r in result["runs"]), ["codex-ghost", "codex-ok"])
+        self.assertEqual([w.split("：")[0] for w in result["warnings"]], ["Codex 子代理读取失败", "Gemini 子代理读取失败"])
+        self.assertIn("Permission denied", result["warnings"][0])
+        self.assertEqual(self.cli("show", "codex-sub-anything", env=env).returncode, 1)
 
     def test_stop_command_graceful_force_safety_and_errors(self):
         # 1. Graceful stop of a live codex-run wrapper via SIGTERM.
@@ -1468,6 +1477,24 @@ class MultiHostTests(RunCase):
         started = [int(pid) for pid in workers.read_text().split()]
         self.assertGreater(len(started), 1)
         self.assertGone(record["child_pid"], *started)
+
+    def test_force_stop_from_inside_the_run_is_refused(self):
+        out = self.base / "inside.json"
+        script = ('id=$(basename "$AGENT_RUNS_REGISTRY"/runs/codex-*.json .json); '
+                  '%s %s stop "$id" --force --timeout 0 --json > "$1.tmp"; echo "$?" >> "$1.tmp"; mv "$1.tmp" "$1"'
+                  % (sys.executable, CLI))
+        proc, record = self.start_held_codex_run(STUB_SHELL='set -- "%s"; %s' % (out, script))
+        deadline = time.monotonic() + 5.0
+        while not out.exists():
+            self.assertLess(time.monotonic(), deadline, "the stop from inside did not return")
+            time.sleep(0.02)
+        reply, code = out.read_text().splitlines()
+        self.assertEqual((json.loads(reply)["message"], code), ("不能在这个 run 自己的进程树里强制停止它", "1"))
+        states = subprocess.run(["/bin/ps", "-o", "stat=", "-p", "%d,%d" % (proc.pid, record["child_pid"])],
+                                capture_output=True, text=True).stdout.split()
+        self.assertEqual(len(states), 2)
+        self.assertFalse(any("T" in state for state in states), states)
+        self.assertIsNone(proc.poll())
 
     def test_timestamp_helper_stops_when_the_wrapper_is_killed(self):
         proc, record = self.start_held_codex_run()
