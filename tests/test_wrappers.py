@@ -496,6 +496,27 @@ class AgentRunTests(RunCase):
                     result = self.invoke([wrapper, "Task", option])
                     self.assertEqual((result.returncode, result.stderr), (2, "%s: %s 缺少取值\n" % (wrapper, option)))
 
+    def test_codex_bypasses_the_proxy_it_inherits(self):
+        # Claude Code passes its HTTP(S)_PROXY (the user's relay) to what it starts; Codex's
+        # Responses WebSocket cannot get through it. Codex's own shell commands get their
+        # proxy from ~/.codex/config.toml, not from this environment.
+        seen = self.base / "proxy.json"
+        proxy = "http://127.0.0.1:9"
+        for wrapper, no_proxy, expected in (("codex-run", "", "*"), ("codex-run", None, "*"),
+                                            ("codex-run", "localhost", "localhost"), ("agy-run", "", "")):
+            with self.subTest(wrapper=wrapper, no_proxy=no_proxy):
+                env = dict(self.env, HTTPS_PROXY=proxy, STUB_PROXY=str(seen))
+                for name in ("NO_PROXY", "no_proxy"):
+                    env.pop(name, None)
+                    if no_proxy is not None:
+                        env[name] = no_proxy
+                result = self.invoke([wrapper, "-o", str(self.base / ("p-%s-%s" % (wrapper, no_proxy))),
+                                      "--no-preamble", "Sample task."], env=env)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(json.loads(seen.read_text()),
+                                 {"HTTPS_PROXY": proxy, "NO_PROXY": expected,
+                                  "no_proxy": None if no_proxy is None and wrapper != "codex-run" else expected})
+
     def test_user_runner_with_prompt_on_stdin_plain_text_and_env(self):
         (self.tools / "toolx").symlink_to(FIXTURES / "fake-agent")
         output = self.base / "toolx.out"

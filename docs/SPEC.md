@@ -120,6 +120,8 @@ _registry/
 
 hook 永远退出 0；Claude / Codex hook 不向 stdout 输出，`agy-*` hook 始终向 stdout 输出 `{}`。三个包装脚本运行外部 agent 时设置 `AGENT_RUNS_EXTERNAL=1`，使 `SessionStart` hook 跳过向 `sessions/` 写入非交互外部会话记录，避免污染主控会话登记。
 
+`codex-run` 在 `NO_PROXY` 与 `no_proxy` 都为空时把两者设为 `*`，让 Codex 自身直连：Claude Code 会把自己的 `HTTP(S)_PROXY`（用户的网络中继）传给它启动的命令，Codex 的 Responses WebSocket 经这个中继连不上（`failed to connect to Responses WebSocket`）。Codex 执行的命令另按 `~/.codex/config.toml` 的 `shell_environment_policy` 设代理，不受影响。要让 Codex 走代理，给 `NO_PROXY` 一个非空值（如 `localhost`）。
+
 ### 1.4 `agent-run` 与 `runners.json`
 
 `agent-run RUNNER [选项] [PROMPT...]` 按声明调起任意非交互 CLI；`agent-run --list` 列出声明及是否已安装。选项与其他包装脚本一致（`-C`、`-m`、`-e`、`--mode`、`-r ID|last`、`-o`、`-T`、`-f`、`--no-preamble`、`--dry-run`），另有 `-a ARG`（原样追加给该 CLI，可重复）。runner 没有声明的选项直接拒绝（退出码 2），不登记。`--list` 判断是否已安装时与启动前一样带着声明的 `env` 查找；写坏的单条声明只显示为未安装，文件本身不是对象时退出码 2。产物、stderr 启动行（`agent-run: runner=… model=… mode=… workdir=… run_dir=…`）与 stdout 结束输出（`== agent-run <runner> finished ==`、`exit:`、`run_dir:`、`session:`（可续接时附续接命令）、`final.md` 全文；没有最终答复时先列解析出的错误（如 opencode 的 error 事件，它不写 stderr），再列 stderr.log 末尾）同其他包装脚本。

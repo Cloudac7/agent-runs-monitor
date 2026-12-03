@@ -29,6 +29,9 @@ usage() {
   --dry-run     只打印将执行的命令
   -h            帮助
 
+NO_PROXY 与 no_proxy 都为空时，Codex 自身直连（设为 *），不走继承来的 HTTP(S)_PROXY；
+要让它走代理，给 NO_PROXY 一个非空值（如 localhost）。
+
 产物（在产物目录中）: prompt.md  events.jsonl  stderr.log  final.md  session.txt
 结束时 stdout 打印 run_dir / session / exit 以及 final.md 全文。
 EOF
@@ -187,6 +190,13 @@ if [ "$DRYRUN" = 1 ]; then
     printf '%q ' "${CMD[@]}"; echo
   fi
   exit 0
+fi
+
+# Claude Code 把它的 HTTP(S)_PROXY（用户的网络中继）传给它启动的命令，Codex 的 Responses WebSocket
+# 经这个中继连不上（实测 2026-12-03）。NO_PROXY 两种写法都空时让 Codex 自身直连；它执行的命令
+# 另按 ~/.codex/config.toml 的 shell_environment_policy 设代理，不受影响。
+if [ -z "${NO_PROXY:-}${no_proxy:-}" ]; then
+  export NO_PROXY='*' no_proxy='*'
 fi
 
 echo "codex-run: model=$MODEL effort=$EFFORT sandbox=$SANDBOX workdir=$WORKDIR run_dir=$OUTDIR" >&2
