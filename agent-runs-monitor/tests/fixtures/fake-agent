@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Installed as codex and agy in the test PATH."""
+"""Installed as codex, agy, claude and opencode in the test PATH."""
+import json
 import os
 from pathlib import Path
 import signal
@@ -8,8 +9,14 @@ import time
 
 kind = Path(sys.argv[0]).name
 fixture = Path(__file__).resolve().with_name(kind + ".jsonl")
-if not os.path.samestat(os.stat(os.devnull), os.fstat(0)):
+if "STUB_ARGV" in os.environ:  # the arguments the wrapper built
+    Path(os.environ["STUB_ARGV"]).write_text(json.dumps(sys.argv[1:]))
+if "STUB_STDIN" in os.environ:  # a runner that takes its prompt on stdin
+    Path(os.environ["STUB_STDIN"]).write_text(sys.stdin.read())
+elif not os.path.samestat(os.stat(os.devnull), os.fstat(0)):
     sys.exit("expected /dev/null on stdin")
+if "STUB_ENV" in os.environ:  # a variable the runner declares
+    Path(os.environ["STUB_ENV"]).write_text(os.environ.get("RUNNER_SAMPLE", ""))
 if "STUB_SIGNAL_LOG" in os.environ:
     def received(number, frame):
         time.sleep(0.04)

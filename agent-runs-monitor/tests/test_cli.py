@@ -959,6 +959,48 @@ class MultiHostTests(RunCase):
                          [("tool", "read_file /tmp/sample.txt", "ok", 3.0),
                           ("message", "Report from Gemini.", "ok", 0)])
 
+    def test_runs_of_other_clis_read_with_their_parser(self):
+        events = (FIXTURES / "opencode.jsonl").read_text()
+        cases = {
+            # A clean finish ends on reason "stop"; any other reason did not finish.
+            "oc-stop": (events, {}, ("done", None)),
+            "oc-length": (events.replace('"reason": "stop"', '"reason": "length"'), {}, ("failed", "结果状态 length")),
+            # An error event fails the run even when the CLI exits 0.
+            "oc-error": ((FIXTURES / "opencode-error.jsonl").read_text(), {}, ("failed", "Model unavailable: sample/none")),
+            "oc-running": (events, dict(state="running", exit_code=None, ended_at=None), ("running", None)),
+        }
+        for ident, (text, changes, outcome) in cases.items():
+            self.external(ident, "opencode", fixture="opencode.jsonl", parser="opencode", resumable=True,
+                          mode="default", sandbox=None, **changes)
+            (self.artifacts / ident / "events.jsonl").write_text(text)
+        # A run of an unknown kind without a parser (a record from before parsers were
+        # recorded) and one declared "text": every line is model output.
+        for ident, extra in (("legacy", {}), ("plain", dict(parser="text", resumable=False))):
+            self.external(ident, "toolx", fixture="opencode.jsonl", **extra)
+            (self.artifacts / ident / "events.jsonl").write_text("Working...\n\nAll done.\n")
+        listed = {r["id"]: r for r in self.data("ls")["runs"]}
+        for ident, (_, _, outcome) in cases.items():
+            with self.subTest(run=ident):
+                self.assertEqual((listed[ident]["state"], listed[ident]["state_reason"]), outcome)
+                self.assertEqual(listed[ident]["resume_cmd"],
+                                 'agent-run opencode -C %s -r ses_sample "..."' % shlex.quote(str(self.work)))
+        self.assertEqual(listed["oc-running"]["current"], dict(kind="message", text="Sample result."))
+        for ident in ("legacy", "plain"):
+            shown = self.data("show", ident)
+            self.assertEqual([(s["kind"], s["text"]) for s in shown["timeline"]],
+                             [("message", "Working..."), ("message", "All done.")])
+            self.assertIsNone(shown["resume_cmd"])
+        digest = self.cli("digest", "opencode", str(self.artifacts / "oc-stop/events.jsonl"))
+        self.assertEqual(json.loads(digest.stdout), dict(session="ses_sample", final="Sample result.", status="stop",
+                                                         error=None))
+        digest = self.cli("digest", "opencode", str(self.artifacts / "oc-error/events.jsonl"))
+        self.assertEqual(json.loads(digest.stdout), dict(session="ses_sample", final=None, status=None,
+                                                         error="Model unavailable: sample/none"))
+        digest = self.cli("digest", "text", str(self.artifacts / "plain/events.jsonl"))
+        self.assertEqual(json.loads(digest.stdout), dict(session=None, final="Working...\n\nAll done.\n", status=None,
+                                                         error=None))
+        self.assertEqual(self.cli("digest", "codex", "x").returncode, 2)
+
     def test_install_and_uninstall_three_hosts_isolated(self):
         fake_home = self.base / "install-home"
         (fake_home / ".claude/scripts").mkdir(parents=True)
@@ -975,7 +1017,7 @@ class MultiHostTests(RunCase):
         env = dict(HOME=str(fake_home), PATH=os.environ["PATH"], LC_ALL="zh_CN.UTF-8")
         inst = self.invoke([str(ROOT / "install.sh")], env=env)
         self.assertEqual(inst.returncode, 0, inst.stderr)
-        for name in ("codex-run", "agy-run", "claude-run"):
+        for name in ("codex-run", "agy-run", "claude-run", "agent-run"):
             self.assertEqual(os.readlink(fake_home / ".local/bin" / name), str(ROOT / "scripts" / name))
             self.assertEqual(os.readlink(fake_home / ".claude/scripts" / name), str(ROOT / "scripts" / name))
         self.assertEqual(os.readlink(fake_home / ".local/bin/agent-runs"), str(ROOT / "bin/agent-runs"))

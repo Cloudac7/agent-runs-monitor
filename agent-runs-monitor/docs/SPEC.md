@@ -1,14 +1,15 @@
 # agent-runs-monitor 规格（v1.1：P1 数据层 + P2/P3 Herdr 面板）
 
 目标：在 Herdr 右侧面板里看到 Claude Code、Gemini（`agy`）、Codex CLI 三类主控会话派出的所有 agent 的实时情况：
-包括三端各自的内置子代理，以及通过包装脚本调起的外部 agent（`codex-run`、`agy-run`、`claude-run`）。
+包括三端各自的内置子代理，以及通过包装脚本调起的外部 agent（`codex-run`、`agy-run`、`claude-run`，以及按声明调起其他 CLI 的 `agent-run`）。
 
 ## 0. 组成与边界
 
 | 部分 | 路径 | 说明 |
 |---|---|---|
 | 包装脚本 | `scripts/codex-run`、`scripts/agy-run`、`scripts/claude-run` | 非交互调起 Codex / agy / Claude CLI，统一运行登记、`-T` 标题、信号处理 |
-| 登记助手 | `scripts/agent-run-registry.sh` | 三个包装脚本 `source` 的共用函数 |
+| 通用包装脚本 | `scripts/agent-run`、`scripts/runners.json` | 按 runners.json 的声明调起其他 CLI（内置 opencode），登记与输出同上（见 1.4） |
+| 登记助手 | `scripts/agent-run-registry.sh` | 各包装脚本 `source` 的共用函数 |
 | CLI | `bin/agent-runs` | Python 3.9+，只用标准库；单文件 |
 | 测试 | `tests/` | `python3 -m unittest discover -s tests`；不依赖 pytest |
 | Herdr mod | `herdr/agent-runs/` | `mod.json` + `main.js`（gpui-kit），只通过 CLI 取数据 |
@@ -40,7 +41,7 @@ _registry/
 {
   "schema": 1,
   "run_id": "codex-20261202-153000-12345",
-  "kind": "codex",                      // codex | agy | claude
+  "kind": "codex",                      // codex | agy | claude | agent-run 的 runner 名（如 opencode）
   "mode": "exec",                       // codex: exec | review | resume；agy: auto | accept-edits | plan；claude: auto | acceptEdits | plan | dontAsk | bypassPermissions | manual
   "title": "后端：agent-runs CLI",
   "state": "running",                   // running | done | failed | killed
@@ -70,11 +71,13 @@ _registry/
 }
 ```
 
+`agent-run` 的记录另有两项（由包装脚本经 `REGISTRY_EXTRA` 并入）：`"parser"`（`claude | opencode | text`，CLI 据此解析 events.jsonl）与 `"resumable"`（runner 声明了 `resume` 时为 true，CLI 据此给出 `resume_cmd`）；`mode` 为所用的 `--mode` 取值（未声明 modes 时为 `"default"`）。没有 `parser` 的记录按 `kind` 选解析器，未知 `kind` 按 `text`。
+
 状态写入时机：
 - 启动：在 prompt.md 写好、命令即将执行时写 `state=running`（此时 child_pid 可为 null），子进程起来后立即回填 `child_pid`。
 - 正常结束：`exit_code==0` → `done`，否则 `failed`；回填 `ended_at`、`exit_code`、`external_session`。
 - 收到 TERM/INT/HUP：把信号转发给子进程，等它退出，写 `killed`、`signal`、`ended_at`，以 128+信号号退出。
-  为此子进程改为后台启动 + `wait`（bash 在前台子进程运行时会推迟 trap）；stdin 仍是 `/dev/null`，重定向不变。
+  为此子进程改为后台启动 + `wait`（bash 在前台子进程运行时会推迟 trap）；stdin 仍是 `/dev/null`（声明 `"prompt": "stdin"` 的 runner 改为 prompt.md），重定向不变。
 - SIGKILL 无法登记，由 CLI 推断为 `orphaned`（见 3.2）。
 
 ### 1.2 `-T TITLE`（三个脚本都支持）
@@ -115,6 +118,34 @@ _registry/
 
 hook 永远退出 0；Claude / Codex hook 不向 stdout 输出，`agy-*` hook 始终向 stdout 输出 `{}`。三个包装脚本运行外部 agent 时设置 `AGENT_RUNS_EXTERNAL=1`，使 `SessionStart` hook 跳过向 `sessions/` 写入非交互外部会话记录，避免污染主控会话登记。
 
+### 1.4 `agent-run` 与 `runners.json`
+
+`agent-run RUNNER [选项] [PROMPT...]` 按声明调起任意非交互 CLI；`agent-run --list` 列出声明及是否已安装。选项与其他包装脚本一致（`-C`、`-m`、`-e`、`--mode`、`-r ID|last`、`-o`、`-T`、`-f`、`--no-preamble`、`--dry-run`），另有 `-a ARG`（原样追加给该 CLI，可重复）。runner 没有声明的选项直接拒绝（退出码 2），不登记。产物、stderr 启动行（`agent-run: runner=… model=… mode=… workdir=… run_dir=…`）与 stdout 结束输出（`== agent-run <runner> finished ==`、`exit:`、`run_dir:`、`session:`（可续接时附续接命令）、`final.md` 全文；没有最终答复时先列解析出的错误（如 opencode 的 error 事件，它不写 stderr），再列 stderr.log 末尾）同其他包装脚本。
+
+声明来自两处，同名时整条以后者为准：脚本旁的 `runners.json`（内置），`$AGENT_RUNS_RUNNERS` 或 `~/.config/agent-runs/runners.json`（用户）。runner 名只能含字母、数字、`-`、`_`，且不能是 `codex`、`agy`、`claude`（它们有专用脚本）。
+
+```json
+{
+  "opencode": {
+    "description": "OpenCode（opencode run）",                      // --list 里显示
+    "command": ["opencode", "run", "--format", "json", "--standalone"], // 必填：可执行文件与固定参数
+    "prompt": ["{}"],              // 提示在命令行上的写法，{} 换成提示全文；"stdin" 表示从标准输入给；缺省 ["{}"]
+    "model": ["-m", "{}"],         // -m 的写法；未声明则拒绝 -m
+    "effort": null,                // -e 的写法；未声明则拒绝 -e
+    "modes": {"default": [], "auto": ["--auto"], "plan": ["--agent", "plan"]},  // --mode 的取值与参数
+    "default_mode": "default",     // 不给 --mode 时所用
+    "resume": ["-s", "{}"],        // -r ID；未声明则不可续接
+    "resume_last": ["-c"],         // -r last
+    "env": {},                     // 额外环境变量
+    "parser": "opencode"           // claude（stream-json）| opencode | text；缺省 text
+  }
+}
+```
+
+命令行按 `command` + `model` + `effort` + 所选 mode + `resume`/`resume_last` + `-a` 的参数 + `prompt` 拼出。结束后包装脚本调用 `agent-runs digest <parser> events.jsonl` 取会话 id、最终答复（写入 final.md）、结果状态和错误，与列表用同一套解析。
+
+内置的 opencode 用 `--standalone`：私有服务进程是包装脚本的后代，停止时随之结束（默认的后台服务不是）。非交互运行时 opencode 会自动拒绝需要询问的权限：`default` 按用户配置，`auto` 批准未明确拒绝的权限，`plan` 用只读的 plan agent。
+
 ## 2. CLI：`agent-runs`
 
 ```
@@ -122,6 +153,7 @@ agent-runs ls   [--json] [--terminal T] [--session SID] [--since DUR | --all]
                 [--quiet-after S] [--stall-after S] [--reconnect-stall S]
 agent-runs show <id> [--json] [--events N]
 agent-runs stop <id> [--force] [--timeout S] [--json]
+agent-runs digest <claude|opencode|text> <events.jsonl>   # agent-run 用：{"session","final","status","error"}
 agent-runs hook session-start          # Claude SessionStart（读 stdin，stdout 为空）
 agent-runs hook ping                   # Claude SubagentStart/Stop、Codex SubagentStop
 agent-runs hook agy-session-start      # agy SessionStart（读 stdin，stdout 输出 {}）
@@ -253,8 +285,17 @@ agent-runs hook codex-session-start    # Codex SessionStart（读 stdin，stdout
 - 状态：按 `thread_turns` 最新一条的 `status` 判定：`completed`→`done`、`failed`→`failed`、`interrupted`→`killed`（原因“已中断”）、`inProgress` 或无 turn→若所属父会话已结束判 `orphaned`，否则按 `last_event_at` 套用 `running`/`quiet`/`stalled`（未登记且超 `stall_after` 判 `orphaned`）。
 - 步骤与详情：`ls` 只查步数与最后一条 `thread_items`；`show` 取最近 N 条 `thread_items`（`commandExecution`、`agentMessage`、`reasoning`、`mcpToolCall`、`webSearch`、`fileChange`、`imageView`、`userMessage`、`subAgentActivity`、`collabAgentToolCall` 等），`final_preview` 取 `final_agent_item_id` 或最后一条 `agentMessage`；若 `rollout_path` 存在，尾读 `token_count` 汇总 tokens，必要时首读非加密 `agent_message` 补简报。
 
-**通用自定义 CLI（`GenericLog` 兜底）**
-- 任何非内置 `kind` 的外部运行回退到 `GenericLog`：支持标准 step JSON 行（`{"type":"step","kind":"command|tool|message|reasoning|error|other","text":...,"status":...,"at":...}`），也兼容普通 JSON 或纯文本行（按 `message` 步骤展示）。自定义 `kind` 的 `resume_cmd` 固定为 `null`。
+**OpenCode `events.jsonl`**（`opencode run --format json`，parser `opencode`）
+- 每行一个完成的 part，都带 `sessionID`（→ external session）与毫秒 `timestamp`。
+- `tool_use`：`part.tool` 为 `bash`/`shell` → command（text 取 `state.input.command`），其他 → tool（text = 工具名 + 路径类或第一个字符串参数）。`state.status`：`completed` → ok（`state.metadata.metadata.exit` 非 0 → error，detail "退出码 N"）；`error` → error，detail 取 `state.error`；`pending`/`running` → running。耗时取 `state.time.end - start`。
+- `text` → message（同时累积为最终答复：最后一次工具调用之后的文本）；`reasoning` → reasoning；耗时取 `part.time`。
+- `step_finish` → 累加 tokens（`tokens.input`、`output`、`cache.read`→cached、`reasoning`），`reason` 记为结果状态，结束时不是 `stop` 判 failed。
+- `error`（如模型不可用）→ error 步骤，并使已结束的 run 判 failed（原因为错误消息）。
+
+**纯文本（parser `text`，以及未知 `kind` 的旧记录）**
+- 每个非空行是一条 message 步骤；最终答复为 stdout 全文；没有会话 id。
+
+`resume_cmd`：`codex`/`agy`/`claude` 为 `<kind>-run -C <workdir> -r <session> "..."`；`agent-run` 的 run 在 `resumable` 且有会话 id 时为 `agent-run <kind> -C <workdir> -r <session> "..."`；其余为 `null`。
 
 **Gemini（`agy`）内置子代理**（`$ANTIGRAVITY_APP_DATA_DIR`，缺省 `~/.gemini/antigravity-cli`）
 - 发现：以只读查询模式读取 `conversation_summaries.db` 中 `parent_conversation_id`（或 `conversation_parents`）非空的记录，配合 `brain/<conversation_id>/.system_generated/logs/transcript.jsonl`。
@@ -271,7 +312,7 @@ agent-runs hook codex-session-start    # Codex SessionStart（读 stdin，stdout
   - 否则按 `now - last_event_at`：`< quiet_after` → `running`；`< stall_after` → `quiet`；否则 `stalled`。
   - 若当前处于 `running` 或 `quiet`，进一步检查最近 12 步中的动作步骤（`command | tool | error`，排除 `Reconnecting` 错误，跳过穿插的 `message`/`reasoning`）：若末尾连续出现 `>= 3` 次规范化文本相同的失败步骤，判为 `stalled`（reason `"连续 N 次重复失败：<摘要>"`）。
 - 不存活 → `orphaned`（reason "进程已不在，未登记结束"）。
-- 登记为 `done`：`exit_code==0`，且（agy）`result.status` 为 SUCCESS /（外部 claude）为 success、`final.md` 非空 → `done`；final.md 为空 → `failed`（reason "没有最终答复"）。
+- 登记为 `done`：`exit_code==0`，且（agy）`result.status` 为 SUCCESS /（外部 claude 与 parser claude）为 success /（parser opencode）最后的 `reason` 为 stop、没有 `error` 事件、`final.md` 非空 → `done`；final.md 为空 → `failed`（reason "没有最终答复"）。
 - 登记为 `failed` → `failed`（reason "退出码 N"）；`killed` → `killed`（reason "收到 SIGTERM" 等）。
 
 内置子代理（Claude / Codex / agy）：
@@ -290,7 +331,7 @@ agent-runs hook codex-session-start    # Codex SessionStart（读 stdin，stdout
 | stalled（重复失败） | `连续 N 次重复失败：<摘要>` |
 | failed（exit≠0） | `退出码 N` |
 | failed（无最终答复） | `没有最终答复` |
-| failed（agy result 非成功） | `结果状态 <status>` |
+| failed（agy / claude / opencode 结果非成功） | `结果状态 <status>` |
 | killed | `收到 SIGTERM`（按 signal） |
 | orphaned（外部） | `进程异常退出，未正常结束` |
 | orphaned（Claude） | `所属会话已结束，子代理未完成` |

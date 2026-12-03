@@ -1,0 +1,1 @@
+{"type": "error", "timestamp": 1767254400000, "sessionID": "ses_sample", "error": {"type": "provider.no-route", "message": "Model unavailable: sample/none"}}

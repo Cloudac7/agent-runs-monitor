@@ -1,0 +1,17 @@
+{
+  "opencode": {
+    "description": "OpenCode（opencode run）",
+    "command": ["opencode", "run", "--format", "json", "--standalone"],
+    "prompt": ["{}"],
+    "model": ["-m", "{}"],
+    "modes": {
+      "default": [],
+      "auto": ["--auto"],
+      "plan": ["--agent", "plan"]
+    },
+    "default_mode": "default",
+    "resume": ["-s", "{}"],
+    "resume_last": ["-c"],
+    "parser": "opencode"
+  }
+}

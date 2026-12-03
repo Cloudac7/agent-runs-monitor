@@ -30,6 +30,8 @@ class RunCase(unittest.TestCase):
         for kind in ("codex", "agy", "claude"):
             (self.tools / kind).symlink_to(FIXTURES / "fake-agent")
             (self.tools / (kind + "-run")).symlink_to(ROOT / "scripts" / (kind + "-run"))
+        (self.tools / "opencode").symlink_to(FIXTURES / "fake-agent")
+        (self.tools / "agent-run").symlink_to(ROOT / "scripts/agent-run")
         (self.tools / "ps").symlink_to(FIXTURES / "ps")
         self.codex_home = self.base / "codex"
         self.agy_home = self.base / "agy"

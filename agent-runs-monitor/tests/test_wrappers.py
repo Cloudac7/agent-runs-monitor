@@ -1,6 +1,7 @@
 import json
 import os
 from pathlib import Path
+import shlex
 import shutil
 import signal
 import subprocess
@@ -272,3 +273,150 @@ class WrapperTests(RunCase):
         record = json.loads(path.read_bytes())
         self.assertEqual((record["state"], record["exit_code"]), ("done", 0))
         self.assertIsInstance(record["child_pid"], int)
+
+
+class AgentRunTests(RunCase):
+    def agent_run(self, *args, env=None):
+        return self.invoke(["agent-run", *args], env=env)
+
+    def runners(self, declarations):
+        path = self.base / "runners.json"
+        path.write_text(json.dumps(declarations))
+        return dict(AGENT_RUNS_RUNNERS=str(path))
+
+    def record(self, prefix):
+        record, = [json.loads(p.read_bytes()) for p in (self.registry / "runs").glob(prefix + "-*.json")]
+        return record
+
+    def test_opencode_run_is_recorded_parsed_and_reported_like_the_others(self):
+        out, argv = self.base / "oc", self.base / "argv.json"
+        result = self.agent_run("opencode", "-o", str(out), "--no-preamble", "Sample task.",
+                                env=dict(STUB_ARGV=str(argv)))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(argv.read_text()), ["run", "--format", "json", "--standalone", "Sample task."])
+        self.assertEqual(result.stderr, "agent-run: runner=opencode model=default mode=default workdir=%s run_dir=%s\n"
+                         % (self.work, out))
+        self.assertEqual(result.stdout,
+                         "== agent-run opencode finished ==\nexit:    0   status: stop\nrun_dir: %s\n"
+                         'session: ses_sample   (续接: agent-run opencode -C %s -r ses_sample "...")\n'
+                         "--- final.md ---\nSample result.\n" % (out, self.work))
+        record = self.record("opencode")
+        self.assertEqual({k: record[k] for k in ("kind", "mode", "title", "state", "exit_code", "external_session",
+                                                  "result_status", "parser", "resumable", "final_bytes")},
+                         dict(kind="opencode", mode="default", title="Sample task.", state="done", exit_code=0,
+                              external_session="ses_sample", result_status="stop", parser="opencode",
+                              resumable=True, final_bytes=len("Sample result.")))
+        self.assertEqual((out / "final.md").read_text(), "Sample result.")
+        self.assertEqual((out / "session.txt").read_text(), "ses_sample\n")
+        shown = self.data("show", record["run_id"])
+        self.assertEqual((shown["state"], shown["kind"]), ("done", "opencode"))
+        self.assertEqual(shown["resume_cmd"], "agent-run opencode -C %s -r ses_sample \"...\"" % shlex.quote(str(self.work)))
+        self.assertEqual([(s["kind"], s["text"], s["status"], s["duration_s"], s["detail"]) for s in shown["timeline"]],
+                         [("reasoning", "Read the file first.", "ok", 0.3, None),
+                          ("tool", "read /tmp/sample.txt", "ok", 0.4, None),
+                          ("command", "make test", "error", 0.9, "退出码 1"),
+                          ("message", "Sample result.", "ok", 0.8, None)])
+        self.assertEqual(shown["tokens"], dict(input=1050, output=44, cached=1000, reasoning=6))
+
+    def test_options_map_to_what_the_runner_declares(self):
+        argv = self.base / "argv.json"
+        for options, added in ((["-m", "provider/model"], ["-m", "provider/model"]),
+                               (["--mode", "auto"], ["--auto"]),
+                               (["--mode", "plan"], ["--agent", "plan"]),
+                               (["-r", "ses_1"], ["-s", "ses_1"]),
+                               (["-r", "last"], ["-c"]),
+                               (["-a", "--thinking", "-a", "--variant=high"], ["--thinking", "--variant=high"])):
+            with self.subTest(options=options):
+                result = self.agent_run("opencode", *options, "--no-preamble", "Task", env=dict(STUB_ARGV=str(argv)))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(json.loads(argv.read_text()), ["run", "--format", "json", "--standalone", *added, "Task"])
+        dry = self.agent_run("opencode", "--dry-run", "-o", str(self.base / "dry"), "-m", "provider/model", "Task")
+        self.assertEqual(dry.returncode, 0, dry.stderr)
+        self.assertEqual(dry.stdout, "cd %s &&\nopencode run --format json --standalone -m provider/model "
+                         "\\<prompt:\\ %s\\> \n" % (self.work, (self.base / "dry/prompt.md")))
+        self.assertIn("[Run mode]", (self.base / "dry/prompt.md").read_text())
+
+    def test_declaration_and_option_errors_register_nothing(self):
+        env = self.runners({"bad": {"command": "x"}, "codex": {"command": ["codex"]},
+                            "gone": {"command": ["no-such-tool"]}, "odd": {"command": ["opencode"], "modes": {"a": "x"}},
+                            "fmt": {"command": ["opencode"], "parser": "xml"},
+                            "env": {"command": ["opencode"], "env": {"A": 1}}})
+        for argv, code, message in (
+                (["nosuch", "t"], 2, "没有名为 nosuch 的 runner"),
+                (["opencode", "-e", "high", "t"], 2, "runner opencode 不支持 -e"),
+                (["opencode", "--mode", "yolo", "t"], 2, "--mode 只接受 auto|default|plan"),
+                (["bad", "t"], 2, "缺少 command"),
+                (["codex", "t"], 2, "请用专用包装脚本 codex-run"),
+                (["odd", "t"], 2, "都须是字符串数组"),
+                (["fmt", "t"], 2, "parser 只能是"),
+                (["env", "t"], 2, "env 须是"),
+                (["gone", "t"], 127, "找不到 no-such-tool 命令"),
+                (["opencode"], 2, "缺少任务提示"),
+                ([], 2, "第一个参数须是 runner 名")):
+            with self.subTest(argv=argv):
+                result = self.agent_run(*argv, env=env)
+                self.assertEqual(result.returncode, code, result.stderr)
+                self.assertIn(message, result.stderr)
+        self.assertFalse((self.registry / "runs").exists())
+        self.assertFalse(self.artifacts.exists())
+
+    def test_user_runner_with_prompt_on_stdin_plain_text_and_env(self):
+        (self.tools / "toolx").symlink_to(FIXTURES / "fake-agent")
+        output = self.base / "toolx.out"
+        output.write_text("Working...\nAll done.\n")
+        env = self.runners({"toolx": {"description": "Sample tool", "command": ["toolx", "--quiet"],
+                                      "prompt": "stdin", "parser": "text", "env": {"RUNNER_SAMPLE": "on"}}})
+        files = {name: self.base / (name + ".txt") for name in ("argv", "stdin", "env")}
+        out = self.base / "tx"
+        result = self.agent_run("toolx", "-o", str(out), "--no-preamble", "Sample task.",
+                                env=dict(env, STUB_EVENTS=str(output), STUB_ARGV=str(files["argv"]),
+                                         STUB_STDIN=str(files["stdin"]), STUB_ENV=str(files["env"])))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(files["argv"].read_text()), ["--quiet"])
+        self.assertEqual((files["stdin"].read_text(), files["env"].read_text()), ("Sample task.\n", "on"))
+        self.assertEqual(result.stdout, "== agent-run toolx finished ==\nexit:    0\nrun_dir: %s\nsession: unknown\n"
+                         "--- final.md ---\nWorking...\nAll done.\n" % out)
+        record = self.record("toolx")
+        self.assertEqual((record["parser"], record["resumable"], record["external_session"], record["state"]),
+                         ("text", False, None, "done"))
+        shown = self.data("show", record["run_id"])
+        self.assertEqual([(s["kind"], s["text"]) for s in shown["timeline"]],
+                         [("message", "Working..."), ("message", "All done.")])
+        self.assertIsNone(shown["resume_cmd"])
+        listed = self.agent_run("--list", env=env).stdout.splitlines()
+        self.assertIn("toolx\t已安装\tSample tool", listed)
+        self.assertIn("opencode\t已安装\tOpenCode（opencode run）", listed)
+        # The user's declaration replaces the built-in one of the same name.
+        env = self.runners({"opencode": {"command": ["no-such-tool"], "description": "Mine"}})
+        self.assertIn("opencode\t未安装\tMine", self.agent_run("--list", env=env).stdout.splitlines())
+
+    def test_failed_run_and_stop(self):
+        out = self.base / "fail"
+        result = self.agent_run("opencode", "-o", str(out), "--no-preamble", "t",
+                                env=dict(STUB_EVENTS=str(FIXTURES / "opencode-error.jsonl"), STUB_EXIT="1"))
+        self.assertEqual(result.returncode, 1)
+        self.assertTrue(result.stdout.endswith("--- 无最终答复；错误 ---\nModel unavailable: sample/none\n"
+                                               "--- stderr.log 末尾 ---\nSample diagnostic.\n"), result.stdout)
+        failed = self.data("show", self.record("opencode")["run_id"])
+        self.assertEqual((failed["state"], failed["state_reason"], failed["external_session"]),
+                         ("failed", "退出码 1", "ses_sample"))
+        self.assertEqual([(s["kind"], s["text"]) for s in failed["timeline"]],
+                         [("error", "Model unavailable: sample/none")])
+
+        gate = self.base / "gate"
+        proc = subprocess.Popen(["agent-run", "opencode", "-o", str(self.base / "held"), "--no-preamble", "t"],
+                                cwd=self.work, env=dict(self.env, STUB_GATE=str(gate)),
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        self.addCleanup(lambda: (gate.touch(), proc.communicate(timeout=5)))
+        deadline = time.monotonic() + 5
+        while True:
+            held = [json.loads(p.read_bytes()) for p in (self.registry / "runs").glob("opencode-*-%d.json" % proc.pid)]
+            if held and held[0]["child_pid"]:
+                break
+            self.assertLess(time.monotonic(), deadline, "agent-run did not start")
+            time.sleep(0.02)
+        stopped = self.cli("stop", held[0]["run_id"], "--json")
+        self.assertEqual(stopped.returncode, 0, stopped.stderr)
+        self.assertEqual(json.loads(stopped.stdout)["state"], "killed")
+        proc.communicate(timeout=5)
+        self.assertEqual(proc.returncode, 143)

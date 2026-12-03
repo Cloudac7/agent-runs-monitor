@@ -1,0 +1,244 @@
+#!/bin/bash
+# agent-run — 按 runners.json 里的声明非交互调起任意 agent CLI（如 opencode），产物落盘、登记方式与 codex-run 等一致。
+# 兼容 macOS 自带 bash 3.2。
+set -o pipefail
+HERE="$(dirname "$(readlink -f "$0")")"
+. "$HERE/agent-run-registry.sh"
+CLI="$HERE/../bin/agent-runs"
+RUNNERS_BUILTIN="$HERE/runners.json"
+RUNNERS_USER="${AGENT_RUNS_RUNNERS:-$HOME/.config/agent-runs/runners.json}"
+
+usage() {
+  cat <<'EOF'
+用法: agent-run RUNNER [选项] [PROMPT...]
+      agent-run --list
+
+  RUNNER 是 runners.json 里声明的工具名，如 opencode（agent-run --list 列出全部）。
+  PROMPT 可直接写在命令行；也可用 -f 从文件读入（-f - 表示 stdin）。两者同时给出时，先命令行后文件。
+
+选项（该 runner 没有声明的选项会被拒绝）:
+  -C DIR        工作目录（默认当前目录）
+  -m MODEL      模型
+  -e EFFORT     推理强度
+  --mode MODE   权限/执行模式，取值见该 runner 的 modes（不给时用它的 default_mode）
+  -r ID|last    续接已有会话（会话 id，或 last 表示最近一次）
+  -a ARG        原样追加给该 CLI 的参数（可重复）
+  -o DIR        产物目录（默认 $AGENT_RUNS_DIR 或 ~/.cache/agent-runs 下自动建子目录）
+  -T TITLE      运行标题（最多 60 个字符，默认从提示正文提取）
+  --no-preamble 不附加“非交互运行”提示
+  --dry-run     只打印将执行的命令
+  -h            帮助
+
+runners.json：内置声明在本脚本旁的 runners.json，用户声明在 $AGENT_RUNS_RUNNERS 或
+~/.config/agent-runs/runners.json，同名时用户的整条覆盖内置的。字段见 docs/SPEC.md。
+
+产物（在产物目录中）: prompt.md  events.jsonl  stderr.log  final.md  session.txt
+结束时 stdout 打印 run_dir / session / exit 以及 final.md 全文。
+EOF
+}
+
+runners() { # 合并后的声明
+  if [ -f "$RUNNERS_USER" ]; then
+    jq -s '.[0] + .[1]' "$RUNNERS_BUILTIN" "$RUNNERS_USER"
+  else
+    jq '.' "$RUNNERS_BUILTIN"
+  fi
+}
+
+if [ "${1:-}" = "--list" ]; then
+  ALL="$(runners)" || { echo "agent-run: 无法解析 runners.json（${RUNNERS_BUILTIN} 或 ${RUNNERS_USER}）" >&2; exit 2; }
+  jq -r 'to_entries[] | [.key, (.value.command[0] // ""), (.value.description // "")] | @tsv' <<< "$ALL" |
+    while IFS=$'\t' read -r name bin description; do
+      if command -v "$bin" >/dev/null 2>&1; then state="已安装"; else state="未安装"; fi
+      printf '%s\t%s\t%s\n' "$name" "$state" "$description"
+    done
+  exit 0
+fi
+case "${1:-}" in
+  -h|--help) usage; exit 0 ;;
+  ""|-*) echo "agent-run: 第一个参数须是 runner 名" >&2; usage >&2; exit 2 ;;
+esac
+RUNNER="$1"
+shift
+
+MODEL=""
+EFFORT=""
+MODE=""
+WORKDIR="$PWD"
+OUTDIR=""
+TITLE=""
+RESUME=""
+PROMPT_FILE=""
+PREAMBLE=1
+DRYRUN=0
+EXTRA=()
+PROMPT_ARGS=()
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -C) WORKDIR="$2"; shift 2 ;;
+    -m) MODEL="$2"; shift 2 ;;
+    -e) EFFORT="$2"; shift 2 ;;
+    --mode) MODE="$2"; shift 2 ;;
+    -r) RESUME="$2"; shift 2 ;;
+    -a) EXTRA+=("$2"); shift 2 ;;
+    -o) OUTDIR="$2"; shift 2 ;;
+    -T) [ $# -ge 2 ] || { echo "agent-run: -T 缺少标题" >&2; exit 2; }
+        TITLE="$2"; shift 2 ;;
+    -f) PROMPT_FILE="$2"; shift 2 ;;
+    --no-preamble) PREAMBLE=0; shift ;;
+    --dry-run) DRYRUN=1; shift ;;
+    -h|--help) usage; exit 0 ;;
+    --) shift; while [ $# -gt 0 ]; do PROMPT_ARGS+=("$1"); shift; done ;;
+    -*) echo "agent-run: 未知选项 $1" >&2; usage >&2; exit 2 ;;
+    *) PROMPT_ARGS+=("$1"); shift ;;
+  esac
+done
+
+ALL="$(runners)" || { echo "agent-run: 无法解析 runners.json（${RUNNERS_BUILTIN} 或 ${RUNNERS_USER}）" >&2; exit 2; }
+EXTRA_JSON='[]'  # one at a time: jq would take an argument such as --thinking as its own option
+for arg in ${EXTRA[@]+"${EXTRA[@]}"}; do EXTRA_JSON="$(jq -c --arg a "$arg" '. + [$a]' <<< "$EXTRA_JSON")"; done
+
+# 检查声明与选项，并按声明拼出命令行。错误时只输出 {"error": …}。
+# PROMPT_SOURCE 为 jq 取提示的参数：真跑时读 prompt.md，--dry-run 时只放占位。
+plan() {
+  jq "${PROMPT_SOURCE[@]}" --arg name "$RUNNER" --arg model "$MODEL" --arg effort "$EFFORT" \
+    --arg mode_in "$MODE" --arg resume "$RESUME" --argjson extra "$EXTRA_JSON" '
+    def fill($v): map(gsub("\\{\\}"; $v));
+    def strings: type == "array" and all(.[]; type == "string");
+    .[$name] as $r
+    | (($prompt | rtrimstr("\n"))) as $prompt
+    | (if $mode_in != "" then $mode_in else ($r.default_mode // "") end) as $mode
+    | if $r == null then {error: "没有名为 \($name) 的 runner；可用：\(keys | join("、"))"}
+      elif ($name | test("^[A-Za-z0-9][A-Za-z0-9_-]*$") | not) then {error: "runner 名只能含字母、数字、- 和 _：\($name)"}
+      elif ($name | IN("codex", "agy", "claude")) then {error: "\($name) 请用专用包装脚本 \($name)-run"}
+      elif ($r | type) != "object" or ($r.command | strings | not) or ($r.command | length) == 0 then
+        {error: "runner \($name) 缺少 command（字符串数组）"}
+      elif ([$r.model, $r.effort, $r.resume, $r.resume_last] + ((($r.modes // {}) | objects) | [.[]])
+            | map(select(. != null)) | all(strings) | not) or (($r.modes // {}) | type) != "object" then
+        {error: "runner \($name) 的 model、effort、resume、resume_last 与 modes 里的每一项都须是字符串数组"}
+      elif ($r.prompt // ["{}"]) != "stdin" and (($r.prompt // ["{}"]) | strings | not) then
+        {error: "runner \($name) 的 prompt 须是字符串数组或 \"stdin\""}
+      elif (($r.env // {}) | type) != "object" or (($r.env // {}) | [.[]] | all(type == "string") | not) then
+        {error: "runner \($name) 的 env 须是字符串到字符串的对象"}
+      elif (($r.parser // "text") | IN("claude", "opencode", "text") | not) then
+        {error: "runner \($name) 的 parser 只能是 claude、opencode 或 text"}
+      elif $model != "" and $r.model == null then {error: "runner \($name) 不支持 -m"}
+      elif $effort != "" and $r.effort == null then {error: "runner \($name) 不支持 -e"}
+      elif $mode != "" and (($r.modes // {}) | has($mode) | not) then
+        {error: "runner \($name) 的 --mode 只接受 \(($r.modes // {}) | keys | join("|"))"}
+      elif $resume == "last" and $r.resume_last == null then {error: "runner \($name) 不支持 -r last"}
+      elif $resume != "" and $resume != "last" and $r.resume == null then {error: "runner \($name) 不支持 -r"}
+      else {
+        mode: $mode,
+        parser: ($r.parser // "text"),
+        resumable: ($r.resume != null),
+        stdin: ($r.prompt == "stdin"),
+        env: (($r.env // {}) | to_entries | map("\(.key)=\(.value)")),
+        argv: ($r.command
+          + (if $model != "" then $r.model | fill($model) else [] end)
+          + (if $effort != "" then $r.effort | fill($effort) else [] end)
+          + (if $mode != "" then $r.modes[$mode] else [] end)
+          + (if $resume == "last" then $r.resume_last elif $resume != "" then $r.resume | fill($resume) else [] end)
+          + $extra
+          + (if $r.prompt == "stdin" then [] else ($r.prompt // ["{}"]) | fill($prompt) end))
+      } end' <<< "$ALL"
+}
+
+# 先用占位提示检查声明，在读提示、建目录之前就报错。
+PROMPT_SOURCE=(--arg prompt "<prompt>")
+PLAN="$(plan)" || exit 2
+ERROR="$(jq -r '.error // empty' <<< "$PLAN")"
+[ -z "$ERROR" ] || { echo "agent-run: $ERROR" >&2; exit 2; }
+BIN="$(jq -r '.argv[0]' <<< "$PLAN")"
+
+command -v "$BIN" >/dev/null 2>&1 || { echo "agent-run: 找不到 $BIN 命令" >&2; exit 127; }
+[ -d "$WORKDIR" ] || { echo "agent-run: 工作目录不存在: $WORKDIR" >&2; exit 2; }
+WORKDIR="$(cd "$WORKDIR" && pwd)"
+
+PROMPT="${PROMPT_ARGS[*]}"
+if [ -n "$PROMPT_FILE" ]; then
+  if [ "$PROMPT_FILE" = "-" ]; then FILE_TEXT="$(cat)"; else
+    [ -f "$PROMPT_FILE" ] || { echo "agent-run: 找不到提示文件 $PROMPT_FILE" >&2; exit 2; }
+    FILE_TEXT="$(cat "$PROMPT_FILE")"
+  fi
+  if [ -n "$PROMPT" ]; then PROMPT="$PROMPT
+
+$FILE_TEXT"; else PROMPT="$FILE_TEXT"; fi
+fi
+[ -n "$PROMPT" ] || { echo "agent-run: 缺少任务提示（命令行或 -f）" >&2; usage >&2; exit 2; }
+PROMPT_BODY="$PROMPT"
+if [ "$PREAMBLE" = 1 ]; then
+  PROMPT="$PROMPT
+
+[Run mode] You are running non-interactively; nobody can answer questions or permission prompts mid-run. Do not stop to ask: for execution details, make reasonable assumptions, state them in your final message, and finish the task. Do only what this brief asks, then stop. Decisions that belong to the controlling agent are not yours: accepting or rejecting review findings, changes outside the stated scope, choices between approaches, and follow-up work beyond the brief. List them under 'Pending decisions' in your final message without acting on them; the controller will instruct you. Working directory: $WORKDIR"
+fi
+
+if [ -z "$OUTDIR" ]; then
+  OUTDIR="${AGENT_RUNS_DIR:-$HOME/.cache/agent-runs}/$RUNNER-$(date +%Y%m%d-%H%M%S)-$$"
+fi
+mkdir -p "$OUTDIR" || exit 1
+OUTDIR="$(cd "$OUTDIR" && pwd)"
+printf '%s\n' "$PROMPT" > "$OUTDIR/prompt.md"
+
+if [ "$DRYRUN" = 1 ]; then
+  PROMPT_SOURCE=(--arg prompt "<prompt: $OUTDIR/prompt.md>")
+else
+  PROMPT_SOURCE=(--rawfile prompt "$OUTDIR/prompt.md")
+fi
+PLAN="$(plan)" || exit 2
+MODE="$(jq -r '.mode' <<< "$PLAN")"
+PARSER="$(jq -r '.parser' <<< "$PLAN")"
+RESUMABLE="$(jq -r '.resumable' <<< "$PLAN")"
+CMD=()
+ENVS="$(jq -r '.env | length' <<< "$PLAN")"
+[ "$ENVS" = 0 ] || CMD+=(env)
+while IFS= read -r -d '' arg; do CMD+=("$arg"); done < <(jq -j '(.env[], .argv[]) | (., "\u0000")' <<< "$PLAN")
+
+if [ "$DRYRUN" = 1 ]; then
+  echo "cd $WORKDIR &&"
+  printf '%q ' "${CMD[@]}"; echo
+  exit 0
+fi
+
+REGISTRY_EXTRA="$(jq -c '{parser, resumable}' <<< "$PLAN")"
+[ "$(jq -r '.stdin' <<< "$PLAN")" = true ] && RUN_STDIN="$OUTDIR/prompt.md"
+echo "agent-run: runner=$RUNNER model=${MODEL:-default} mode=${MODE:-default} workdir=$WORKDIR run_dir=$OUTDIR" >&2
+run_agent "$RUNNER" "${MODE:-default}" "" ""
+RC=$?
+
+# 会话 id、最终答复和结果状态由监控 CLI 按同一套解析器从 events.jsonl 取出。
+DIGEST="$("$CLI" digest "$PARSER" "$OUTDIR/events.jsonl")"
+jq -j '.final // empty' <<< "$DIGEST" > "$OUTDIR/final.md"
+STATUS="$(jq -r '.status // empty' <<< "$DIGEST")"
+SESSION="$(jq -r '.session // empty' <<< "$DIGEST")"
+ERROR="$(jq -r '.error // empty' <<< "$DIGEST")"
+[ -z "$SESSION" ] && [ -n "$RESUME" ] && [ "$RESUME" != "last" ] && SESSION="$RESUME"
+printf '%s\n' "$SESSION" > "$OUTDIR/session.txt"
+registry_finish "$RC" "$SESSION" "$STATUS"
+
+echo "== agent-run $RUNNER finished =="
+echo "exit:    $RC${STATUS:+   status: $STATUS}"
+echo "run_dir: $OUTDIR"
+if [ "$RESUMABLE" = true ]; then
+  echo "session: ${SESSION:-unknown}   (续接: agent-run $RUNNER -C $WORKDIR -r ${SESSION:-<id>} \"...\")"
+else
+  echo "session: ${SESSION:-unknown}"
+fi
+if [ -s "$OUTDIR/final.md" ]; then
+  echo "--- final.md ---"
+  cat "$OUTDIR/final.md"
+  [ -n "$(tail -c1 "$OUTDIR/final.md")" ] && echo
+elif [ -n "$ERROR" ]; then
+  # 有的 CLI（如 opencode）把错误写在事件里，stderr 为空
+  echo "--- 无最终答复；错误 ---"
+  printf '%s\n' "$ERROR"
+  if [ -s "$OUTDIR/stderr.log" ]; then
+    echo "--- stderr.log 末尾 ---"
+    tail -n 30 "$OUTDIR/stderr.log"
+  fi
+else
+  echo "--- 无最终答复；stderr.log 末尾 ---"
+  tail -n 30 "$OUTDIR/stderr.log"
+fi
+exit $RC
