@@ -152,11 +152,21 @@ def find_host_pid(target):
     return os.getppid()
 
 
+def present(path):
+    """Whether path exists. Unlike Path.exists() on newer Pythons, a directory
+    we may not enter raises PermissionError rather than reading as absent."""
+    try:
+        path.stat()
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    return True
+
+
 def presence_locked(path):
     """Check whether a live agy process holds an flock on presence/<id>.lock."""
     try:
         fd = os.open(path, os.O_RDONLY)
-    except FileNotFoundError:
+    except OSError:  # absent, or in a directory we may not enter: unknown
         return None
     try:
         try:
@@ -1062,7 +1072,7 @@ def read_events(path, stream, file_size, size, kind, external, full):
     return log, short
 
 
-def parse_log(path, kind, full, external=None):
+def parse_log(path, kind, full, external=None, live=True):
     if external is None:
         external = kind != "claude"
     try:
@@ -1074,7 +1084,8 @@ def parse_log(path, kind, full, external=None):
         size = stat.st_size if full else min(stat.st_size, TAIL_LIMIT)
         while True:
             log, short = read_events(path, stream, stat.st_size, size, kind, external, full)
-            if not short or size >= min(stat.st_size, TAIL_MAX):
+            # Only a live run's state can turn on repeated failures.
+            if not short or not live or size >= min(stat.st_size, TAIL_MAX):
                 break
             size = min(stat.st_size, TAIL_MAX, size * 4)
         if not log.complete and external and log.external_session is None:
@@ -1240,7 +1251,8 @@ def external_run(record, snapshot, clock, thresholds, limit):
     paths = {key: directory / name for key, name in
              (("prompt", "prompt.md"), ("final", "final.md"), ("stderr", "stderr.log"),
               ("events", "events.jsonl"))}
-    log, stat = parse_log(paths["events"], kind, limit is not None, external=True)
+    log, stat = parse_log(paths["events"], kind, limit is not None, external=True,
+                          live=record["state"] == "running")
     event_time = mtime(stat)
     last = max((t for t in (event_time, mtime(file_stat(paths["stderr"]))) if t is not None),
                default=None)
@@ -1281,7 +1293,8 @@ def claude_run(meta_path, sid, session, snapshot, clock, thresholds, limit, cuto
         if newest < cutoff and clock - newest >= thresholds["stall_after"] * 1000:
             return None
     meta = read_json(meta_path)
-    log, stat = parse_log(events, "claude", limit is not None, external=False)
+    log, stat = parse_log(events, "claude", limit is not None, external=False,
+                          live=meta.get("finished") is not True)
     last = mtime(stat)
     started = log.first_at
     if stat and (not log.complete or started is None):
@@ -1456,11 +1469,11 @@ def codex_error_reason(error_json):
 def codex_subagents(codex_home, sessions, ext_parents, snapshot, clock, thresholds,
                     cutoff, terminal, sid, wanted, limit):
     state_db = codex_home / "state_5.sqlite"
-    if not state_db.exists():
+    if not present(state_db):
         return []
     history_db = codex_home / "thread_history_1.sqlite"
     state_con = open_sqlite_ro(state_db)
-    history_con = open_sqlite_ro(history_db) if history_db.exists() else None
+    history_con = open_sqlite_ro(history_db) if present(history_db) else None
     try:
         state_con.row_factory = sqlite3.Row
         parent_of = dict(state_con.execute("SELECT child_thread_id, parent_thread_id FROM thread_spawn_edges"))
@@ -1673,7 +1686,7 @@ def codex_subagents(codex_home, sessions, ext_parents, snapshot, clock, threshol
 def agy_subagents(agy_home, sessions, ext_parents, snapshot, clock, thresholds,
                   cutoff, terminal, sid, wanted, limit):
     db = agy_home / "conversation_summaries.db"
-    if not db.exists():
+    if not present(db):
         return []
     con = open_sqlite_ro(db)
     try:
@@ -1742,7 +1755,8 @@ def agy_subagents(agy_home, sessions, ext_parents, snapshot, clock, thresholds,
 
             brain_dir = agy_home / "brain" / cid
             transcript = brain_dir / ".system_generated/logs/transcript.jsonl"
-            log, stat = parse_log(transcript, "agy", limit is not None, external=False)
+            log, stat = parse_log(transcript, "agy", limit is not None, external=False,
+                                  live=not (is_idle or is_killed))
             file_mtime = mtime(stat)
             last_event = max((t for t in (file_mtime, modified_ms) if t is not None), default=None)
             started = log.first_at
@@ -2058,19 +2072,17 @@ def freeze_tree(root, start, rounds=50):
     fresh snapshot shows nothing new. A stopped process can neither fork nor
     exit, and a child that dies under a stopped parent keeps its PID as a
     zombie, so the PIDs found stay the processes found until they are killed.
-    Returns (frozen, denied): the PIDs stopped and those we may not signal
-    (another user's). Nothing is frozen when root is no longer the process
-    started at `start`; one found to be reused after the stop is resumed."""
+    Returns (frozen, denied): the PIDs stopped, parents before children, and
+    those we may not signal (another user's). Nothing is frozen when root is
+    no longer the process started at `start` (one found reused after the stop
+    is resumed), and frozen is None when we are in the tree ourselves: we
+    would stop ourselves before killing anything."""
     frozen, denied = {}, set()
     for _ in range(rounds):
         table = process_table()
         if table.get(root, (None, None))[1] != start.strip():
-            for pid in frozen:
-                try:
-                    os.kill(pid, signal.SIGCONT)
-                except OSError:
-                    pass
-            return {}, set()
+            resume(frozen)
+            return [], set()
         children = {}
         for pid, (ppid, _) in table.items():
             if pid != ppid:
@@ -2080,6 +2092,9 @@ def freeze_tree(root, start, rounds=50):
             pid = todo.popleft()
             order.append(pid)
             todo.extend(children.get(pid, ()))
+        if os.getpid() in order:
+            resume(frozen)
+            return None, set()
         new = [pid for pid in order if frozen.get(pid) != table[pid][1] and pid not in denied]
         if not new:
             break
@@ -2091,7 +2106,15 @@ def freeze_tree(root, start, rounds=50):
                 pass
             except PermissionError:
                 denied.add(pid)
-    return frozen, denied
+    return list(frozen), denied
+
+
+def resume(pids):
+    for pid in pids:
+        try:
+            os.kill(pid, signal.SIGCONT)
+        except OSError:
+            pass
 
 
 def stop_run(ident, force=False, timeout_s=5):
@@ -2131,23 +2154,36 @@ def stop_run(ident, force=False, timeout_s=5):
     # A KILL to the wrapper reaches none of its children: the agent, the
     # agent's own processes and the wrapper's timestamp helper would all
     # outlive it. The whole tree is frozen first, re-verifying the wrapper's
-    # lstart so a recycled PID is never touched, then killed.
-    frozen, denied = freeze_tree(pid, lstart)
-    for target in frozen:
-        try:
-            os.kill(target, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
+    # lstart so a recycled PID is never touched, then killed. Interrupting
+    # the CLI in between would leave the tree stopped: signals wait till then.
+    held = {signal.SIGINT, signal.SIGTERM, signal.SIGHUP}
+    signal.pthread_sigmask(signal.SIG_BLOCK, held)
+    try:
+        frozen, denied = freeze_tree(pid, lstart)
+        if frozen is None:
+            return 1, dict(id=ident, stopped=False, state="running", signal=None,
+                           message="不能在这个 run 自己的进程树里强制停止它")
+        # Children before parents: once the wrapper dies its stopped process
+        # group is orphaned, and the kernel sends the members SIGHUP and
+        # SIGCONT; by then they must be gone.
+        for target in reversed(frozen):
+            try:
+                os.kill(target, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+    finally:
+        signal.pthread_sigmask(signal.SIG_UNBLOCK, held)
     if frozen:
         wait_pid_exit(pid, 0.5)
     latest = read_json(path)
     if latest["state"] == "running":
         latest.update(state="killed", signal="KILL", exit_code=137, ended_at=now_ms())
         write_json_atomic(path, latest)
-    message = "已强制终止"
     if denied:
-        message += "；%d 个进程无权终止：%s" % (len(denied), " ".join(map(str, sorted(denied))))
-    return 0, dict(id=ident, stopped=True, state=latest["state"], signal="KILL", message=message)
+        return 1, dict(id=ident, stopped=True, state=latest["state"], signal="KILL",
+                       message="已强制终止，但 %d 个进程无权终止，仍在运行：%s"
+                       % (len(denied), " ".join(map(str, sorted(denied)))))
+    return 0, dict(id=ident, stopped=True, state=latest["state"], signal="KILL", message="已强制终止")
 
 
 def print_warnings(result):

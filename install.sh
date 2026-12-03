@@ -41,15 +41,27 @@ remove_old_mcp() {
     fi
     rm -f "$BACKUP/$bak" "$BACKUP/$bak.absent"
   done
+  # Codex：安装器写的是一段带首尾标记的区块；只删完整且 command 仍指向旧服务的那段。
   file="$HOME/.codex/config.toml" bak=codex-config.toml
   if grep -q '^# BEGIN agent-runs-monitor MCP$' "$file" 2>/dev/null; then
     target="$(readlink -f "$file")"
     tmp="$target.agent-runs-tmp.$$"
-    awk '/^# BEGIN agent-runs-monitor MCP$/{skip=1;next} /^# END agent-runs-monitor MCP$/{skip=0;next} !skip' "$target" > "$tmp"
-    chmod 600 "$tmp"
-    mv -f "$tmp" "$target"
-    echo "  去掉 $file 里的 agent-runs MCP 登记"
-    if [ -e "$BACKUP/$bak.absent" ] && ! grep -q '[^[:space:]]' "$file"; then rm -f "$file"; fi
+    awk -v cmd="command = \"$mcp\"" '
+      $0 == "# BEGIN agent-runs-monitor MCP" { block = $0 "\n"; ours = 0; open = 1; next }
+      open { block = block $0 "\n"
+             if ($0 == cmd) ours = 1
+             if ($0 == "# END agent-runs-monitor MCP") { if (!ours) printf "%s", block; open = 0 }
+             next }
+      { print }
+      END { if (open) printf "%s", block }' "$target" > "$tmp"
+    if cmp -s "$tmp" "$target"; then
+      rm -f "$tmp"
+    else
+      chmod 600 "$tmp"
+      mv -f "$tmp" "$target"
+      echo "  去掉 $file 里的 agent-runs MCP 登记"
+      if [ -e "$BACKUP/$bak.absent" ] && ! grep -q '[^[:space:]]' "$file"; then rm -f "$file"; fi
+    fi
   fi
   rm -f "$BACKUP/$bak" "$BACKUP/$bak.absent"
 }
