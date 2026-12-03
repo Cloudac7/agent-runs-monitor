@@ -1769,6 +1769,20 @@ def agy_subagents(agy_home, sessions, ext_parents, snapshot, clock, thresholds,
         con.close()
 
 
+# Codex and agy keep their subagents in their own databases, whose layout can
+# change with any upgrade (the file names carry a version). A failure there
+# drops that source with a warning instead of failing the whole listing.
+SOURCE_ERRORS = (sqlite3.Error, KeyError, IndexError, TypeError, AttributeError, ValueError)
+
+
+def subagent_source(warnings, label, read, *args):
+    try:
+        return read(*args)
+    except SOURCE_ERRORS as exc:
+        warnings.append("%s读取失败：%s" % (label, exc))
+        return []
+
+
 def run_terminal(record, sessions):
     """A run is shown in the terminal its controlling session is in now, like that
     session's subagents: a session resumed elsewhere (as after Herdr restarts)
@@ -1856,15 +1870,16 @@ def inventory(clock, thresholds, cutoff=None, terminal=None, sid=None, wanted=No
                 if run is not None:
                     runs.append(run)
 
+    warnings = []
     if wanted is None or wanted.startswith("codex-sub-"):
         codex_home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
-        runs.extend(codex_subagents(codex_home, sessions, ext_parents, snapshot, clock, thresholds,
-                                    cutoff, terminal, sid, wanted, limit))
+        runs.extend(subagent_source(warnings, "Codex 子代理", codex_subagents, codex_home, sessions, ext_parents,
+                                    snapshot, clock, thresholds, cutoff, terminal, sid, wanted, limit))
 
     agy_home = Path(os.environ.get("ANTIGRAVITY_APP_DATA_DIR") or Path.home() / ".gemini/antigravity-cli")
     if wanted is None or wanted.startswith("agy-sub-"):
-        runs.extend(agy_subagents(agy_home, sessions, ext_parents, snapshot, clock, thresholds,
-                                  cutoff, terminal, sid, wanted, limit))
+        runs.extend(subagent_source(warnings, "Gemini 子代理", agy_subagents, agy_home, sessions, ext_parents,
+                                    snapshot, clock, thresholds, cutoff, terminal, sid, wanted, limit))
 
     if cutoff is not None:
         runs = [r for r in runs if r["state"] not in FINISHED or
@@ -1939,7 +1954,7 @@ def inventory(clock, thresholds, cutoff=None, terminal=None, sid=None, wanted=No
                   or (session_active[s["session_id"]]
                       and (terminal is None or s.get("hc_terminal") == terminal)
                       and (sid is None or s["session_id"] == sid)))]
-    return dict(now=clock, thresholds=thresholds, sessions=groups, runs=runs)
+    return dict(now=clock, thresholds=thresholds, sessions=groups, runs=runs, warnings=warnings)
 
 
 def duration(text):
@@ -2052,6 +2067,11 @@ def stop_run(ident, force=False, timeout_s=5):
     return 0, dict(id=ident, stopped=True, state=latest["state"], signal="KILL", message="已强制终止")
 
 
+def print_warnings(result):
+    for warning in result["warnings"]:
+        print("agent-runs: " + warning, file=sys.stderr)
+
+
 def print_table(runs):
     print("ID\t类型\t状态\t标题\t最近一步")
     for run in runs:
@@ -2116,11 +2136,14 @@ def main():
         cutoff = None if args.all else clock - args.since * 1000
         result = inventory(clock, thresholds, cutoff, args.terminal, args.session)
         if not args.json:
+            print_warnings(result)
             print_table(result["runs"])
             return 0
     else:
-        runs = inventory(clock, DEFAULT_THRESHOLDS, wanted=args.id, limit=args.events)["runs"]
+        found = inventory(clock, DEFAULT_THRESHOLDS, wanted=args.id, limit=args.events)
+        runs = found["runs"]
         if not runs:
+            print_warnings(found)
             print("agent-runs: 找不到 " + args.id, file=sys.stderr)
             return 3
         result = runs[0]

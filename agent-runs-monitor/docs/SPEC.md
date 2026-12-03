@@ -148,9 +148,12 @@ agent-runs hook codex-session-start    # Codex SessionStart（读 stdin，stdout
     {"session_id": "...", "host": "claude", "hc_terminal": "t2x", "cwd": "/abs", "project": "my-project",
      "alive": true, "active": true, "started_at": 1796204400000, "updated_at": 1796204405000}
   ],
-  "runs": [ AgentRun, ... ]
+  "runs": [ AgentRun, ... ],
+  "warnings": []                       // 读不了的来源，如 "Codex 子代理读取失败：no such table: ..."
 }
 ```
+
+`warnings`：Codex / agy 的子代理来自它们自己的 sqlite 库，库的结构会随上游升级变（文件名带版本号）。某个来源读失败（sqlite 错误或记录形状不符）时只丢掉这一来源的 run，在这里记一句，其余照常列出；文本模式与 `show` 找不到时把它打到 stderr。面板把它显示在顶部汇总条下方。
 
 `sessions` 列出 runs 里出现过的会话，以及当前处于 `active` 状态的会话（即使尚未派出任何 run，同样受 `--terminal` / `--session` 过滤）。`alive` 会对同 `(pid, lstart, hc_terminal)` 进程上的旧会话做覆盖判死（仅保留最新 `updated_at` 者）；`active` 表示该会话在所在终端当前活跃（同一终端若存在多个存活会话，仅 `updated_at` 最新者为 `true`）。未入驻 hook 的 `agy` 主控会结合 `presence/<id>.lock` 文件锁合成存活状态。
 

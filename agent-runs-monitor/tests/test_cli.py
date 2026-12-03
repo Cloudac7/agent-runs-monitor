@@ -31,7 +31,8 @@ class CliTests(RunCase):
             self.external(kind + "-sample", kind, hc_terminal="t1", claude_session=sid)
         transcript = self.agent(sid, "sample")
         result = self.data("ls")
-        self.assertEqual(set(result), {"now", "thresholds", "sessions", "runs"})
+        self.assertEqual(set(result), {"now", "thresholds", "sessions", "runs", "warnings"})
+        self.assertEqual(result["warnings"], [])
         self.assertEqual(result["thresholds"], dict(quiet_after=180, stall_after=600, reconnect_stall=180))
         self.assertGreaterEqual(result["now"], self.now)
         self.assertEqual(result["sessions"], [dict(session_id=sid, host="claude", hc_terminal="t1", cwd=str(self.work),
@@ -1243,6 +1244,28 @@ class MultiHostTests(RunCase):
                 self.assertEqual(listed[rid]["title"], shown["title"])
         # No title in the database: both take it from the brief on the first line.
         self.assertEqual(listed["agy-sub-agy-long"]["title"], "Find the bug")
+
+    def test_unreadable_subagent_databases_only_drop_their_own_runs(self):
+        # A Codex or agy upgrade that changes their database layout.
+        self.codex_home.mkdir()
+        self.agy_home.mkdir()
+        for path in (self.codex_home / "state_5.sqlite", self.agy_home / "conversation_summaries.db"):
+            con = sqlite3.connect(str(path))
+            con.execute("CREATE TABLE renamed (x)")
+            con.commit()
+            con.close()
+        self.external("codex-ok")
+        result = self.data("ls")
+        self.assertEqual([r["id"] for r in result["runs"]], ["codex-ok"])
+        self.assertEqual(result["warnings"], ["Codex 子代理读取失败：no such table: thread_spawn_edges",
+                                              "Gemini 子代理读取失败：no such table: conversation_summaries"])
+        text = self.cli("ls")
+        self.assertEqual(text.returncode, 0)
+        self.assertIn("agent-runs: Codex 子代理读取失败", text.stderr)
+        self.assertIn("codex-ok", text.stdout)
+        missing = self.cli("show", "codex-sub-anything", "--json")
+        self.assertEqual(missing.returncode, 3)
+        self.assertIn("Codex 子代理读取失败", missing.stderr)
 
     def test_stop_command_graceful_force_safety_and_errors(self):
         # 1. Graceful stop of a live codex-run wrapper via SIGTERM.
