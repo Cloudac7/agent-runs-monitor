@@ -200,7 +200,8 @@ def claude_code_processes(config):
 def rebind_sessions(sessions, running):
     """A registered session that a running Claude Code process is in, while the process
     the registry names for it has exited: the hook missed a resume (it failed, or ran in
-    another registry). Claude Code's own file says where the session is now."""
+    another registry). Claude Code's own file says where the session is now; its terminal
+    is that process's own (HC_TERMINAL_ID), or none."""
     moved = [r for r in running if r["sessionId"] in sessions
              and (session_pid(sessions[r["sessionId"]]),
                   (session_lstart(sessions[r["sessionId"]]) or "").strip()) != (r["pid"], r["lstart"])]
@@ -214,7 +215,7 @@ def rebind_sessions(sessions, running):
         s = sessions[r["sessionId"]]
         sessions[r["sessionId"]] = dict({k: v for k, v in s.items() if k not in ("pid", "lstart")},
                                         claude_pid=r["pid"], claude_lstart=r["lstart"],
-                                        hc_terminal=found.get(r["pid"], s.get("hc_terminal")))
+                                        hc_terminal=found.get(r["pid"]))
 
 
 def claude_code_sessions(config, known, running):
@@ -303,30 +304,46 @@ def session_start():
 
 def previous_session(sid, pid, lstart):
     """The session a Claude Code process was in before switching to sid, as its last
-    SessionStart left it in processes/<pid>.json. A process that started before the hook
-    kept that (or whose file is unreadable) falls back on the newest session registered
-    for it."""
+    SessionStart (or, for a process that started before the hook kept it, a listing:
+    see note_processes) left it in processes/<pid>.json. None when that is not known:
+    a guessed parent would show another session's runs as this one's history."""
     if not lstart:
         return None
     try:
         last = read_json(registry_root() / "processes" / ("%d.json" % pid))
-        if last["pid"] == pid and last["lstart"].strip() == lstart.strip():
-            return last["session_id"] if last["session_id"] != sid else None
+        if last["pid"] == pid and last["lstart"].strip() == lstart.strip() and last["session_id"] != sid:
+            return last["session_id"]
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         pass
-    best = None
-    for path in (registry_root() / "sessions").glob("*.json"):
+    return None
+
+
+def note_processes(running):
+    """processes/<pid>.json for running Claude Code processes that have none yet (they
+    started before the hook kept it), from Claude Code's own file: their next /clear or
+    /branch then knows where it came from. Written once per process; a listing that
+    cannot write it goes on without."""
+    directory = registry_root() / "processes"
+    missing = []
+    for r in running:
         try:
-            record = read_json(path)
-            if (record["session_id"] == sid or session_host(record) != "claude"
-                    or session_pid(record) != pid or (session_lstart(record) or "").strip() != lstart.strip()):
+            note = read_json(directory / ("%d.json" % r["pid"]))
+            if note["lstart"].strip() == r["lstart"]:
                 continue
-            rank = (record.get("updated_at") or record["started_at"], record["started_at"])
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
-            continue
-        if best is None or rank > best[0]:
-            best = (rank, record["session_id"])
-    return best[1] if best else None
+            pass
+        missing.append(r)
+    if not missing:
+        return
+    snapshot = processes([r["pid"] for r in missing])
+    for r in missing:
+        if alive(snapshot, r["pid"], r["lstart"]):
+            try:
+                directory.mkdir(parents=True, exist_ok=True)
+                write_json_atomic(directory / ("%d.json" % r["pid"]),
+                                  dict(pid=r["pid"], lstart=r["lstart"], session_id=r["sessionId"]))
+            except OSError:
+                return
 
 
 def agy_session_start():
@@ -2177,6 +2194,7 @@ def inventory(clock, thresholds, cutoff=None, terminal=None, sid=None, wanted=No
     running = claude_code_processes(config)
     sessions.update(claude_code_sessions(config, sessions, running))
     rebind_sessions(sessions, running)
+    note_processes(running)
     # (pid, lstart) -> the session that Claude Code process is in now
     current = {(r["pid"], r["lstart"]): r["sessionId"] for r in running}
     external, all_external, newest = [], [], {}

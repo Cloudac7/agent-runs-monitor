@@ -512,6 +512,15 @@ export default class AgentRuns extends View {
     return { ok: false, tip: "运行已结束，无法跳转" };
   }
 
+  // 没有终端记录的会话（如登记已清掉的更早会话）：由它经 /clear、/branch 而来的活跃会话所在的终端。
+  successorTerminal(sid) {
+    if (!sid) return null;
+    for (const s of this.data?.sessions ?? []) {
+      if (s.active && s.hc_terminal && s.lineage?.some((l) => l.session_id === sid)) return s.hc_terminal;
+    }
+    return null;
+  }
+
   jumpTo(terminal) {
     if (terminal && this.liveTerminals().has(terminal)) run("pane.focus", { terminal });
   }
@@ -803,7 +812,8 @@ export default class AgentRuns extends View {
     const name = g.session?.project || (first?.workdir ? base(first.workdir) : null) || (g.sid ? `会话 ${shortSid(g.sid)}` : "未关联会话");
     const host = g.session?.host ? kindOf(g.session.host).label : null;
     const bits = [host, g.terminal, g.sid && name !== `会话 ${shortSid(g.sid)}` ? `会话 ${shortSid(g.sid)}` : null].filter(Boolean).join(" · ");
-    const jump = this.jumpState(g.sid, g.session, g.terminal, g.runs);
+    const term = g.terminal ?? this.successorTerminal(g.sid);
+    const jump = this.jumpState(g.sid, g.session, term, g.runs);
     const canPick = this.scope === "all" && Boolean(g.sid);
     return h_flex().id(`ar-g-${g.key}`).px(12).pt(8).pb(3).gap(6).items_center().text_size(11.5).text_color(t.dim)
       .child(h_flex().id(`ar-gsel-${g.key}`).flex_1().min_w(0).gap(4)
@@ -816,9 +826,9 @@ export default class AgentRuns extends View {
           }))
         .child(div().flex_none().max_w(180).truncate().text_color(t.muted).child(name))
         .when(Boolean(bits), (el) => el.child(div().min_w(0).truncate().child(`· ${bits}`))))
-      .when(Boolean(g.terminal), (el) => el.child(jump.ok
+      .when(Boolean(term), (el) => el.child(jump.ok
         ? div().id(`ar-jump-${g.key}`).flex_none().cursor_pointer().hover((s) => s.text_color(t.accent))
-            .tooltip(jump.tip).on_click(() => this.jumpTo(g.terminal)).child("跳转终端 ↗")
+            .tooltip(jump.tip).on_click(() => this.jumpTo(term)).child("跳转终端 ↗")
         : div().id(`ar-jump-${g.key}`).flex_none().text_color(t.dim).opacity(0.45)
             .tooltip(jump.tip).child("跳转终端 ↗")));
   }
@@ -1096,7 +1106,8 @@ export default class AgentRuns extends View {
         stopBtns.push(this.button(t, "ar-stop", "停止", (_e, cx) => this.requestStop(r.id, cx), true, "停止当前运行中的外部 Agent", "blocked"));
       }
     }
-    const jump = this.jumpState(r.session, this.sessionMap().get(r.session) ?? null, r.terminal, [r]);
+    const term = r.terminal ?? this.successorTerminal(r.session);
+    const jump = this.jumpState(r.session, this.sessionMap().get(r.session) ?? null, term, [r]);
     return h_flex().flex_none().px(12).py(8).gap(6).flex_wrap().border_t(1).border_color(t.border)
       .children(stopBtns)
       .when(fileOk, (el) => el.child(this.button(t, "ar-file", file[1], () => { exec("open", [file[0]]); })))
@@ -1104,6 +1115,6 @@ export default class AgentRuns extends View {
       .child(this.button(t, "ar-copy", "复制目录路径", (_e, cx) => this.copy(cx, "ar-copy", r.run_dir)))
       .when(!isSubagent(r), (el) => el.child(this.button(t, "ar-resume", "复制续接命令", (_e, cx) => this.copy(cx, "ar-resume", r.resume_cmd), Boolean(r.resume_cmd),
         r.resume_cmd ? (live ? "运行中续接会与当前运行冲突，等它结束再用" : null) : "还没有可续接的会话 id")))
-      .when(Boolean(r.terminal), (el) => el.child(this.button(t, "ar-goto", "跳转终端 ↗", () => this.jumpTo(r.terminal), jump.ok, jump.tip)));
+      .when(Boolean(term), (el) => el.child(this.button(t, "ar-goto", "跳转终端 ↗", () => this.jumpTo(term), jump.ok, jump.tip)));
   }
 }

@@ -710,9 +710,21 @@ class HookTests(RunCase):
                                            claude_lstart=LSTART, started_at=self.now + 10**6,
                                            updated_at=self.now + 10**6, cwd=str(self.work)))
         self.assertEqual(start("after-fresh", "clear")["parent_session"], "fresh")
-        # A process that started before the hook kept the note: its newest record.
-        (self.registry / "processes" / ("%d.json" % os.getpid())).unlink()
-        self.assertEqual(start("after-stale", "clear")["parent_session"], "stale")
+        # A process that started before the hook kept the note: no guess from timestamps
+        # (the newest record, "stale", is not where it was).
+        note = self.registry / "processes" / ("%d.json" % os.getpid())
+        note.unlink()
+        self.assertNotIn("parent_session", start("unnoted", "clear"))
+        # A listing notes it from Claude Code's own file, so the next /clear knows.
+        note.unlink()
+        local = time.mktime(time.strptime(LSTART, "%a %b %d %H:%M:%S %Y"))
+        (self.config / "sessions").mkdir(parents=True)
+        (self.config / "sessions" / ("%d.json" % os.getpid())).write_text(json.dumps(dict(
+            pid=os.getpid(), sessionId="unnoted", cwd=str(self.work), startedAt=self.now,
+            procStart=time.strftime("%a %b %e %H:%M:%S %Y", time.gmtime(local)))))
+        self.assertEqual(self.cli("ls", "--json").returncode, 0)
+        self.assertEqual(json.loads(note.read_bytes()), dict(pid=os.getpid(), lstart=LSTART, session_id="unnoted"))
+        self.assertEqual(start("after-unnoted", "clear")["parent_session"], "unnoted")
 
     def test_concurrent_hooks_preserve_first_start(self):
         data = self.payload()
