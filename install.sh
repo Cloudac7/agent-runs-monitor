@@ -29,7 +29,7 @@ remove_old_mcp() {
   local json_files=("$HOME/.claude.json" "$HOME/.gemini/config/mcp_config.json") json_baks=(claude-mcp.json agy-mcp.json)
   if [ "$(readlink "$mcp" 2>/dev/null)" = "$REPO/bin/agent-runs-mcp" ]; then
     rm "$mcp"
-    echo "  删除软链 $mcp（MCP 服务端已移除）"
+    echo "  删除软链 ${mcp}（MCP 服务端已移除）"
   fi
   for i in 0 1; do
     file=${json_files[i]} bak=${json_baks[i]}
