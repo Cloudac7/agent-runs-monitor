@@ -7,7 +7,7 @@ import signal
 import subprocess
 import time
 
-from support import FIXTURES, LSTART, RunCase
+from support import FIXTURES, LSTART, ROOT, RunCase
 
 
 class WrapperTests(RunCase):
@@ -359,18 +359,27 @@ class AgentRunTests(RunCase):
                 record, = [r for r in map(json.loads, map(Path.read_bytes, (self.registry / "runs").glob("*.json")))
                            if r["run_dir"] == str(out)]
                 self.assertEqual((record["model"], record["effort"], record.get("model_actual")), (model, effort, None))
-        # opencode's own database says what it used: the wrapper records that when the run ends.
-        self.opencode_replies(("ses_sample", dict(id="sample-model", providerID="sample")))
-        out = self.base / "used"
-        result = self.agent_run("opencode", "-o", str(out), "-m", "provider/model#max", "--no-preamble", "t")
-        self.assertEqual(result.returncode, 0, result.stderr)
-        record, = [r for r in map(json.loads, map(Path.read_bytes, (self.registry / "runs").glob("*.json")))
-                   if r["run_dir"] == str(out)]
-        self.assertEqual((record["model"], record["effort"], record["model_actual"]),
-                         ("sample/sample-model", "default", True))
-        listed = {r["id"]: r for r in self.data("ls")["runs"]}
-        self.assertEqual((listed[record["run_id"]]["model"], listed[record["run_id"]]["effort"]),
-                         ("sample/sample-model", "default"))
+        # opencode's own database says what it used: the wrapper records that when the run ends,
+        # with the database opencode named (a runner's env can move it).
+        default_db = self.opencode_replies(("msg_2", dict(id="sample-model", providerID="sample")))
+        isolated = self.base / "isolated-data"
+        self.opencode_replies(("msg_2", dict(id="isolated-model", providerID="sample", variant="low")),
+                              path=isolated / "opencode/opencode.db")
+        builtin = json.loads((ROOT / "scripts/runners.json").read_text())["opencode"]
+        env = self.runners({"isolated": dict(builtin, env={"XDG_DATA_HOME": str(isolated)})})
+        for runner, db, used in (("opencode", default_db, ("sample/sample-model", "default")),
+                                 ("isolated", isolated / "opencode/opencode.db", ("sample/isolated-model", "low"))):
+            with self.subTest(runner=runner):
+                out = self.base / ("used-" + runner)
+                result = self.agent_run(runner, "-o", str(out), "-m", "provider/model#max", "--no-preamble", "t",
+                                        env=env)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                record, = [r for r in map(json.loads, map(Path.read_bytes, (self.registry / "runs").glob("*.json")))
+                           if r["run_dir"] == str(out)]
+                self.assertEqual((record["model"], record["effort"], record["model_actual"], record["session_db"]),
+                                 used + (True, str(db)))
+                listed = {r["id"]: r for r in self.data("ls")["runs"]}
+                self.assertEqual((listed[record["run_id"]]["model"], listed[record["run_id"]]["effort"]), used)
 
     def test_declaration_and_option_errors_register_nothing(self):
         env = self.runners({"bad": {"command": "x"}, "codex": {"command": ["codex"]},
@@ -385,6 +394,7 @@ class AgentRunTests(RunCase):
                 (["nosuch", "t"], 2, "没有名为 nosuch 的 runner"),
                 (["opencode", "-e", "high", "t"], 2, "-e 须与 -m 一起给"),
                 (["opencode", "-m", "p/m#max", "-e", "high", "t"], 2, "-m p/m#max 已带强度，不要再给 -e"),
+                (["opencode", "-m", "p/m", "-e", "#high", "t"], 2, "-e 只写强度本身（如 high），不带 #"),
                 (["sep", "t"], 2, "effort_in_model 须是非空字符串"),
                 (["both", "t"], 2, "不能再声明 effort"),
                 (["opencode", "--mode", "yolo", "t"], 2, "--mode 只接受 auto|default|plan"),

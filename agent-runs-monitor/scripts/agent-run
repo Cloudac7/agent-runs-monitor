@@ -149,6 +149,8 @@ plan() {
         {error: "runner \($name) 的强度接在模型名后（模型\($r.effort_in_model)强度），-e 须与 -m 一起给"}
       elif $effort != "" and $r.effort_in_model != null and ($model | contains($r.effort_in_model)) then
         {error: "-m \($model) 已带强度，不要再给 -e"}
+      elif $effort != "" and $r.effort_in_model != null and ($effort | contains($r.effort_in_model)) then
+        {error: "-e 只写强度本身（如 high），不带 \($r.effort_in_model)"}
       elif $mode != "" and (($r.modes // {}) | has($mode) | not) then
         {error: "runner \($name) 的 --mode 只接受 \(($r.modes // {}) | keys | join("|"))"}
       elif $resume == "last" and $r.resume_last == null then {error: "runner \($name) 不支持 -r last"}
@@ -241,14 +243,20 @@ if [ "$DRYRUN" = 1 ]; then
   exit 0
 fi
 
-REGISTRY_EXTRA="$(jq -c '{parser, resumable}' <<< "$PLAN")"
+# opencode 的会话库记着它实际用的模型与强度；位置以它自己（带着声明的 env）说的为准
+SESSION_DB=""
+if [ "$PARSER" = opencode ]; then
+  SESSION_DB="$(cd "$WORKDIR" && perl -e 'alarm 5; exec @ARGV' env ${ENVS[@]+"${ENVS[@]}"} "$BIN" debug paths 2>/dev/null |
+    awk '$1 == "db" { sub(/^db[ \t]+/, ""); print; exit }')" || SESSION_DB=""
+fi
+REGISTRY_EXTRA="$(jq -c --arg db "$SESSION_DB" '{parser, resumable} + (if $db == "" then {} else {session_db: $db} end)' <<< "$PLAN")"
 [ "$(jq -r '.stdin' <<< "$PLAN")" = true ] && RUN_STDIN="$OUTDIR/prompt.md"
 echo "agent-run: runner=$RUNNER model=${MODEL:-default}${EFFORT:+ effort=$EFFORT} mode=${MODE:-default} workdir=$WORKDIR run_dir=$OUTDIR" >&2
 run_agent "$RUNNER" "${MODE:-default}" "" ""
 RC=$?
 
 # 会话 id、最终答复和结果状态由监控 CLI 按同一套解析器从 events.jsonl 取出。
-DIGEST="$("$CLI" digest "$PARSER" "$OUTDIR/events.jsonl")"
+DIGEST="$("$CLI" digest "$PARSER" "$OUTDIR/events.jsonl" ${SESSION_DB:+--session-db "$SESSION_DB"})"
 jq -j '.final // empty' <<< "$DIGEST" > "$OUTDIR/final.md"
 STATUS="$(jq -r '.status // empty' <<< "$DIGEST")"
 SESSION="$(jq -r '.session // empty' <<< "$DIGEST")"

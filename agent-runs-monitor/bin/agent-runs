@@ -973,6 +973,7 @@ class OpenCodeLog(EventLog):
     def __init__(self):
         super().__init__()
         self.final_parts = []  # text written since the last tool call
+        self.message = None  # the latest reply the events name (part.messageID)
 
     def partial_events(self, lines):
         # Every step is complete in its one line: back to the last RECENT_STEPS.
@@ -995,6 +996,8 @@ class OpenCodeLog(EventLog):
             self.at = event["timestamp"]
         tag = event.get("type")
         part = event.get("part") or {}
+        if isinstance(part, dict) and isinstance(part.get("messageID"), str):
+            self.message = part["messageID"]
         if tag == "tool_use":
             self.tool_use(part)
         elif tag in ("text", "reasoning"):
@@ -1412,7 +1415,7 @@ def external_run(record, snapshot, clock, thresholds, limit):
     model, effort = log.model or record["model"], record.get("effort")
     if record_parser(record) == "opencode" and not record.get("model_actual"):
         # Running, or ended without the wrapper's digest (stopped): ask opencode.
-        used = opencode_model(ext_session)
+        used = opencode_model(getattr(log, "message", None), record.get("session_db"))
         if used:
             model, effort = used
     run = dict(id=record["run_id"], kind=kind, source="external", title=record["title"],
@@ -1486,33 +1489,55 @@ def claude_run(meta_path, sid, session, snapshot, clock, thresholds, limit, cuto
     return run
 
 
-def opencode_db():
-    base = os.environ.get("XDG_DATA_HOME") or str(Path.home() / ".local/share")
-    return Path(base) / "opencode" / "opencode.db"
+def opencode_db(recorded=None):
+    """opencode's session database: the path the wrapper asked opencode for when the
+    run started (it can differ from ours: a runner's env may set XDG_DATA_HOME or
+    OPENCODE_DB), else as opencode 2.2.5 finds it from this environment. None for
+    an in-memory database."""
+    if recorded:
+        return None if recorded == ":memory:" else Path(recorded)
+    name = os.environ.get("OPENCODE_DB") or "opencode.db"
+    if name == ":memory:":
+        return None
+    data = Path(os.environ.get("XDG_DATA_HOME") or str(Path.home() / ".local/share")) / "opencode"
+    return data / name  # an absolute OPENCODE_DB stands as it is
 
 
-OPENCODE_DB = {}
+OPENCODE_DBS = {}  # path -> connection, or None once unusable for the rest of this listing
 
 
-def opencode_model(session):
-    """(model, effort) of the latest reply in an opencode session, from opencode's own
-    database: its events do not say. opencode 2.2.5 keeps replies as session_message
-    rows of type assistant, data.model = {"id", "providerID", "variant"}; no variant is
-    the model's default effort ("default"). None when unknown: no database, another
-    layout, no reply yet."""
-    if not isinstance(session, str) or not session:
+def opencode_model(message, recorded=None):
+    """(model, effort) of an opencode reply, from opencode's own database: its events
+    name the reply (part.messageID) but not the model. opencode 2.2.5 keeps replies as
+    session_message rows of type assistant, data.model = {"id", "providerID", "variant"};
+    no variant is the model's default effort ("default"). The reply is this run's own,
+    so a resume with another model does not relabel earlier runs. None when unknown:
+    no database, locked, another layout, no reply yet."""
+    if not isinstance(message, str) or not message:
+        return None
+    path = opencode_db(recorded)
+    if path is None:
+        return None
+    key = str(path)
+    if key not in OPENCODE_DBS:
+        try:
+            OPENCODE_DBS[key] = open_sqlite_ro(path, timeout=0.2) if present(path) else None
+        except (sqlite3.Error, OSError):
+            OPENCODE_DBS[key] = None
+    con = OPENCODE_DBS[key]
+    if con is None:
         return None
     try:
-        if "con" not in OPENCODE_DB:  # one connection per listing
-            path = opencode_db()
-            OPENCODE_DB["con"] = open_sqlite_ro(path) if present(path) else None
-        con = OPENCODE_DB["con"]
-        if con is None:
-            return None
-        row = con.execute("SELECT data FROM session_message WHERE session_id = ? AND type = 'assistant' "
-                          "ORDER BY seq DESC LIMIT 1", (session,)).fetchone()
+        row = con.execute("SELECT data FROM session_message WHERE id = ? AND type = 'assistant'",
+                          (message,)).fetchone()
+    except sqlite3.Error:
+        # Locked or laid out otherwise: the rest of this listing does without, rather
+        # than wait on it once per run.
+        OPENCODE_DBS[key] = None
+        return None
+    try:
         model = json.loads(row[0]).get("model") if row else None
-    except (sqlite3.Error, OSError, ValueError, AttributeError):
+    except (ValueError, TypeError, AttributeError):
         return None
     if not isinstance(model, dict) or not isinstance(model.get("id"), str) or not model["id"]:
         return None
@@ -1522,9 +1547,9 @@ def opencode_model(session):
     return name, (variant if isinstance(variant, str) and variant else "default")
 
 
-def open_sqlite_ro(path):
+def open_sqlite_ro(path, timeout=1.0):
     # WAL databases fail mode=ro when -shm needs to be mapped; query_only prevents writes.
-    con = sqlite3.connect(str(path), timeout=1.0)
+    con = sqlite3.connect(str(path), timeout=timeout)
     con.execute("PRAGMA query_only = ON")
     return con
 
@@ -2374,7 +2399,7 @@ def stop_run(ident, force=False, timeout_s=5):
 DIGEST_PARSERS = ("claude", "opencode", "text")
 
 
-def digest_events(parser, path):
+def digest_events(parser, path, session_db=None):
     """Session id, final reply, result status, error, and the model and effort the
     run used when the CLI keeps them (opencode), of a finished run, read from its
     events.jsonl with the parser the listing uses (for agent-run)."""
@@ -2385,7 +2410,7 @@ def digest_events(parser, path):
             text = ""
         return dict(session=None, final=text or None, status=None, error=None, model=None, effort=None)
     log, _ = parse_log(path, parser, True, external=True)
-    used = opencode_model(log.external_session) if parser == "opencode" else None
+    used = opencode_model(log.message, session_db) if parser == "opencode" else None
     return dict(session=log.external_session, final=log.final, status=log.result_status, error=log.failure,
                 model=used[0] if used else None, effort=used[1] if used else None)
 
@@ -2427,6 +2452,7 @@ def main():
     digest = commands.add_parser("digest")
     digest.add_argument("parser", choices=DIGEST_PARSERS)
     digest.add_argument("events")
+    digest.add_argument("--session-db", help="opencode: the database the run used (from opencode debug paths)")
     hook = commands.add_parser("hook")
     hook.add_argument("event", choices=["session-start", "ping", "agy-session-start", "agy-ping", "codex-session-start"])
     args = parser.parse_args()
@@ -2448,7 +2474,7 @@ def main():
             print("{}")
         return 0
     if args.command == "digest":
-        print(json.dumps(digest_events(args.parser, Path(args.events)), ensure_ascii=False))
+        print(json.dumps(digest_events(args.parser, Path(args.events), args.session_db), ensure_ascii=False))
         return 0
     if args.command == "stop":
         code, result = stop_run(args.id, force=args.force, timeout_s=args.timeout)

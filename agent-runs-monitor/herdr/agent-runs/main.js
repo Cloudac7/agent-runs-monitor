@@ -341,11 +341,12 @@ export default class AgentRuns extends View {
 
   async loadDetail(id) {
     const have = this.detailFor === id && this.detail;
-    // 已结束且列表里状态、原因都没变：详情不会再变。不在列表里的（钉住的窗口、范围外）照常重读，
-    // 因为运行目录可能被后续运行复用。
+    // 已结束且列表里状态、原因、模型与强度都没变：详情不会再变（模型与强度可能稍后才从
+    // opencode 的会话库查到）。不在列表里的（钉住的窗口、范围外）照常重读，因为运行目录可能被后续运行复用。
     const listed = this.find(id);
     if (have && !LIVE.has(this.detail.state) && listed && listed.state === this.detail.state
-      && listed.state_reason === this.detail.state_reason) return;
+      && listed.state_reason === this.detail.state_reason
+      && listed.model === this.detail.model && listed.effort === this.detail.effort) return;
     const seq = ++this.detailSeq; // 只接受最新一次请求的结果
     let r;
     try {
