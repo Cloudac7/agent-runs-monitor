@@ -162,7 +162,7 @@ run_agent() {
     # Empty before either process opens it, so the stamper never reads a
     # previous run's events from a reused output directory.
     : > "$OUTDIR/events.jsonl"
-    "${CMD[@]}" < /dev/null > "$OUTDIR/events.jsonl" 2> "$OUTDIR/stderr.log" &
+    AGENT_RUNS_EXTERNAL=1 "${CMD[@]}" < /dev/null > "$OUTDIR/events.jsonl" 2> "$OUTDIR/stderr.log" &
     run_child=$!
     registry_child=$run_child
     run_stamp_start
