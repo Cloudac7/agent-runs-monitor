@@ -131,8 +131,9 @@ hook 永远退出 0；Claude / Codex hook 不向 stdout 输出，`agy-*` hook �
   "opencode": {
     "description": "OpenCode（opencode run）",                      // --list 里显示
     "command": ["opencode", "run", "--format", "json", "--standalone"], // 必填：可执行文件与固定参数
-    "prompt": ["--", "{}"],        // 提示在命令行上的写法，{} 换成提示全文；"stdin" 表示从标准输入给；缺省 ["{}"]。
-                                   // opencode 会把以 - 开头的提示当成选项，所以前面放 "--"
+    "prompt": "stdin",             // 提示在命令行上的写法，{} 换成提示全文；"stdin" 表示从标准输入给；缺省 ["{}"]。
+                                   // opencode 从标准输入读：放在命令行上时，以 - 开头的提示会被当成选项，
+                                   // 而在提示前加 "--" 又会让它把提示收两遍（opencode 2.2.5 实测）
     "model": ["-m", "{}"],         // -m 的写法；未声明则拒绝 -m
     "effort": null,                // -e 的写法；未声明则拒绝 -e
     "modes": {"default": [], "auto": ["--auto"], "plan": ["--agent", "plan"]},  // --mode 的取值与参数（每项都须是字符串数组）

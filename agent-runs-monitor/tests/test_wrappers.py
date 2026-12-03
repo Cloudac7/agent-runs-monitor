@@ -289,11 +289,12 @@ class AgentRunTests(RunCase):
         return record
 
     def test_opencode_run_is_recorded_parsed_and_reported_like_the_others(self):
-        out, argv = self.base / "oc", self.base / "argv.json"
+        out, argv, stdin = self.base / "oc", self.base / "argv.json", self.base / "stdin.txt"
         result = self.agent_run("opencode", "-o", str(out), "--no-preamble", "Sample task.",
-                                env=dict(STUB_ARGV=str(argv)))
+                                env=dict(STUB_ARGV=str(argv), STUB_STDIN=str(stdin)))
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(json.loads(argv.read_text()), ["run", "--format", "json", "--standalone", "--", "Sample task."])
+        self.assertEqual(json.loads(argv.read_text()), ["run", "--format", "json", "--standalone"])
+        self.assertEqual(stdin.read_text(), "Sample task.\n")
         self.assertEqual(result.stderr, "agent-run: runner=opencode model=default mode=default workdir=%s run_dir=%s\n"
                          % (self.work, out))
         self.assertEqual(result.stdout,
@@ -319,25 +320,26 @@ class AgentRunTests(RunCase):
         self.assertEqual(shown["tokens"], dict(input=1050, output=44, cached=1000, reasoning=6))
 
     def test_options_map_to_what_the_runner_declares(self):
-        argv = self.base / "argv.json"
+        argv, stdin = self.base / "argv.json", self.base / "stdin.txt"
         for options, added in ((["-m", "provider/model"], ["-m", "provider/model"]),
                                (["--mode", "auto"], ["--auto"]),
                                (["--mode", "plan"], ["--agent", "plan"]),
                                (["-r", "ses_1"], ["-s", "ses_1"]),
                                (["-r", "last"], ["-c"]),
                                (["-a", "--thinking", "-a", "--variant=high"], ["--thinking", "--variant=high"]),
-                # The prompt can start with a dash: opencode reads it after "--".
+                # The prompt can start with a dash: on stdin it is never read as an option.
                 (["--", "--help"], [])):
             with self.subTest(options=options):
                 prompt = [] if "--" in options else ["Task"]
-                result = self.agent_run("opencode", "--no-preamble", *options, *prompt, env=dict(STUB_ARGV=str(argv)))
+                result = self.agent_run("opencode", "--no-preamble", *options, *prompt,
+                                        env=dict(STUB_ARGV=str(argv), STUB_STDIN=str(stdin)))
                 self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertEqual(json.loads(argv.read_text()),
-                                 ["run", "--format", "json", "--standalone", *added, "--", "--help" if not prompt else "Task"])
+                self.assertEqual(json.loads(argv.read_text()), ["run", "--format", "json", "--standalone", *added])
+                self.assertEqual(stdin.read_text(), ("--help" if not prompt else "Task") + "\n")
         dry = self.agent_run("opencode", "--dry-run", "-o", str(self.base / "dry"), "-m", "provider/model", "Task")
         self.assertEqual(dry.returncode, 0, dry.stderr)
-        self.assertEqual(dry.stdout, "cd %s &&\nopencode run --format json --standalone -m provider/model -- "
-                         "\\<prompt:\\ %s\\> \n" % (str(self.work).replace(" ", "\\ "), (self.base / "dry/prompt.md")))
+        self.assertEqual(dry.stdout, "cd %s &&\nopencode run --format json --standalone -m provider/model < %s\n"
+                         % (str(self.work).replace(" ", "\\ "), (self.base / "dry/prompt.md")))
         self.assertIn("[Run mode]", (self.base / "dry/prompt.md").read_text())
 
     def test_declaration_and_option_errors_register_nothing(self):
