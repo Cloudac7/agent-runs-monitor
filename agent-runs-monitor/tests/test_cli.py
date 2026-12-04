@@ -890,6 +890,33 @@ class MultiHostTests(RunCase):
         self.assertEqual([(s["session_id"], s["alive"], s["active"]) for s in listing["sessions"]],
                          [("agy-root", True, True)])
 
+        # A middle conversation known only from conversation_parents still links its subagent
+        # to the root, once its own registration is dropped.
+        self.put("sessions", "agy-middle", dict(schema=1, host="agy", session_id="agy-middle", cwd=str(self.work),
+                                                pid=os.getpid(), lstart=LSTART, hc_terminal="t6",
+                                                started_at=self.now - 800, updated_at=self.now - 800))
+        con = sqlite3.connect(str(self.agy_home / "conversation_summaries.db"))
+        recent = time.strftime("%Y-%m-%d %H:%M:%S+00:00", time.gmtime(self.now / 1000))
+        con.execute("INSERT INTO conversation_parents VALUES ('agy-middle', 'agy-root')")
+        con.execute("INSERT INTO conversation_summaries (conversation_id, last_modified_time, "
+                    "parent_conversation_id, status) VALUES ('agy-leaf', ?, 'agy-middle', 'CASCADE_RUN_STATUS_IDLE')",
+                    (recent,))
+        con.commit()
+        con.close()
+        listing = self.data("ls", "--terminal", "t6")
+        self.assertEqual([s["session_id"] for s in listing["sessions"]], ["agy-root"])
+        self.assertIn(("agy-sub-agy-leaf", "agy-root"), [(r["id"], r["session"]) for r in listing["runs"]])
+
+        # An agy folder we may not enter: the listing goes on and says why Gemini is missing;
+        # with no parents to go by, the registrations stay as they are.
+        self.agy_home.chmod(0)
+        self.addCleanup(self.agy_home.chmod, 0o755)
+        result = self.cli("ls", "--json")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        listing = json.loads(result.stdout)
+        self.assertEqual(len(listing["sessions"]), 1)
+        self.assertTrue(any("Gemini" in w for w in listing["warnings"]), listing["warnings"])
+
     def test_external_claude_run_and_multi_host_session_following(self):
         self.put("sessions", "agy-host", dict(
             schema=1, host="agy", session_id="agy-host", cwd=str(self.work),
