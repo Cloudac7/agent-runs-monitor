@@ -177,6 +177,7 @@ install() {
       cp "$REPO/mods/agent-runs/$f" "$MODS/agent-runs/$f.agent-runs-tmp.$$"
       mv -f "$MODS/agent-runs/$f.agent-runs-tmp.$$" "$MODS/agent-runs/$f"
     done
+    printf '%s\n' "$(cd "$MODS" && pwd)" > "$BACKUP/herdr-mods.path"
     echo "  复制到 $MODS/agent-runs（新 mod 在 Herdr 下次启动时停靠到右侧；也可在命令面板搜“Agent 运行”）"
   else
     echo "  跳过：${MODS} 不存在（没装 Herdr）"
@@ -217,6 +218,9 @@ uninstall() {
   done
   if [ -L "$BIN/agent-runs" ]; then rm "$BIN/agent-runs"; echo "  删除软链 $BIN/agent-runs"; fi
   remove_old_mcp
+  if [ -z "${HERDR_APP_HOME:-}" ] && [ -f "$BACKUP/herdr-mods.path" ]; then
+    MODS="$(cat "$BACKUP/herdr-mods.path")"
+  fi
   if [ -L "$MODS/agent-runs" ]; then
     rm "$MODS/agent-runs"
     echo "  删除软链 $MODS/agent-runs"
@@ -225,6 +229,7 @@ uninstall() {
     rm -f "$MODS/agent-runs/"{mod.json,main.js,icon.svg,gpui-kit.d.ts,jsconfig.json}
     rmdir "$MODS/agent-runs" 2>/dev/null && echo "  删除 $MODS/agent-runs"
   fi
+  rm -f "$BACKUP/herdr-mods.path"
   echo "Claude Code hook："
   uninstall_hook_list "$SETTINGS" "settings.json" "${CLAUDE_HOOKS[@]}"
   echo "Gemini（agy）hook："

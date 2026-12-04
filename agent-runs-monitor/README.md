@@ -37,7 +37,7 @@ https://github.com/Cloudac7/agent-runs-monitor
 
 It will also be listed on [herdr.dev/mods](https://herdr.dev/mods) once published.
 
-Because this panel depends on the `agent-runs` CLI, wrapper scripts, and host hooks, copying only `mods/agent-runs/` is not enough. [`RECIPE.md`](RECIPE.md) instructs Herdr's agent to review the recipe and repository files first, check whether an `agent-runs` mod already exists in your Herdr home, inform you of the external programs and files it touches, and then clone the repository and run `./install.sh` (which copies the mod into Herdr as well).
+Because this panel depends on the `agent-runs` CLI, wrapper scripts, and host hooks, copying only `mods/agent-runs/` is not enough. [`RECIPE.md`](RECIPE.md) instructs Herdr's agent to review the recipe and repository files first, check whether an `agent-runs` mod or an unrelated `~/.local/bin/agent-runs` binary already exists, inform you of the external programs and files it touches, and then clone the repository into a persistent directory and run `./install.sh` (which copies the mod into Herdr as well).
 
 ### Option B: Manual Installation
 
@@ -47,7 +47,7 @@ cd agent-runs-monitor
 ./install.sh
 ```
 
-Make sure `~/.local/bin` is in your `PATH`. `./install.sh` is idempotent—you can re-run it after `git pull` to refresh the copied Herdr mod files or pick up newly installed CLI config directories.
+Make sure `~/.local/bin` is in your `PATH`, and keep the cloned repository in place (the CLI and wrapper scripts are symlinked to it). `./install.sh` is idempotent—you can re-run it after `git pull` to refresh the copied Herdr mod files or pick up newly installed CLI config directories.
 
 ### What `./install.sh` Does
 
@@ -66,7 +66,7 @@ Make sure `~/.local/bin` is in your `PATH`. `./install.sh` is idempotent—you c
 ./install.sh --uninstall
 ```
 
-This removes the `~/.local/bin/agent-runs` symlink, restores any backed-up wrapper scripts or symlinks (or removes the symlinks if nothing existed before), removes the copied mod files (and Herdr-generated `gpui-kit.d.ts` / `jsconfig.json`) from `${HERDR_APP_HOME:-~/.config/herdr-app}/mods/agent-runs/` (deleting the directory if empty), and strips only the hooks added by this project from `~/.claude/settings.json`, `~/.gemini/config/hooks.json`, and `~/.codex/hooks.json` (deleting a hook file if `./install.sh` created it and it is now empty).
+This removes the `~/.local/bin/agent-runs` symlink, restores any backed-up wrapper scripts or symlinks (or removes the symlinks if nothing existed before), removes the copied mod files (and Herdr-generated `gpui-kit.d.ts` / `jsconfig.json`) from the installed Herdr mods directory (`${HERDR_APP_HOME:-~/.config/herdr-app}/mods/agent-runs/`, remembered from installation if `HERDR_APP_HOME` is unset, deleting the directory if empty), and strips only the hooks added by this project from `~/.claude/settings.json`, `~/.gemini/config/hooks.json`, and `~/.codex/hooks.json` (deleting a hook file if `./install.sh` created it and it is now empty).
 
 The registry and run artifacts under `~/.cache/agent-runs/` are left intact; remove that directory manually if you want a complete cleanup.
 
@@ -213,7 +213,7 @@ To customize defaults persistently, export the environment variables above in yo
 When both `NO_PROXY` and `no_proxy` are empty, `codex-run` exports `NO_PROXY='*'` and `no_proxy='*'` so Codex connects directly instead of using an inherited `HTTP(S)_PROXY`.
 
 - **Why**: When Claude Code spawns subprocesses, it passes down any `HTTP(S)_PROXY` configured in its environment. Codex's Responses WebSocket connection can fail through certain HTTP proxies or relays (`failed to connect to Responses WebSocket`).
-- **How to route Codex through a proxy**: Set `NO_PROXY` (or `no_proxy`) to any non-empty value, such as `NO_PROXY=localhost`.
+- **How to route Codex through a proxy**: Ensure `HTTP(S)_PROXY` is configured and set `NO_PROXY` (or `no_proxy`) to a non-empty exclusion list that does **not** match the Codex endpoint (for example, `NO_PROXY=localhost`, not `*`). Any non-empty value stops `codex-run` from exporting `*`, while hosts matching `NO_PROXY` still bypass the proxy.
 - **Commands executed by Codex**: If your `~/.codex/config.toml` uses `shell_environment_policy.inherit = "core"`, shell commands launched by Codex do not inherit proxy variables from `codex-run`. If you use `inherit = "all"` (Codex's default) and want commands run by Codex to use a proxy, explicitly configure both `NO_PROXY` and `no_proxy` in `shell_environment_policy.set` (tools like `curl` prefer lowercase `no_proxy`).
 
 ### Artifacts, Registry, and `runners.json`

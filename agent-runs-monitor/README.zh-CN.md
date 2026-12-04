@@ -37,7 +37,7 @@ https://github.com/Cloudac7/agent-runs-monitor
 
 上架后也会在 [herdr.dev/mods](https://herdr.dev/mods) 列出。
 
-本面板依赖 `agent-runs` CLI、包装脚本和三端 hook，只复制 `mods/agent-runs/` 目录是不够的。[`RECIPE.md`](RECIPE.md) 会引导 Herdr 的 agent 先阅读 recipe 与仓库文件、检查你的 Herdr 目录里是否已有同名 `agent-runs` mod、向你说明它运行的程序与读写的本地路径，再克隆仓库并运行 `./install.sh`（该脚本也会把 mod 复制进 Herdr）。
+本面板依赖 `agent-runs` CLI、包装脚本和三端 hook，只复制 `mods/agent-runs/` 目录是不够的。[`RECIPE.md`](RECIPE.md) 会引导 Herdr 的 agent 先阅读 recipe 与仓库文件、检查是否已有同名 `agent-runs` mod 或非本仓库的 `~/.local/bin/agent-runs`、向你说明它运行的程序与读写的本地路径，再将仓库克隆到持久目录并运行 `./install.sh`（该脚本也会把 mod 复制进 Herdr）。
 
 ### 方式二：手动安装
 
@@ -47,7 +47,7 @@ cd agent-runs-monitor
 ./install.sh
 ```
 
-请确认 `~/.local/bin` 已在你的 `PATH` 中。`./install.sh` 支持重复执行——以后 `git pull` 更新代码后重新运行，即可刷新复制到 Herdr 里的 mod 文件，或为新装的 CLI 补齐 hook。
+请确认 `~/.local/bin` 已在你的 `PATH` 中，并保留克隆下来的仓库目录（CLI 和包装脚本是软链到该目录的，删除仓库会导致命令失效）。`./install.sh` 支持重复执行——以后 `git pull` 更新代码后重新运行，即可刷新复制到 Herdr 里的 mod 文件，或为新装的 CLI 补齐 hook。
 
 ### 安装脚本做了什么
 
@@ -66,7 +66,7 @@ cd agent-runs-monitor
 ./install.sh --uninstall
 ```
 
-卸载会删除 `~/.local/bin/agent-runs` 软链，恢复安装前备份的包装脚本或软链（原先不存在的则直接删除软链），删除 `${HERDR_APP_HOME:-~/.config/herdr-app}/mods/agent-runs/` 下复制的文件及 Herdr 生成的类型文件 `gpui-kit.d.ts` / `jsconfig.json`（目录为空时一并删除），并从 `~/.claude/settings.json`、`~/.gemini/config/hooks.json`、`~/.codex/hooks.json` 中仅移除本项目添加的 hook（若配置文件由 `./install.sh` 新建且清理后为空，则一并删除）。
+卸载会删除 `~/.local/bin/agent-runs` 软链，恢复安装前备份的包装脚本或软链（原先不存在的则直接删除软链），从安装时的 Herdr mod 目录（`${HERDR_APP_HOME:-~/.config/herdr-app}/mods/agent-runs/`，未设置 `HERDR_APP_HOME` 时自动沿用安装记录的路径）删除复制的文件及 Herdr 生成的类型文件 `gpui-kit.d.ts` / `jsconfig.json`（目录为空时一并删除），并从 `~/.claude/settings.json`、`~/.gemini/config/hooks.json`、`~/.codex/hooks.json` 中仅移除本项目添加的 hook（若配置文件由 `./install.sh` 新建且清理后为空，则一并删除）。
 
 `~/.cache/agent-runs/` 下的登记信息与运行产物会保留，如需彻底清理请手动删除。
 
@@ -213,7 +213,7 @@ python3 -m unittest discover -s tests
 当 `NO_PROXY` 与 `no_proxy` 都为空时，`codex-run` 会把两者都设为 `*`，让 Codex 自身直连，不走继承来的 `HTTP(S)_PROXY`。
 
 - **原因**：Claude Code 启动子进程时会把自身环境里的 `HTTP(S)_PROXY` 传下去，而 Codex 的 Responses WebSocket 经由部分代理或网络中继可能无法连通（报错 `failed to connect to Responses WebSocket`）。
-- **如何让 Codex 走代理**：给 `NO_PROXY`（或 `no_proxy`）设置任意非空值即可，例如 `NO_PROXY=localhost`。
+- **如何让 Codex 走代理**：先配置好 `HTTP(S)_PROXY`，再把 `NO_PROXY`（或 `no_proxy`）设为不匹配 Codex 端点的非空排除列表，例如 `NO_PROXY=localhost`（不要设为 `*`）。非空值会阻止 `codex-run` 注入 `*`，而列表里匹配到的主机仍会直连。
 - **对 Codex 内部执行命令的影响**：如果 `~/.codex/config.toml` 配置了 `shell_environment_policy.inherit = "core"`，Codex 不会把这里的代理变量传给它执行的 shell 命令；如果使用 `inherit = "all"`（Codex 默认值）且希望内部命令走代理，请在 `shell_environment_policy.set` 里同时配置 `NO_PROXY` 与 `no_proxy`（`curl` 等工具优先读小写 `no_proxy`）。
 
 ### 运行产物、登记目录与 `runners.json`

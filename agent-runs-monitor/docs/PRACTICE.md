@@ -134,7 +134,7 @@ Stop and consult the user **only** when one of the following happens:
 
 - State explicitly in every research/review brief: *"Deliver working drafts only (notes, issue lists, verification scripts). Do not write ready-to-use prose, copy-edit text, or design pages/interactions."*
 - Never paste external research prose straight into final deliverables: the controller rewrites findings in its own voice and spot-checks critical citations itself (or verifies them mechanically with `gpt-6.2-sol`).
-- **Keep project files read-only during review**: Point `-C` to a separate working directory outside the repository (such as the task's run directory) so verification scripts are written there, and reference project files by absolute path. Under Codex's `workspace-write` sandbox (observed on macOS; verify on your setup), home-directory files outside `-C` are readable and not writable, **but `/tmp` is writable by default**, so sandbox isolation does not protect projects located under `/tmp`. Always state in the brief that project files must not be modified.
+- **Keep project files read-only during review**: When no files need to be written, pass `codex-run -s read-only` to enforce read-only access directly. When you want Codex to write verification scripts (e.g., SymPy/NumPy) outside the repository, point `-C` to a separate scratch/run directory and reference project files by absolute path—but first verify that your project is neither under `/tmp` (writable by default under `workspace-write`, observed on macOS) nor inside any configured Codex `writable_roots`. Always state in the brief that project files must not be modified.
 - All communication with the user goes through the controller. If an external agent raises a question requiring user judgment, relay it along with the controller's own recommendation.
 
 ---
@@ -277,6 +277,6 @@ Core rule: Codex (`gpt-6.2-astra`, replaceable) performs research and technical 
 
 - State explicitly in every brief: working drafts only (notes, issue lists, verification scripts); no ready-to-use prose, copy-editing, or UI design.
 - Rewrite findings in your own words; spot-check critical citations yourself or with `gpt-6.2-sol`.
-- For read-only review isolation, point `-C` to a separate run directory outside the project and reference project files by absolute path; because they sit outside `-C`, Codex's `workspace-write` sandbox leaves them readable but not writable (observed on macOS; note `/tmp` is writable by default, so always state in the brief that project files must not be modified).
+- For no-edit reviews, use `codex-run -s read-only` directly. If Codex needs to write verification scripts outside the repository, point `-C` to a separate run directory and reference project files by absolute path—after verifying the project is neither under `/tmp` nor covered by any configured Codex `writable_roots`—and still state in the brief that project files must not be modified.
 - Relay any external questions needing user input together with your own recommendation.
 ````
