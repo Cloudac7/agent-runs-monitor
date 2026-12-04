@@ -471,9 +471,9 @@ export default class AgentRuns extends View {
     return Boolean(p?.program?.shell && !p.status && !p.app);
   }
 
-  // 会话在它所在的终端里活跃：列表这么说，且该终端不是空闲的 shell。
+  // 会话活跃：列表这么说，且 Herdr 没有确认它所在的终端已是空闲的 shell（没有终端或取不到窗格时以列表为准）。
   activeHere(s) {
-    return Boolean(s?.active && s.hc_terminal && !this.idleShell(s.hc_terminal));
+    return Boolean(s?.active && !this.idleShell(s.hc_terminal));
   }
 
   activeSessionOn(term) {
@@ -544,9 +544,9 @@ export default class AgentRuns extends View {
   jumpState(sid, session, terminal, runs = []) {
     if (!terminal) return { ok: false, tip: "没有关联的终端" };
     if (!this.liveTerminals().has(terminal)) return { ok: false, tip: "终端已关闭，无法跳转" };
-    // 会话的主控已退出、终端回到 shell：没有可去的 Agent。不属于会话的运行（在 shell 里直接跑的包装脚本，
-    // 前台就是 shell）不受此限。
-    if (sid && this.idleShell(terminal)) return { ok: false, tip: "该终端里已没有运行中的 Agent，无法跳转" };
+    // 登记里的主控会话已退出、终端回到 shell：没有可去的 Agent。不在登记里的（在 shell 里直接跑的包装脚本
+    // 及其子代理，前台就是 shell；独立详情窗不载入会话列表）不受此限。
+    if (session && this.idleShell(terminal)) return { ok: false, tip: "该终端里已没有运行中的 Agent，无法跳转" };
     if (this.mode === "pin") return { ok: true, tip: `跳转到终端 ${terminal}` };
     if (this.activeHere(session) && session.hc_terminal === terminal) return { ok: true, tip: `跳转到活跃会话所在终端 (${terminal})` };
     // 同一条会话链：这个会话已 /clear 或 /branch 成该终端现在的会话（它自己的登记可能已不在）。
@@ -567,7 +567,7 @@ export default class AgentRuns extends View {
   successorTerminal(sid) {
     if (!sid) return null;
     for (const s of this.data?.sessions ?? []) {
-      if (this.activeHere(s) && s.lineage?.some((l) => l.session_id === sid)) return s.hc_terminal;
+      if (s.hc_terminal && this.activeHere(s) && s.lineage?.some((l) => l.session_id === sid)) return s.hc_terminal;
     }
     return null;
   }
