@@ -503,7 +503,8 @@ export default class AgentRuns extends View {
       const mine = all.filter(this.inView(sid, chain));
       const runs = mine.filter((r) => this.showHidden || !this.isHidden(r.id));
       if (!runs.length) continue;
-      const seen = Math.max(s.updated_at ?? s.started_at ?? 0, ...mine.map(endAt));
+      // 结束时刻可能只精确到秒而最后事件到毫秒：每个运行取开始、结束、最后事件中最晚的。
+      const seen = Math.max(s.updated_at ?? s.started_at ?? 0, ...mine.map((r) => Math.max(r.started_at ?? 0, r.ended_at ?? 0, r.last_event_at ?? 0)));
       if (!best || seen > best.seen || (seen === best.seen && chain.some((g) => g.sid === best.sid))) best = { sid, session: s, seen, runs };
     }
     return best;
@@ -720,7 +721,8 @@ export default class AgentRuns extends View {
           .child(withEarlier(this.hint(t, "当前会话暂无 Agent 运行记录", "该会话派出的子代理或外部 Agent 会实时出现在这里。", action)));
       }
       return this.term
-        ? withEarlier(this.hint(t, "当前终端没有活跃的 Agent 会话", "在终端里启动 Claude、Gemini（agy）或 Codex 会话后，这里会自动绑定到该会话。", go))
+        ? v_flex().id("ar-list").flex_1().min_h(0).pb(8).overflow_y_scrollbar()
+          .child(withEarlier(this.hint(t, "当前终端没有活跃的 Agent 会话", "在终端里启动 Claude、Gemini（agy）或 Codex 会话后，这里会自动绑定到该会话。", go)))
         : this.hint(t, "还没有聚焦的终端", "点一下运行 Agent 的终端，这里就会绑定并显示该会话派出的 Agent。", go);
     }
     const bucket = BUCKETS.find((b) => b.key === this.filter);
