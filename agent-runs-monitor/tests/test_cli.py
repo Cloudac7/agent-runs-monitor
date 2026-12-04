@@ -285,6 +285,26 @@ class CliTests(RunCase):
         self.assertEqual((groups["moved"]["active"], groups["moved"]["hc_terminal"]), (True, "t9"))
         self.assertNotIn("left", groups)
 
+    def test_a_zombie_host_process_is_not_alive(self):
+        # Codex's app-server daemon does not reap the app-server it started, which may host
+        # the hook: an exited process that keeps its pid and start time must not keep the
+        # session alive and active in its terminal.
+        zombie = subprocess.Popen(["/usr/bin/true"])
+        self.addCleanup(zombie.wait)
+        for _ in range(100):
+            state = subprocess.run(["/bin/ps", "-o", "stat=", "-p", str(zombie.pid)],
+                                   stdout=subprocess.PIPE, text=True).stdout.strip()
+            if state.startswith("Z"):
+                break
+            time.sleep(0.02)
+        self.assertTrue(state.startswith("Z"), state)
+        self.put("sessions", "gone", dict(schema=1, host="codex", session_id="gone", cwd=str(self.work),
+                                          source="startup", pid=zombie.pid, lstart=LSTART, hc_terminal="t5",
+                                          started_at=self.now - 4000, updated_at=self.now))
+        self.session("here", "t6")
+        listed = {s["session_id"]: (s["alive"], s["active"]) for s in self.data("ls")["sessions"]}
+        self.assertEqual(listed, {"here": (True, True)})  # sessions without runs are listed only while active
+
     def test_hook_ping_touches_the_registry(self):
         result = self.cli("hook", "ping", stdin="{}")
         self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "", ""))
@@ -392,7 +412,7 @@ class CliTests(RunCase):
             "killed": ("killed", "收到 SIGTERM"), "done": ("done", None),
             "empty-final": ("failed", "没有最终答复"), "nonzero-done": ("failed", "退出码 2"),
             "turn-failed": ("failed", "Connection closed."), "agy-failed": ("failed", "结果状态 FAILURE")})
-        self.assertEqual(calls.read_text().splitlines(), ["pid=,lstart= %d,%d" % (os.getpid(), DEAD_PID)])
+        self.assertEqual(calls.read_text().splitlines(), ["pid=,stat=,lstart= %d,%d" % (os.getpid(), DEAD_PID)])
         detail = self.data("show", "turn-failed")
         self.assertEqual([s["kind"] for s in detail["timeline"]], ["error", "error", "other", "error"])
         changed = self.data("ls", "--quiet-after", "30", "--stall-after", "90", "--reconnect-stall", "500")

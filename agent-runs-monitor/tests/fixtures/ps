@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Deterministic ps lstart, with actual test process existence and PGID."""
+"""Deterministic ps lstart, with actual test process existence, state and PGID."""
 import os
 from pathlib import Path
 import subprocess
@@ -21,14 +21,18 @@ if "TEST_PS_LOG" in os.environ:
         print(columns, pids, file=calls)
 matched = False
 for pid in map(int, pids.split(",")):
+    if columns == "pid=,stat=,lstart=":  # the real state: a zombie is listed, getpgid() fails for it
+        stat = subprocess.run(["/bin/ps", "-o", "stat=", "-p", str(pid)], stdout=subprocess.PIPE, text=True).stdout.strip()
+        if stat:
+            matched = True
+            print("%5d %s %s" % (pid, stat, START))
+        continue
     try:
         group = os.getpgid(pid)
     except ProcessLookupError:
         continue
     matched = True
-    if columns == "pid=,lstart=":
-        print("%5d %s" % (pid, START))
-    elif columns == "lstart=":
+    if columns == "lstart=":
         print(START)
     elif columns == "pid=,command=":
         print("%5d agent HC_TERMINAL_ID=%s" % (pid, os.environ.get("TEST_PS_TERMINAL", "t9")))

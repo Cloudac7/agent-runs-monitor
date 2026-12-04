@@ -463,11 +463,23 @@ export default class AgentRuns extends View {
     return new Map((this.data?.sessions ?? []).map((s) => [s.session_id, s]));
   }
 
+  // Herdr 显示这个终端的前台是 shell、也没有 Agent 报告状态：里面没有在跑的 Agent。登记仍说会话存活时
+  // （如 Codex 会话由共享的 app-server 承载，TUI 退出后那个进程还在）也不再当它活跃。找不到窗格时不作判断。
+  idleShell(term) {
+    const p = term ? (panes() ?? []).find((x) => x.terminal === term) : null;
+    return Boolean(p?.program?.shell && !p.status && !p.app);
+  }
+
+  // 会话在它所在的终端里活跃：列表这么说，且该终端不是空闲的 shell。
+  activeHere(s) {
+    return Boolean(s?.active && s.hc_terminal && !this.idleShell(s.hc_terminal));
+  }
+
   activeSessionOn(term) {
     if (!term) return null;
     let best = null;
     for (const s of this.data?.sessions ?? []) {
-      if (!s.active || s.hc_terminal !== term) continue;
+      if (s.hc_terminal !== term || !this.activeHere(s)) continue;
       if (!best || (s.updated_at ?? s.started_at) > (best.updated_at ?? best.started_at)) best = s;
     }
     return best;
@@ -532,13 +544,14 @@ export default class AgentRuns extends View {
     if (!terminal) return { ok: false, tip: "没有关联的终端" };
     if (!this.liveTerminals().has(terminal)) return { ok: false, tip: "终端已关闭，无法跳转" };
     if (this.mode === "pin") return { ok: true, tip: `跳转到终端 ${terminal}` };
-    if (session?.active && session.hc_terminal === terminal) return { ok: true, tip: `跳转到活跃会话所在终端 (${terminal})` };
+    if (this.activeHere(session) && session.hc_terminal === terminal) return { ok: true, tip: `跳转到活跃会话所在终端 (${terminal})` };
     // 同一条会话链：这个会话已 /clear 或 /branch 成该终端现在的会话（它自己的登记可能已不在）。
     const now = sid ? this.activeSessionOn(terminal) : null;
     if (now?.lineage?.some((l) => l.session_id === sid)) {
       return { ok: true, tip: `跳转到终端 ${terminal}（已接续为会话 ${shortSid(now.session_id)}）` };
     }
     if (session) {
+      if (session.alive && this.idleShell(session.hc_terminal)) return { ok: false, tip: "该终端里已没有运行中的 Agent，无法跳转" };
       if (session.alive) return { ok: false, tip: "该终端已切换到其他会话，无法跳转" };
       return { ok: false, tip: "该会话已结束，无法跳转" };
     }
@@ -551,7 +564,7 @@ export default class AgentRuns extends View {
   successorTerminal(sid) {
     if (!sid) return null;
     for (const s of this.data?.sessions ?? []) {
-      if (s.active && s.hc_terminal && s.lineage?.some((l) => l.session_id === sid)) return s.hc_terminal;
+      if (this.activeHere(s) && s.lineage?.some((l) => l.session_id === sid)) return s.hc_terminal;
     }
     return null;
   }
@@ -762,7 +775,7 @@ export default class AgentRuns extends View {
       }
       const pinDiff = (b.pinned ? 1 : 0) - (a.pinned ? 1 : 0);
       if (pinDiff) return pinDiff;
-      if (this.scope === "all") return (b.session?.active ? 1 : 0) - (a.session?.active ? 1 : 0);
+      if (this.scope === "all") return (this.activeHere(b.session) ? 1 : 0) - (this.activeHere(a.session) ? 1 : 0);
       return 0;
     });
     const rows = [];
