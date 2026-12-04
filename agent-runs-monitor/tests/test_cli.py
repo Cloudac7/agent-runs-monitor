@@ -1460,6 +1460,22 @@ class MultiHostTests(RunCase):
         self.assertFalse((fake_home / ".gemini/config/hooks.json").exists())
         self.assertEqual(json.loads((fake_home / ".codex/hooks.json").read_text()), {})
 
+    def test_install_and_uninstall_respects_herdr_app_home(self):
+        fake_home = self.base / "herdr-home-user"
+        custom_herdr = self.base / "custom-herdr"
+        (fake_home / ".config/herdr-app/mods").mkdir(parents=True)
+        (custom_herdr / "mods").mkdir(parents=True)
+        env = dict(HOME=str(fake_home), HERDR_APP_HOME=str(custom_herdr), PATH=os.environ["PATH"])
+
+        inst = self.invoke([str(ROOT / "install.sh")], env=env)
+        self.assertEqual(inst.returncode, 0, inst.stderr)
+        self.assertTrue((custom_herdr / "mods/agent-runs/main.js").is_file())
+        self.assertFalse((fake_home / ".config/herdr-app/mods/agent-runs").exists())
+
+        uninst = self.invoke([str(ROOT / "install.sh"), "--uninstall"], env=env)
+        self.assertEqual(uninst.returncode, 0, uninst.stderr)
+        self.assertFalse((custom_herdr / "mods/agent-runs").exists())
+
     def test_telemetry_codex_claude_and_agy_semantics(self):
         # Codex: input_tokens (30) already includes cached_input_tokens (10); duration 2.0s; output 11.
         self.external("codex-tel", "codex", started_at=self.now - 2000, ended_at=self.now)

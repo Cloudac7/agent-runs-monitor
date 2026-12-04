@@ -37,7 +37,7 @@ https://github.com/Cloudac7/agent-runs-monitor
 
 上架后也会在 [herdr.dev/mods](https://herdr.dev/mods) 列出。
 
-本面板依赖 `agent-runs` CLI、包装脚本和三端 hook，只复制 `mods/agent-runs/` 目录是不够的。[`RECIPE.md`](RECIPE.md) 会引导 Herdr 的 agent 先阅读 recipe 与仓库文件、向你说明它运行的程序与读取的本地路径，再克隆仓库并运行 `./install.sh`（该脚本也会把 mod 复制进 Herdr）。
+本面板依赖 `agent-runs` CLI、包装脚本和三端 hook，只复制 `mods/agent-runs/` 目录是不够的。[`RECIPE.md`](RECIPE.md) 会引导 Herdr 的 agent 先阅读 recipe 与仓库文件、检查你的 Herdr 目录里是否已有同名 `agent-runs` mod、向你说明它运行的程序与读写的本地路径，再克隆仓库并运行 `./install.sh`（该脚本也会把 mod 复制进 Herdr）。
 
 ### 方式二：手动安装
 
@@ -54,7 +54,7 @@ cd agent-runs-monitor
 1. **创建所需目录**：`~/.local/bin`、`~/.claude/scripts/.agent-runs-backup`、`~/.cache/agent-runs/_registry/runs` 与 `~/.cache/agent-runs/_registry/sessions`。（注：创建备份目录会一并建出 `~/.claude/scripts/`，即便本机尚未安装 Claude Code。）
 2. **软链四个包装脚本**：将 `codex-run`、`agy-run`、`claude-run`、`agent-run` 软链到 `~/.local/bin/` 与 `~/.claude/scripts/`。若目标路径原有文件或软链，会先备份到 `~/.claude/scripts/.agent-runs-backup`，并用软链改名原子替换，不影响正在运行的包装脚本。
 3. **软链 CLI**：将 `bin/agent-runs` 软链到 `~/.local/bin/agent-runs`。（若从更早版本升级，会顺带清理已移除的旧版 `agent-runs-mcp` 软链与配置。）
-4. **复制 Herdr mod**：若 `~/.config/herdr-app/mods` 存在，将 `mod.json`、`main.js`、`icon.svg` 复制到 `~/.config/herdr-app/mods/agent-runs/`（Herdr 不识别软链的 mod 目录）。新装的 mod 在 Herdr 下次启动时会自动停靠到右侧，也可在命令面板搜索 `Agent 运行` 打开；未安装 Herdr 时跳过此步。
+4. **复制 Herdr mod**：若 `${HERDR_APP_HOME:-~/.config/herdr-app}/mods` 存在，将 `mod.json`、`main.js`、`icon.svg` 复制到 `${HERDR_APP_HOME:-~/.config/herdr-app}/mods/agent-runs/`（Herdr 不识别软链的 mod 目录；注意目标目录里已有的同名文件会被直接覆盖、不做备份）。新装的 mod 在 Herdr 下次启动时会自动停靠到右侧，也可在命令面板搜索 `Agent 运行` 打开；未安装 Herdr 时跳过此步。
 5. **登记三端 hook**（修改前先备份原配置文件）：
    - **Claude Code**（`~/.claude/settings.json`）：加入 `SessionStart`、`SubagentStart`、`SubagentStop` hook（文件不存在时新建）。对新开会话生效；安装前已在运行的 Claude 会话仍会通过 `~/.claude/sessions` 自动发现。
    - **Gemini / `agy`**（`~/.gemini/config/hooks.json`）：若 `~/.gemini` 存在，写入 `"agent-runs-monitor"` 项，包含 `SessionStart` 与 `PostToolUse`（`invoke_subagent|swarm`）。
@@ -66,7 +66,7 @@ cd agent-runs-monitor
 ./install.sh --uninstall
 ```
 
-卸载会删除 `~/.local/bin/agent-runs` 软链，恢复安装前备份的包装脚本或软链（原先不存在的则直接删除软链），删除 `~/.config/herdr-app/mods/agent-runs/` 下复制的文件及 Herdr 生成的类型文件 `gpui-kit.d.ts` / `jsconfig.json`（目录为空时一并删除），并从 `~/.claude/settings.json`、`~/.gemini/config/hooks.json`、`~/.codex/hooks.json` 中仅移除本项目添加的 hook（若配置文件由 `./install.sh` 新建且清理后为空，则一并删除）。
+卸载会删除 `~/.local/bin/agent-runs` 软链，恢复安装前备份的包装脚本或软链（原先不存在的则直接删除软链），删除 `${HERDR_APP_HOME:-~/.config/herdr-app}/mods/agent-runs/` 下复制的文件及 Herdr 生成的类型文件 `gpui-kit.d.ts` / `jsconfig.json`（目录为空时一并删除），并从 `~/.claude/settings.json`、`~/.gemini/config/hooks.json`、`~/.codex/hooks.json` 中仅移除本项目添加的 hook（若配置文件由 `./install.sh` 新建且清理后为空，则一并删除）。
 
 `~/.cache/agent-runs/` 下的登记信息与运行产物会保留，如需彻底清理请手动删除。
 
