@@ -2022,29 +2022,41 @@ def codex_subagents(codex_home, sessions, ext_parents, snapshot, clock, threshol
             history_con.close()
 
 
+def agy_parent_map(con):
+    """conversation -> its parent, from agy's database: the summary's parent_conversation_id,
+    else conversation_parents, which also has conversations without a summary row."""
+    rows = con.execute("""
+        SELECT s.conversation_id, COALESCE(NULLIF(s.parent_conversation_id, ''), p.parent_id, '')
+        FROM conversation_summaries s
+        LEFT JOIN conversation_parents p ON p.conversation_id = s.conversation_id
+        WHERE s.parent_conversation_id != '' OR p.parent_id IS NOT NULL
+        UNION ALL
+        SELECT p.conversation_id, p.parent_id FROM conversation_parents p
+        WHERE p.conversation_id NOT IN (SELECT conversation_id FROM conversation_summaries)
+    """).fetchall()
+    return {cid: parent for cid, parent in rows if parent}
+
+
 def agy_child_conversations(agy_home, ids):
     """Those of ids that agy records as a subagent's conversation (one with a parent). agy
     runs the SessionStart hook for a subagent's conversation too, in the same process and
-    terminal: it is a run of its root session, not a session of its own. Unreadable: none."""
-    ids = list(ids)
-    db = agy_home / "conversation_summaries.db"
-    if not ids or not present(db):
+    terminal: it is a run of its root session, not a session of its own. Unreadable: none,
+    and the Gemini subagent listing reports why."""
+    ids = set(ids)
+    if not ids:
         return set()
+    db = agy_home / "conversation_summaries.db"
     try:
+        if not present(db):
+            return set()
         con = open_sqlite_ro(db)
         try:
-            marks = ",".join("?" * len(ids))
-            rows = con.execute("""
-                SELECT s.conversation_id FROM conversation_summaries s
-                LEFT JOIN conversation_parents p ON p.conversation_id = s.conversation_id
-                WHERE s.conversation_id IN (%s) AND (s.parent_conversation_id != '' OR p.parent_id != '')
-                UNION SELECT conversation_id FROM conversation_parents WHERE conversation_id IN (%s) AND parent_id != ''
-            """ % (marks, marks), ids + ids).fetchall()
+            parents = agy_parent_map(con)
         finally:
             con.close()
-    except (OSError, sqlite3.Error):  # the Gemini subagent listing reports it
+    except (OSError, sqlite3.Error):
         return set()
-    return {r[0] for r in rows}
+    return ids & parents.keys()
 
 
 def agy_subagents(agy_home, sessions, ext_parents, snapshot, clock, thresholds,
@@ -2055,14 +2067,7 @@ def agy_subagents(agy_home, sessions, ext_parents, snapshot, clock, thresholds,
     con = open_sqlite_ro(db)
     try:
         con.row_factory = sqlite3.Row
-        parent_rows = con.execute("""
-            SELECT s.conversation_id,
-                   COALESCE(NULLIF(s.parent_conversation_id, ''), p.parent_id, '') AS parent_id
-            FROM conversation_summaries s
-            LEFT JOIN conversation_parents p ON p.conversation_id = s.conversation_id
-            WHERE s.parent_conversation_id != '' OR p.parent_id IS NOT NULL
-        """).fetchall()
-        parent_of = {r["conversation_id"]: r["parent_id"] for r in parent_rows if r["parent_id"]}
+        parent_of = agy_parent_map(con)
         if not parent_of:
             return []
         if wanted is not None:
