@@ -2022,6 +2022,31 @@ def codex_subagents(codex_home, sessions, ext_parents, snapshot, clock, threshol
             history_con.close()
 
 
+def agy_child_conversations(agy_home, ids):
+    """Those of ids that agy records as a subagent's conversation (one with a parent). agy
+    runs the SessionStart hook for a subagent's conversation too, in the same process and
+    terminal: it is a run of its root session, not a session of its own. Unreadable: none."""
+    ids = list(ids)
+    db = agy_home / "conversation_summaries.db"
+    if not ids or not present(db):
+        return set()
+    try:
+        con = open_sqlite_ro(db)
+        try:
+            marks = ",".join("?" * len(ids))
+            rows = con.execute("""
+                SELECT s.conversation_id FROM conversation_summaries s
+                LEFT JOIN conversation_parents p ON p.conversation_id = s.conversation_id
+                WHERE s.conversation_id IN (%s) AND (s.parent_conversation_id != '' OR p.parent_id != '')
+                UNION SELECT conversation_id FROM conversation_parents WHERE conversation_id IN (%s) AND parent_id != ''
+            """ % (marks, marks), ids + ids).fetchall()
+        finally:
+            con.close()
+    except (OSError, sqlite3.Error):  # the Gemini subagent listing reports it
+        return set()
+    return {r[0] for r in rows}
+
+
 def agy_subagents(agy_home, sessions, ext_parents, snapshot, clock, thresholds,
                   cutoff, terminal, sid, wanted, limit):
     db = agy_home / "conversation_summaries.db"
@@ -2193,6 +2218,9 @@ def inventory(clock, thresholds, cutoff=None, terminal=None, sid=None, wanted=No
     for path in (root / "sessions").glob("*.json"):
         record = read_json(path)
         sessions[record["session_id"]] = record
+    agy_home = Path(os.environ.get("ANTIGRAVITY_APP_DATA_DIR") or Path.home() / ".gemini/antigravity-cli")
+    for child in agy_child_conversations(agy_home, [k for k, s in sessions.items() if s.get("host") == "agy"]):
+        del sessions[child]
     config = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")
     running = claude_code_processes(config)
     sessions.update(claude_code_sessions(config, sessions, running))
@@ -2277,7 +2305,6 @@ def inventory(clock, thresholds, cutoff=None, terminal=None, sid=None, wanted=No
         runs.extend(subagent_source(warnings, "Codex 子代理", codex_subagents, codex_home, sessions, ext_parents,
                                     snapshot, clock, thresholds, cutoff, terminal, sid, wanted, limit))
 
-    agy_home = Path(os.environ.get("ANTIGRAVITY_APP_DATA_DIR") or Path.home() / ".gemini/antigravity-cli")
     if wanted is None or wanted.startswith("agy-sub-"):
         runs.extend(subagent_source(warnings, "Gemini 子代理", agy_subagents, agy_home, sessions, ext_parents,
                                     snapshot, clock, thresholds, cutoff, terminal, sid, wanted, limit))
