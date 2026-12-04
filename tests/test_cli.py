@@ -1463,18 +1463,24 @@ class MultiHostTests(RunCase):
     def test_install_and_uninstall_respects_herdr_app_home(self):
         fake_home = self.base / "herdr-home-user"
         custom_herdr = self.base / "custom-herdr"
-        (fake_home / ".config/herdr-app/mods").mkdir(parents=True)
+        default_mod = fake_home / ".config/herdr-app/mods/agent-runs"
+        default_mod.mkdir(parents=True)
+        (default_mod / "mod.json").write_text('{"title":"custom"}\n')
         (custom_herdr / "mods").mkdir(parents=True)
         env = dict(HOME=str(fake_home), HERDR_APP_HOME=str(custom_herdr), PATH=os.environ["PATH"])
 
         inst = self.invoke([str(ROOT / "install.sh")], env=env)
         self.assertEqual(inst.returncode, 0, inst.stderr)
         self.assertTrue((custom_herdr / "mods/agent-runs/main.js").is_file())
-        self.assertFalse((fake_home / ".config/herdr-app/mods/agent-runs").exists())
+        self.assertEqual((default_mod / "mod.json").read_text(), '{"title":"custom"}\n')
 
-        uninst = self.invoke([str(ROOT / "install.sh"), "--uninstall"], env=env)
+        # Uninstalling from a shell without HERDR_APP_HOME still targets the installed custom home
+        # and does not touch a different mod in the default home.
+        env_no_herdr = dict(HOME=str(fake_home), PATH=os.environ["PATH"])
+        uninst = self.invoke([str(ROOT / "install.sh"), "--uninstall"], env=env_no_herdr)
         self.assertEqual(uninst.returncode, 0, uninst.stderr)
         self.assertFalse((custom_herdr / "mods/agent-runs").exists())
+        self.assertEqual((default_mod / "mod.json").read_text(), '{"title":"custom"}\n')
 
     def test_telemetry_codex_claude_and_agy_semantics(self):
         # Codex: input_tokens (30) already includes cached_input_tokens (10); duration 2.0s; output 11.
