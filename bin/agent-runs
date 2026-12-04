@@ -56,7 +56,7 @@ def processes(pids):
     pids = sorted({pid for pid in pids if pid is not None})
     if not pids:
         return {}
-    ps = subprocess.run(["ps", "-o", "pid=,lstart=", "-p", ",".join(map(str, pids))],
+    ps = subprocess.run(["ps", "-o", "pid=,stat=,lstart=", "-p", ",".join(map(str, pids))],
                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
                         env=dict(os.environ, LC_ALL="C"))
     # ps also returns 1 for a selection with no matching processes.
@@ -64,8 +64,11 @@ def processes(pids):
         raise OSError(ps.stderr.strip())
     result = {}
     for line in ps.stdout.splitlines():
-        pid, start = line.split(None, 1)
-        result[int(pid)] = start.strip()
+        pid, stat, start = line.split(None, 2)
+        # A zombie has exited; it keeps its pid and start time only until its parent reaps it,
+        # which a long-lived parent (Codex's app-server daemon) may never do.
+        if not stat.startswith("Z"):
+            result[int(pid)] = start.strip()
     return result
 
 
