@@ -12,7 +12,7 @@
 | 登记助手 | `scripts/agent-run-registry.sh` | 各包装脚本 `source` 的共用函数 |
 | CLI | `bin/agent-runs` | Python 3.9+，只用标准库；单文件 |
 | 测试 | `tests/` | `python3 -m unittest discover -s tests`；不依赖 pytest |
-| Herdr mod | `herdr/agent-runs/` | `mod.json` + `main.js`（gpui-kit），只通过 CLI 取数据 |
+| Herdr mod | `mods/agent-runs/` | `mod.json` + `main.js`（gpui-kit），只通过 CLI 取数据 |
 | 安装 | `install.sh` | 软链包装脚本与 CLI 到 `~/.local/bin/`（并保留 `~/.claude/scripts/` 软链），复制 mod 到 `~/.config/herdr-app/mods/`，登记三端 hook |
 
 不变量：
@@ -358,7 +358,7 @@ agent-runs hook codex-session-start    # Codex SessionStart（读 stdin，stdout
 | orphaned（Claude） | `所属会话已结束，子代理未完成` |
 | running / done | null |
 
-## 3. Herdr 面板（`herdr/agent-runs/`）
+## 3. Herdr 面板（`mods/agent-runs/`）
 
 - 只调用 CLI：`exec(<home>/.local/bin/agent-runs, ["ls","--json", ...])`、`show`、`stop`。不直接解析事件文件。
 - 刷新：有未结束的 run 时每 2.5 s 一次 `ls`；全部结束时 10 s；另 `watchFolder(_registry)` 触发即刷（runs 与 sessions 都在其下）；刷新进行中再有请求则结束后补一次。窗口不可见时定时和监听都暂停。所有 IO 在 `cx.spawn` 里，`render` 只读内存状态；`checking()` 时不启动任何 IO。

@@ -5,7 +5,7 @@
 - 规格与验收：`docs/SPEC.md`
 - CLI：`bin/agent-runs ls|show|stop|digest|hook`（Python 3.9+，只用标准库）
 - 包装脚本：`scripts/codex-run`、`scripts/agy-run`、`scripts/claude-run`、通用的 `scripts/agent-run`（声明在 `scripts/runners.json`）、`scripts/agent-run-registry.sh`（支持 `-T 标题`，运行登记在 `~/.cache/agent-runs/_registry/`）
-- Herdr mod：`herdr/agent-runs/`
+- Herdr mod：`mods/agent-runs/`
 - 设计稿与审查记录：`design/`
 
 ## 安装 / 卸载
