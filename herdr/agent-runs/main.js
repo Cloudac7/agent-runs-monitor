@@ -485,24 +485,28 @@ export default class AgentRuns extends View {
     return out;
   }
 
-  // 这个终端里更早的另一段对话（退出后重开 claude 不接续旧会话）：不在 skip 里、有可见运行、最近活动的那个会话，
-  // 连同它经 /clear、/branch 而来的更早各段的运行（即固定查看它时列出的）。没有则为 null。
+  // 固定查看或跟随会话 sid 时列出哪些运行：它自己的，以及更早各段里在接续之前启动的。
+  inView(sid, chain = this.chainOf(sid)) {
+    return (r) => r.session === sid || chain.some((g) => g.sid === r.session && r.started_at < g.until);
+  }
+
+  // 这个终端里更早的另一段对话（退出后重开 claude 不接续旧会话）：不在 skip 里、固定查看时有可见运行、
+  // 最近活动（登记更新与它会列出的运行——含已隐藏的——最后时刻取较晚）的那个会话；并列时取接续者。没有则为 null。
   earlierOn(term, skip) {
     if (!term) return null;
-    const runs = (this.data?.runs ?? []).filter((r) => this.showHidden || !this.isHidden(r.id));
+    const all = this.data?.runs ?? [];
     let best = null;
     for (const s of this.data?.sessions ?? []) {
       if (s.hc_terminal !== term || skip.has(s.session_id)) continue;
-      const own = runs.filter((r) => r.session === s.session_id);
-      if (!own.length) continue;
-      const seen = Math.max(s.updated_at ?? s.started_at ?? 0, ...own.map(endAt));
-      if (!best || seen > best.seen) best = { session: s, seen };
+      const sid = s.session_id;
+      const chain = this.chainOf(sid);
+      const mine = all.filter(this.inView(sid, chain));
+      const runs = mine.filter((r) => this.showHidden || !this.isHidden(r.id));
+      if (!runs.length) continue;
+      const seen = Math.max(s.updated_at ?? s.started_at ?? 0, ...mine.map(endAt));
+      if (!best || seen > best.seen || (seen === best.seen && chain.some((g) => g.sid === best.sid))) best = { sid, session: s, seen, runs };
     }
-    if (!best) return null;
-    const sid = best.session.session_id;
-    const chain = this.chainOf(sid);
-    const shown = runs.filter((r) => r.session === sid || chain.some((g) => g.sid === r.session && r.started_at < g.until));
-    return { sid, session: best.session, seen: best.seen, runs: shown };
+    return best;
   }
 
   earlierHint(t, e) {
@@ -512,7 +516,7 @@ export default class AgentRuns extends View {
     return v_flex().id("ar-earlier").mt(14).items_center().gap(6)
       .child(div().text_size(12).text_color(t.muted).whitespace_normal().text_center()
         .child(`此终端之前的会话 ${shortSid(e.sid)} 有 ${e.runs.length} 个运行${live ? `（${live} 个仍在运行）` : ""}`))
-      .child(this.button(t, "ar-earlier-go", "查看该会话", (_e, cx) => { this.pinnedSession = e.sid; cx.notify(); }, true, tip));
+      .child(this.button(t, "ar-earlier-go", "查看该会话", (_e, cx) => { this.pinnedSession = e.sid; this.filter = null; cx.notify(); }, true, tip));
   }
 
   boundSession() {
@@ -559,10 +563,7 @@ export default class AgentRuns extends View {
     const runs = this.data?.runs ?? [];
     if (this.scope === "all") return runs;
     const bound = this.boundSession();
-    if (bound.sid) {
-      const chain = this.chainOf(bound.sid);
-      return runs.filter((r) => r.session === bound.sid || chain.some((g) => g.sid === r.session && r.started_at < g.until));
-    }
+    if (bound.sid) return runs.filter(this.inView(bound.sid));
     return this.term ? runs.filter((r) => !r.session && r.terminal === this.term) : [];
   }
 
