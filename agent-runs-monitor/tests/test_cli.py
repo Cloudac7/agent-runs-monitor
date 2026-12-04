@@ -886,9 +886,15 @@ class MultiHostTests(RunCase):
         con.execute("INSERT INTO conversation_parents VALUES ('agy-grandchild', 'agy-child')")
         con.commit()
         con.close()
+        # A wrapper run started inside the subagent names the subagent's conversation.
+        self.external("codex-20261202-180000-321", parent_host="agy", parent_session="agy-child", hc_terminal="t6")
         listing = self.data("ls", "--terminal", "t6")
         self.assertEqual([(s["session_id"], s["alive"], s["active"]) for s in listing["sessions"]],
                          [("agy-root", True, True)])
+        self.assertEqual([(r["id"], r["session"]) for r in listing["runs"]],
+                         [("codex-20261202-180000-321", "agy-root")])
+        self.assertEqual([r["id"] for r in self.data("ls", "--session", "agy-root")["runs"]],
+                         ["codex-20261202-180000-321"])
 
         # A middle conversation known only from conversation_parents still links its subagent
         # to the root, once its own registration is dropped.
@@ -914,7 +920,9 @@ class MultiHostTests(RunCase):
         result = self.cli("ls", "--json")
         self.assertEqual(result.returncode, 0, result.stderr)
         listing = json.loads(result.stdout)
-        self.assertEqual(len(listing["sessions"]), 1)
+        # (agy-grandchild is the process's newest; the wrapper run keeps the session it recorded)
+        self.assertEqual(sorted((s["session_id"], s["active"]) for s in listing["sessions"]),
+                         [("agy-child", False), ("agy-grandchild", True)])
         self.assertTrue(any("Gemini" in w for w in listing["warnings"]), listing["warnings"])
 
     def test_external_claude_run_and_multi_host_session_following(self):

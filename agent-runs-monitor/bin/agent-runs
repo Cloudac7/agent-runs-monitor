@@ -2024,40 +2024,39 @@ def codex_subagents(codex_home, sessions, ext_parents, snapshot, clock, threshol
 
 def agy_parent_map(con):
     """conversation -> its parent, from agy's database: the summary's parent_conversation_id,
-    else conversation_parents, which also has conversations without a summary row."""
-    rows = con.execute("""
-        SELECT s.conversation_id, COALESCE(NULLIF(s.parent_conversation_id, ''), p.parent_id, '')
-        FROM conversation_summaries s
-        LEFT JOIN conversation_parents p ON p.conversation_id = s.conversation_id
-        WHERE s.parent_conversation_id != '' OR p.parent_id IS NOT NULL
-    """).fetchall()
-    rows += con.execute("""
-        SELECT p.conversation_id, p.parent_id FROM conversation_parents p
-        WHERE p.conversation_id NOT IN (SELECT conversation_id FROM conversation_summaries)
-    """).fetchall()
+    else conversation_parents, which also has conversations without a summary row. Both
+    reads see one snapshot, so a summary agy adds meanwhile cannot drop a link from both."""
+    con.execute("BEGIN")
+    try:
+        rows = con.execute("""
+            SELECT s.conversation_id, COALESCE(NULLIF(s.parent_conversation_id, ''), p.parent_id, '')
+            FROM conversation_summaries s
+            LEFT JOIN conversation_parents p ON p.conversation_id = s.conversation_id
+            WHERE s.parent_conversation_id != '' OR p.parent_id IS NOT NULL
+        """).fetchall()
+        rows += con.execute("""
+            SELECT p.conversation_id, p.parent_id FROM conversation_parents p
+            WHERE p.conversation_id NOT IN (SELECT conversation_id FROM conversation_summaries)
+        """).fetchall()
+    finally:
+        con.rollback()
     return {cid: parent for cid, parent in rows if parent}
 
 
-def agy_child_conversations(agy_home, ids):
-    """Those of ids that agy records as a subagent's conversation (one with a parent). agy
-    runs the SessionStart hook for a subagent's conversation too, in the same process and
-    terminal: it is a run of its root session, not a session of its own. Unreadable: none,
-    and the Gemini subagent listing reports why."""
-    ids = set(ids)
-    if not ids:
-        return set()
+def agy_parent_links(agy_home):
+    """agy_parent_map of agy's database; empty when there is none or it cannot be read
+    (the Gemini subagent listing reports why)."""
     db = agy_home / "conversation_summaries.db"
     try:
         if not present(db):
-            return set()
+            return {}
         con = open_sqlite_ro(db)
         try:
-            parents = agy_parent_map(con)
+            return agy_parent_map(con)
         finally:
             con.close()
     except (OSError, sqlite3.Error):
-        return set()
-    return ids & parents.keys()
+        return {}
 
 
 def agy_subagents(agy_home, sessions, ext_parents, snapshot, clock, thresholds,
@@ -2225,8 +2224,23 @@ def inventory(clock, thresholds, cutoff=None, terminal=None, sid=None, wanted=No
         record = read_json(path)
         sessions[record["session_id"]] = record
     agy_home = Path(os.environ.get("ANTIGRAVITY_APP_DATA_DIR") or Path.home() / ".gemini/antigravity-cli")
-    for child in agy_child_conversations(agy_home, [k for k, s in sessions.items() if s.get("host") == "agy"]):
+    agy_parents = agy_parent_links(agy_home)
+    # agy runs SessionStart for a subagent's conversation too, in the same process and terminal:
+    # it is a run of its root session (the Gemini subagent listing shows it), not a session.
+    for child in [k for k, s in sessions.items() if s.get("host") == "agy" and k in agy_parents]:
         del sessions[child]
+
+    def agy_owner(record):
+        """A run started inside an agy subagent names that subagent's conversation; like the
+        subagent, it belongs to the nearest registered ancestor, else the root. In memory only."""
+        cid = record.get("parent_session")
+        if record.get("parent_host") != "agy" or cid not in agy_parents:
+            return record
+        seen = set()
+        while cid in agy_parents and cid not in sessions and cid not in seen:
+            seen.add(cid)
+            cid = agy_parents[cid]
+        return dict(record, parent_session=cid)
     config = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")
     running = claude_code_processes(config)
     sessions.update(claude_code_sessions(config, sessions, running))
@@ -2236,7 +2250,7 @@ def inventory(clock, thresholds, cutoff=None, terminal=None, sid=None, wanted=No
     current = {(r["pid"], r["lstart"]): r["sessionId"] for r in running}
     external, all_external, newest = [], [], {}
     for path in (root / "runs").glob("*.json"):
-        record = read_json(path)
+        record = agy_owner(read_json(path))
         all_external.append(record)
         key = os.path.realpath(record["run_dir"])
         if key not in newest or (record["started_at"], record["run_id"]) > newest[key]:
@@ -2266,7 +2280,7 @@ def inventory(clock, thresholds, cutoff=None, terminal=None, sid=None, wanted=No
     for i, record in enumerate(external):
         if (record["state"] == "running"
                 and not alive(snapshot, record["wrapper_pid"], record["wrapper_lstart"])):
-            external[i] = read_json(root / "runs" / (record["run_id"] + ".json"))
+            external[i] = agy_owner(read_json(root / "runs" / (record["run_id"] + ".json")))
     runs = []
     ext_parents = {}
     for record in external:
