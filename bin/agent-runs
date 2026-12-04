@@ -2030,7 +2030,8 @@ def agy_parent_map(con):
         FROM conversation_summaries s
         LEFT JOIN conversation_parents p ON p.conversation_id = s.conversation_id
         WHERE s.parent_conversation_id != '' OR p.parent_id IS NOT NULL
-        UNION ALL
+    """).fetchall()
+    rows += con.execute("""
         SELECT p.conversation_id, p.parent_id FROM conversation_parents p
         WHERE p.conversation_id NOT IN (SELECT conversation_id FROM conversation_summaries)
     """).fetchall()
