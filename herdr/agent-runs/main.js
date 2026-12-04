@@ -485,6 +485,36 @@ export default class AgentRuns extends View {
     return out;
   }
 
+  // 这个终端里更早的另一段对话（退出后重开 claude 不接续旧会话）：不在 skip 里、有可见运行、最近活动的那个会话，
+  // 连同它经 /clear、/branch 而来的更早各段的运行（即固定查看它时列出的）。没有则为 null。
+  earlierOn(term, skip) {
+    if (!term) return null;
+    const runs = (this.data?.runs ?? []).filter((r) => this.showHidden || !this.isHidden(r.id));
+    let best = null;
+    for (const s of this.data?.sessions ?? []) {
+      if (s.hc_terminal !== term || skip.has(s.session_id)) continue;
+      const own = runs.filter((r) => r.session === s.session_id);
+      if (!own.length) continue;
+      const seen = Math.max(s.updated_at ?? s.started_at ?? 0, ...own.map(endAt));
+      if (!best || seen > best.seen) best = { session: s, seen };
+    }
+    if (!best) return null;
+    const sid = best.session.session_id;
+    const chain = this.chainOf(sid);
+    const shown = runs.filter((r) => r.session === sid || chain.some((g) => g.sid === r.session && r.started_at < g.until));
+    return { sid, session: best.session, seen: best.seen, runs: shown };
+  }
+
+  earlierHint(t, e) {
+    const live = e.runs.filter((r) => LIVE.has(r.state)).length;
+    const tip = [e.session.project, `最后活动 ${hm(e.seen)}`].filter(Boolean).join(" · ")
+      + "。退出后新开的会话不接续它；固定查看后，点标题旁的 ✕ 回到跟随当前终端";
+    return v_flex().id("ar-earlier").mt(14).items_center().gap(6)
+      .child(div().text_size(12).text_color(t.muted).whitespace_normal().text_center()
+        .child(`此终端之前的会话 ${shortSid(e.sid)} 有 ${e.runs.length} 个运行${live ? `（${live} 个仍在运行）` : ""}`))
+      .child(this.button(t, "ar-earlier-go", "查看该会话", (_e, cx) => { this.pinnedSession = e.sid; cx.notify(); }, true, tip));
+  }
+
   boundSession() {
     if (this.pinnedSession) {
       return { sid: this.pinnedSession, session: this.sessionMap().get(this.pinnedSession) ?? null, pinned: true };
@@ -677,15 +707,19 @@ export default class AgentRuns extends View {
       const others = all.filter((r) => LIVE.has(r.state) && !this.isHidden(r.id)).length;
       const go = [others ? `查看全部（${others} 项运行中）` : "查看全部", (_e, cx) => this.toAll(cx)];
       const bound = this.boundSession();
+      // 跟随终端时，给这个终端里更早的另一段对话一个入口（固定查看某会话时不给）。
+      const earlier = bound.pinned ? null
+        : this.earlierOn(this.term, new Set(bound.sid ? [bound.sid, ...this.chainOf(bound.sid).map((g) => g.sid)] : []));
+      const withEarlier = (el) => el.when(Boolean(earlier), (x) => x.child(this.earlierHint(t, earlier)));
       if (bound.sid) {
         const synth = { key: bound.sid, session: bound.session, sid: bound.sid, terminal: bound.session?.hc_terminal ?? null, runs: [], pinned: false };
         const action = bound.pinned ? ["跟随当前终端", (_e, cx) => { this.pinnedSession = null; cx.notify(); }] : go;
         return v_flex().id("ar-list").flex_1().min_h(0).pb(8).overflow_y_scrollbar()
           .child(this.groupHeader(t, synth))
-          .child(this.hint(t, "当前会话暂无 Agent 运行记录", "该会话派出的子代理或外部 Agent 会实时出现在这里。", action));
+          .child(withEarlier(this.hint(t, "当前会话暂无 Agent 运行记录", "该会话派出的子代理或外部 Agent 会实时出现在这里。", action)));
       }
       return this.term
-        ? this.hint(t, "当前终端没有活跃的 Agent 会话", "在终端里启动 Claude、Gemini（agy）或 Codex 会话后，这里会自动绑定到该会话。", go)
+        ? withEarlier(this.hint(t, "当前终端没有活跃的 Agent 会话", "在终端里启动 Claude、Gemini（agy）或 Codex 会话后，这里会自动绑定到该会话。", go))
         : this.hint(t, "还没有聚焦的终端", "点一下运行 Agent 的终端，这里就会绑定并显示该会话派出的 Agent。", go);
     }
     const bucket = BUCKETS.find((b) => b.key === this.filter);
