@@ -319,6 +319,7 @@ agent-runs hook codex-session-start    # Codex SessionStart（读 stdin，stdout
 
 **Gemini（`agy`）内置子代理**（`$ANTIGRAVITY_APP_DATA_DIR`，缺省 `~/.gemini/antigravity-cli`）
 - 发现：以只读方式（`mode=ro`）读取 `conversation_summaries.db` 中 `parent_conversation_id`（或 `conversation_parents`）非空的记录，配合 `brain/<conversation_id>/.system_generated/logs/transcript.jsonl`。
+- 子代理不是会话：agy 也为子代理的对话触发 `SessionStart`（同一进程、同一终端，晚于根会话），登记里因此有它。`conversation_summaries.db` 记有父对话（`parent_conversation_id` 或 `conversation_parents.parent_id` 非空）的 `agy` 登记会话在列表开始前即剔除：不列出、不参与同进程只留当前会话的判定、下面的归属也不会停在它上面。读不了库时不剔除（子代理列表照常报告）。
 - 归属：沿父会话链向上追溯，优先匹配外部 `agy-run` 或 `_registry/sessions/` 中的 `agy` 会话；若均未命中，对 `presence/<root_id>.lock` 做非阻塞 `flock` 探测判断父 `agy` 进程是否存活。
 - 状态：`killed`→`killed`（“已停止”）；`status == "CASCADE_RUN_STATUS_IDLE"` 且非 `not_fully_idle`→`done`；运行中时若父会话已结束判 `orphaned`，否则套用 `running`/`quiet`/`stalled`。
 - transcript 解析：首行 `SYSTEM_MESSAGE` / `USER_INPUT` 提取简报与 `started_at`（截断读取时补读首行以保留标题）；`PLANNER_RESPONSE` 累加 `input_tokens`/`output_tokens`/`cache_read_tokens`，把 `tool_calls` 记为 `tool` 步骤（与后续 `GENERIC` 配对计算耗时和错误状态），其中 `send_message` 的 `Message` 与最终 `content` 作为回复文本（优先取 `send_message` 放进 `final_preview`）。

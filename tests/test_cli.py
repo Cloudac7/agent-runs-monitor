@@ -869,6 +869,27 @@ class MultiHostTests(RunCase):
         """)
         return con
 
+    def test_agy_subagent_conversation_is_not_a_session(self):
+        # agy runs SessionStart for a subagent's conversation too, in the same process and
+        # terminal and later than its root: it must not displace the root as the session
+        # that process is in, nor be listed as a session of its own.
+        for sid, at in (("agy-root", self.now - 5000), ("agy-child", self.now - 1000), ("agy-grandchild", self.now - 500)):
+            self.put("sessions", sid, dict(schema=1, host="agy", session_id=sid, cwd=str(self.work),
+                                           pid=os.getpid(), lstart=LSTART, hc_terminal="t6",
+                                           started_at=at, updated_at=at))
+        con = self.make_agy_db()
+        stamp = "2026-12-02 12:00:00+00:00"
+        con.executemany("INSERT INTO conversation_summaries (conversation_id, last_modified_time, "
+                        "parent_conversation_id, status) VALUES (?, ?, ?, ?)",
+                        [("agy-root", stamp, "", "CASCADE_RUN_STATUS_IDLE"),
+                         ("agy-child", stamp, "agy-root", "CASCADE_RUN_STATUS_IDLE")])
+        con.execute("INSERT INTO conversation_parents VALUES ('agy-grandchild', 'agy-child')")
+        con.commit()
+        con.close()
+        listing = self.data("ls", "--terminal", "t6")
+        self.assertEqual([(s["session_id"], s["alive"], s["active"]) for s in listing["sessions"]],
+                         [("agy-root", True, True)])
+
     def test_external_claude_run_and_multi_host_session_following(self):
         self.put("sessions", "agy-host", dict(
             schema=1, host="agy", session_id="agy-host", cwd=str(self.work),
