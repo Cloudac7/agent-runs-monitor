@@ -1,6 +1,6 @@
 # 设计稿 v1 审查记录（Gemini 4 Neon，2026-12-02）
 
-原文：`~/.cache/agent-runs/agent-monitor-ui-20261202/gemini-design-review/final.md`。实现以 `herdr/agent-runs/main.js` 为准，prototype.html 保持 v1 原样，不再同步修改。
+原文：`~/.cache/agent-runs/agent-monitor-ui-20261202/gemini-design-review/final.md`。实现以 `mods/agent-runs/main.js` 为准，prototype.html 保持 v1 原样，不再同步修改。
 
 | # | 意见 | 取舍 | 实现或理由 |
 |---|---|---|---|

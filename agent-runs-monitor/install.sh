@@ -174,7 +174,7 @@ install() {
     [ -L "$MODS/agent-runs" ] && rm "$MODS/agent-runs"
     mkdir -p "$MODS/agent-runs"
     for f in mod.json main.js icon.svg; do
-      cp "$REPO/herdr/agent-runs/$f" "$MODS/agent-runs/$f.agent-runs-tmp.$$"
+      cp "$REPO/mods/agent-runs/$f" "$MODS/agent-runs/$f.agent-runs-tmp.$$"
       mv -f "$MODS/agent-runs/$f.agent-runs-tmp.$$" "$MODS/agent-runs/$f"
     done
     echo "  复制到 $MODS/agent-runs（新 mod 在 Herdr 下次启动时停靠到右侧；也可在命令面板搜“Agent 运行”）"
