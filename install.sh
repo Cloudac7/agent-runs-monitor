@@ -8,7 +8,7 @@ set -euo pipefail
 REPO="$(cd "$(dirname "$0")" && pwd)"
 SCRIPTS="$HOME/.claude/scripts"
 BIN="$HOME/.local/bin"
-MODS="$HOME/.config/herdr-app/mods"
+MODS="${HERDR_APP_HOME:-$HOME/.config/herdr-app}/mods"
 SETTINGS="$HOME/.claude/settings.json"
 AGY_HOOKS="$HOME/.gemini/config/hooks.json"
 CODEX_HOOKS_FILE="$HOME/.codex/hooks.json"

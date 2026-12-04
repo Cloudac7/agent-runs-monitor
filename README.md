@@ -37,7 +37,7 @@ https://github.com/Cloudac7/agent-runs-monitor
 
 It will also be listed on [herdr.dev/mods](https://herdr.dev/mods) once published.
 
-Because this panel depends on the `agent-runs` CLI, wrapper scripts, and host hooks, copying only `mods/agent-runs/` is not enough. [`RECIPE.md`](RECIPE.md) instructs Herdr's agent to review the recipe and repository files first, inform you of the external programs and files it touches, then clone the repository and run `./install.sh` (which copies the mod into Herdr as well).
+Because this panel depends on the `agent-runs` CLI, wrapper scripts, and host hooks, copying only `mods/agent-runs/` is not enough. [`RECIPE.md`](RECIPE.md) instructs Herdr's agent to review the recipe and repository files first, check whether an `agent-runs` mod already exists in your Herdr home, inform you of the external programs and files it touches, and then clone the repository and run `./install.sh` (which copies the mod into Herdr as well).
 
 ### Option B: Manual Installation
 
@@ -54,7 +54,7 @@ Make sure `~/.local/bin` is in your `PATH`. `./install.sh` is idempotent—you c
 1. **Creates state directories**: `~/.local/bin`, `~/.claude/scripts/.agent-runs-backup`, `~/.cache/agent-runs/_registry/runs`, and `~/.cache/agent-runs/_registry/sessions`. (Note: creating the backup directory also creates `~/.claude/scripts/`, even if Claude Code is not installed yet.)
 2. **Symlinks the four wrapper scripts**: Symlinks `codex-run`, `agy-run`, `claude-run`, and `agent-run` into `~/.local/bin/` and `~/.claude/scripts/`. Any pre-existing files or symlinks are backed up under `~/.claude/scripts/.agent-runs-backup` first, and replacement uses atomic symlink rename so running wrapper processes are unaffected.
 3. **Symlinks the CLI**: Symlinks `bin/agent-runs` to `~/.local/bin/agent-runs`. (Also removes legacy `agent-runs-mcp` symlinks and registrations if upgrading from an older version.)
-4. **Copies the Herdr mod**: If `~/.config/herdr-app/mods` exists, copies `mod.json`, `main.js`, and `icon.svg` into `~/.config/herdr-app/mods/agent-runs/` (Herdr does not load symlinked mod directories). A newly installed mod docks on the right on next Herdr startup, or can be opened from the command palette by searching `Agent 运行`. If Herdr is not installed, this step is skipped.
+4. **Copies the Herdr mod**: If `${HERDR_APP_HOME:-~/.config/herdr-app}/mods` exists, copies `mod.json`, `main.js`, and `icon.svg` into `${HERDR_APP_HOME:-~/.config/herdr-app}/mods/agent-runs/` (Herdr does not load symlinked mod directories; note that existing files of those names in that folder are overwritten without backup). A newly installed mod docks on the right on next Herdr startup, or can be opened from the command palette by searching `Agent 运行`. If Herdr is not installed, this step is skipped.
 5. **Registers hooks** (backing up existing config files before editing):
    - **Claude Code** (`~/.claude/settings.json`): adds `SessionStart`, `SubagentStart`, and `SubagentStop` hooks (creates the file if absent). Applies to newly started sessions; already-running Claude sessions are still discovered via `~/.claude/sessions`.
    - **Gemini / `agy`** (`~/.gemini/config/hooks.json`): if `~/.gemini` exists, adds an `"agent-runs-monitor"` entry with `SessionStart` and `PostToolUse` (`invoke_subagent|swarm`) hooks.
@@ -66,7 +66,7 @@ Make sure `~/.local/bin` is in your `PATH`. `./install.sh` is idempotent—you c
 ./install.sh --uninstall
 ```
 
-This removes the `~/.local/bin/agent-runs` symlink, restores any backed-up wrapper scripts or symlinks (or removes the symlinks if nothing existed before), removes the copied mod files (and Herdr-generated `gpui-kit.d.ts` / `jsconfig.json`) from `~/.config/herdr-app/mods/agent-runs/` (deleting the directory if empty), and strips only the hooks added by this project from `~/.claude/settings.json`, `~/.gemini/config/hooks.json`, and `~/.codex/hooks.json` (deleting a hook file if `./install.sh` created it and it is now empty).
+This removes the `~/.local/bin/agent-runs` symlink, restores any backed-up wrapper scripts or symlinks (or removes the symlinks if nothing existed before), removes the copied mod files (and Herdr-generated `gpui-kit.d.ts` / `jsconfig.json`) from `${HERDR_APP_HOME:-~/.config/herdr-app}/mods/agent-runs/` (deleting the directory if empty), and strips only the hooks added by this project from `~/.claude/settings.json`, `~/.gemini/config/hooks.json`, and `~/.codex/hooks.json` (deleting a hook file if `./install.sh` created it and it is now empty).
 
 The registry and run artifacts under `~/.cache/agent-runs/` are left intact; remove that directory manually if you want a complete cleanup.
 
