@@ -465,6 +465,7 @@ export default class AgentRuns extends View {
 
   // Herdr 显示这个终端的前台是 shell、也没有 Agent 报告状态：里面没有在跑的 Agent。登记仍说会话存活时
   // （如 Codex 会话由共享的 app-server 承载，TUI 退出后那个进程还在）也不再当它活跃。找不到窗格时不作判断。
+  // 用 shell 脚本包装启动的主控前台也是 shell，但 Claude Code、Codex、agy 运行时都向 Herdr 报告状态，不会落入此判断。
   idleShell(term) {
     const p = term ? (panes() ?? []).find((x) => x.terminal === term) : null;
     return Boolean(p?.program?.shell && !p.status && !p.app);
@@ -543,6 +544,9 @@ export default class AgentRuns extends View {
   jumpState(sid, session, terminal, runs = []) {
     if (!terminal) return { ok: false, tip: "没有关联的终端" };
     if (!this.liveTerminals().has(terminal)) return { ok: false, tip: "终端已关闭，无法跳转" };
+    // 会话的主控已退出、终端回到 shell：没有可去的 Agent。不属于会话的运行（在 shell 里直接跑的包装脚本，
+    // 前台就是 shell）不受此限。
+    if (sid && this.idleShell(terminal)) return { ok: false, tip: "该终端里已没有运行中的 Agent，无法跳转" };
     if (this.mode === "pin") return { ok: true, tip: `跳转到终端 ${terminal}` };
     if (this.activeHere(session) && session.hc_terminal === terminal) return { ok: true, tip: `跳转到活跃会话所在终端 (${terminal})` };
     // 同一条会话链：这个会话已 /clear 或 /branch 成该终端现在的会话（它自己的登记可能已不在）。
@@ -551,7 +555,6 @@ export default class AgentRuns extends View {
       return { ok: true, tip: `跳转到终端 ${terminal}（已接续为会话 ${shortSid(now.session_id)}）` };
     }
     if (session) {
-      if (session.alive && this.idleShell(session.hc_terminal)) return { ok: false, tip: "该终端里已没有运行中的 Agent，无法跳转" };
       if (session.alive) return { ok: false, tip: "该终端已切换到其他会话，无法跳转" };
       return { ok: false, tip: "该会话已结束，无法跳转" };
     }
