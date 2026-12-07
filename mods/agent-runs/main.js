@@ -509,8 +509,11 @@ export default class AgentRuns extends View {
     return out;
   }
 
-  sessionResumeCmd(sid, session = null) {
-    return session?.terminal_resume_cmd ?? (sid ? this.sessionMap().get(sid)?.terminal_resume_cmd ?? this.sessionResume.get(sid) ?? null : null);
+  // 在终端里续接会话 sid 的命令（known：调用方已有的）。会话正在运行时不给：去它的终端就是，另开一份会和它冲突。
+  sessionResumeCmd(sid, session = null, known = null) {
+    const s = session ?? (sid ? this.sessionMap().get(sid) : null);
+    if (this.activeHere(s)) return null;
+    return known ?? s?.terminal_resume_cmd ?? (sid ? this.sessionResume.get(sid) : null) ?? null;
   }
 
   // 固定查看或跟随会话 sid 时列出哪些运行：它自己的，以及更早各段里在接续之前启动的。
@@ -857,14 +860,11 @@ export default class AgentRuns extends View {
     return v_flex().id("ar-list").flex_1().min_h(0).pb(8).overflow_y_scrollbar().children(rows);
   }
 
-  sessionResumeLink(t, id, cmd, active = false) {
-    const tip = active
-      ? `复制续接命令（该会话当前活跃，建议直接「跳转终端」或先退出原终端）：\n${cmd}`
-      : `复制命令以在终端继续该会话：\n${cmd}`;
+  sessionResumeLink(t, id, cmd) {
     return div().id(id).flex_none().cursor_pointer()
       .text_color(this.copied === id ? t.done : t.dim)
       .hover((s) => s.text_color(t.accent))
-      .tooltip(tip)
+      .tooltip(`复制命令以在终端继续该会话：\n${cmd}`)
       .on_click((_e, cx) => { cx.stop_propagation(); this.copy(cx, id, cmd); })
       .child(this.copied === id ? "已复制 ✓" : "复制续接命令");
   }
@@ -876,11 +876,11 @@ export default class AgentRuns extends View {
       ? `${at} 从会话 ${shortSid(seg.sid)} /branch 出会话 ${shortSid(seg.next)}；只列分支前启动的运行，之后的在「全部」里`
       : `会话 ${shortSid(seg.sid)} 在 ${at} ${viaCmd(seg.via)} 后接续为会话 ${shortSid(seg.next)}；只列此前启动的运行`;
     const failed = folded.filter((r) => r.state === "failed" || r.state === "orphaned").length;
-    const resumeCmd = seg.terminal_resume_cmd ?? this.sessionResumeCmd(seg.sid);
+    const resumeCmd = this.sessionResumeCmd(seg.sid, null, seg.terminal_resume_cmd);
     return h_flex().id(`ar-seg-${seg.sid}`).px(12).pt(8).pb(3).gap(6).items_center().text_size(11.5).text_color(t.dim)
       .child(div().id(`ar-seg-l-${seg.sid}`).flex_1().min_w(0).truncate().text_color(t.muted).tooltip(tip)
         .child(`${viaCmd(seg.via)} 前 · ${at} · ${shortSid(seg.sid)}`))
-      .when(Boolean(resumeCmd), (el) => el.child(this.sessionResumeLink(t, `ar-seg-resume-${seg.sid}`, resumeCmd, false)))
+      .when(Boolean(resumeCmd), (el) => el.child(this.sessionResumeLink(t, `ar-seg-resume-${seg.sid}`, resumeCmd)))
       .when(toggle && folded.length > 0, (el) => el.child(div().id(`ar-seg-t-${seg.sid}`).flex_none().px(4).rounded(4).cursor_pointer()
         .hover((s) => s.bg(t.hover).text_color(t.foreground))
         .on_click((_e, cx) => {
@@ -921,7 +921,7 @@ export default class AgentRuns extends View {
           }))
         .child(div().flex_none().max_w(180).truncate().text_color(t.muted).child(name))
         .when(Boolean(bits), (el) => el.child(div().min_w(0).truncate().child(`· ${bits}`))))
-      .when(Boolean(resumeCmd), (el) => el.child(this.sessionResumeLink(t, `ar-sresume-${g.key}`, resumeCmd, this.activeHere(g.session))))
+      .when(Boolean(resumeCmd), (el) => el.child(this.sessionResumeLink(t, `ar-sresume-${g.key}`, resumeCmd)))
       .when(Boolean(term), (el) => el.child(jump.ok
         ? div().id(`ar-jump-${g.key}`).flex_none().cursor_pointer().hover((s) => s.text_color(t.accent))
             .tooltip(jump.tip).on_click(() => this.jumpTo(term)).child("跳转终端 ↗")
