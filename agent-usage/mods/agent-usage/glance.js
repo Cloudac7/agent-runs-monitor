@@ -408,9 +408,9 @@ export default class Glance {
 
   // The agent's icon; with a dot at its corner when the window not shown runs dry before its reset
   // (the bars stay lined up).
-  badgeIcon(t, x) {
-    if (!x.warn) return agentIcon(x.agent, 12);
-    return div().relative().size(12).flex_none().child(agentIcon(x.agent, 12))
+  badgeIcon(t, x, size = 12) {
+    if (!x.warn) return agentIcon(x.agent, size);
+    return div().relative().size(size).flex_none().child(agentIcon(x.agent, size))
       .child(div().absolute().top(-2).right(-3).size(6).rounded(3).bg(levelColor(x.warn.level, t)).border(1).border_color(t.chrome ?? t.background));
   }
 
@@ -516,10 +516,10 @@ export default class Glance {
       // A "both" row shows its more urgent window; its tooltip has both.
       const x = r.parts ? r.parts.find((p) => p.key === r.worst) ?? r.parts[0] : r;
       const tip = r.parts ? r.parts.map((p) => this.tip(p)).join("\n") : this.tip(x);
-      // A hidden window that runs dry: said in the tooltip, and the percentage takes its color.
+      // A hidden window that runs dry: the dot at the icon, as in the wide rows, and the tooltip.
       el.child(v_flex().id(`usage-rail-${r.key}`).items_center().tooltip(tip)
         .child(h_flex().gap(2).items_center().h(dense ? 12 : 14)
-          .child(agentIcon(x.agent, dense ? 9 : 10))
+          .child(this.badgeIcon(t, x, dense ? 9 : 10))
           .child(div().font_family(MONO()).text_size(dense ? 10 : 10.5).font_semibold().text_color(x.old || x.missing ? t.dim : levelColor(x.level, t)).child(this.pctText(x))))
         .child(div().w(28).child(this.track(t, x, 2, 0))));
     }

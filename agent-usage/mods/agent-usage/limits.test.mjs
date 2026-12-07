@@ -223,6 +223,10 @@ test('the widget shows each agent\'s chosen window', () => {
   const over = L.widgetRows(dryWeek, { week: week(70) }, now, {}, { claude: '5h', codex: 'week', gemini: 'off' });
   assert.equal(over[1].level, 'over');
   assert.deepEqual([L.widgetForecast(over, null).key, L.widgetForecast(over, null).level], ['claude:week', 'out']);
+  // A current hidden warning outranks a shown reading that is out of date.
+  const stale = L.widgetRows({ ...week(100, now - 7 * H) }, { week: week(100), short: { pct: 10, resets: now + 2 * H, windowMinutes: 300, at: now } }, now, {}, { claude: 'week', codex: '5h', gemini: 'off' });
+  assert.ok(stale[0].old);
+  assert.equal(L.widgetForecast(stale, null).key, 'codex:week');
   // Every shown window fine: one summary; missing windows don't count.
   const calm = L.widgetRows({ ...week(5), fiveHour: five(2) }, codex, now, {}, { claude: 'both', codex: '5h' });
   assert.equal(L.widgetForecast(calm, null).words, '都够用');

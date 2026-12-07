@@ -688,6 +688,18 @@ test('Gemini and AGY 3P keep each hour\'s last week reading, its peak before it,
   }
 });
 
+test('an AGY poll that keeps its reading after a later one reports the later reading', (t) => {
+  const { home, saved } = quotaFiles(t);
+  const end = NOW + 2 * 1440 * MIN;
+  const poll = (min, pct) => pollAgy(home, NOW + min * MIN, [{ buckets: [agyBucket('gemini-weekly', 'weekly', pct, end)] }]);
+  poll(0, 5);
+  poll(10, 7.1);
+  const late = poll(5, 9.6); // started before the 7.1 poll, kept after it
+  assert.equal(late.gemini.week.pct, 7.1);
+  assert.deepEqual(late.gemini.week.trail.at(-1), [NOW + 10 * MIN, 7.1]);
+  assert.deepEqual(saved().geminiSamples[end].map(([, v]) => v), [5, 9.6, 7.1]);
+});
+
 test('a week that ran dry and fell within the hour keeps its peak in the earlier weeks', (t) => {
   const { home } = quotaFiles(t);
   const end1 = NOW + 30 * MIN, end2 = end1 + 7 * 1440 * MIN;

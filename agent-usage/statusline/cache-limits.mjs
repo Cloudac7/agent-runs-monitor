@@ -131,8 +131,11 @@ function mergeWindow(prev, pct, resets, { now, sessionId, jitter, sampleStart })
     const prevPeak = Math.max(Number.isFinite(prev.peak) ? prev.peak : pct, samples.at(-1)?.[1] ?? pct);
     const prevSess = sessionId && seen[sessionId];
     const prevReset = Number.isFinite(prev.resetAt) ? prev.resetAt : null;
-    const stale = Boolean(prevSess && prevSess[0] === pct && prevReset !== null && prevSess[1] < prevReset);
-    if (prevSess && pct < prevSess[0] && Math.round((prevPeak - pct) * 10) >= RESET_DROP * 10) {
+    // What the session said before the last reset: repeated, it is old news; fallen from, the
+    // fall is that reset's, not another one.
+    const before = Boolean(prevSess && prevReset !== null && prevSess[1] < prevReset);
+    const stale = before && prevSess[0] === pct;
+    if (prevSess && !before && pct < prevSess[0] && Math.round((prevPeak - pct) * 10) >= RESET_DROP * 10) {
       samples.length = 0;
       resetAt = now;
     } else {

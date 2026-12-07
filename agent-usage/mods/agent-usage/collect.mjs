@@ -1488,15 +1488,17 @@ function agyWeek(l, weeksKey, samplesKey, shortKey, lim, now) {
     const previous = pairs(weeks[key]);
     const pct = lim.week.pct;
     const restarts = [];
-    let samples = pairs(sampleMap[key]).filter(([ts]) => ts >= now - CODEX_SAMPLE_MS && ts <= now);
-    const last = previous.at(-1);
+    // A poll that takes the lock after a later one (a full collection is slow) goes in its place
+    // in time; the later reading stays the current one (below).
+    let samples = pairs(sampleMap[key]).filter(([ts]) => ts >= now - CODEX_SAMPLE_MS);
+    const last = previous.filter(([ts]) => ts <= now).at(-1);
     if (last && pct <= last[1] - CHECK_POINTS) {
       restarts.push([now, last[1]]);
-      samples = [];
+      samples = samples.filter(([ts]) => ts > now);
     }
-    const slast = samples.at(-1);
-    if (slast && Math.floor(slast[0] / 60000) === Math.floor(now / 60000)) samples.pop();
+    samples = samples.filter(([ts]) => ts > now || Math.floor(ts / 60000) !== Math.floor(now / 60000));
     samples.push([now, pct]);
+    samples.sort((a, b) => a[0] - b[0]);
     // Each hour's last reading, so the curve ends at the reading; and its highest when that came
     // before, so a week that ran dry and then fell keeps its peak (earlierWeeks).
     const hourly = new Map();
@@ -1509,6 +1511,7 @@ function agyWeek(l, weeksKey, samplesKey, shortKey, lim, now) {
     if (JSON.stringify(trail) !== JSON.stringify(weeks[key])) { weeks[key] = trail; changed = true; }
     if (JSON.stringify(samples) !== JSON.stringify(sampleMap[key])) { sampleMap[key] = samples; changed = true; }
     Object.assign(lim.week, { trail, samples, restarts });
+    if (trail.at(-1)[0] > now) lim.week.pct = trail.at(-1)[1];
   }
   if (lim?.fiveHour && fiveHourTrack(l, shortKey, lim.fiveHour, lim.at ?? now, now)) changed = true;
   const keys = Object.keys(weeks).sort((a, b) => Number(a) - Number(b));

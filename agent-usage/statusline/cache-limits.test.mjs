@@ -99,12 +99,20 @@ test("after an early reset, a session repeating its old reading doesn't raise th
     c = read(file);
     assert.deepEqual([c.fiveHour, c.week.peak], [5, 2]);
   }
+  // c's first reading after the reset falls from what it said before: not a second reset.
+  updateCache(file, report("a", reading(12), reading(5, end)), NOW + 4 * MIN + 30_000);
+  updateCache(file, report("c", reading(6), reading(3, end)), NOW + 4 * MIN + 40_000);
+  c = read(file);
+  assert.deepEqual([c.fiveHour, c.week.peak, c.five.resetAt], [12, 5, NOW + 2 * MIN]);
   // A new session, or c with a new reading, counts.
   updateCache(file, report("d", reading(7), reading(3, end)), NOW + 5 * MIN);
   updateCache(file, report("c", reading(8), reading(4, end)), NOW + 6 * MIN);
   c = read(file);
-  assert.deepEqual([c.fiveHour, c.week.peak], [8, 4]);
-  assert.deepEqual(c.fiveHourSamples.map(([, v]) => v), [5, 5, 5, 7, 8]); // the peak, once a minute
+  assert.deepEqual([c.fiveHour, c.week.peak], [12, 5]);
+  updateCache(file, report("c", reading(13), reading(6, end)), NOW + 7 * MIN);
+  c = read(file);
+  assert.deepEqual([c.fiveHour, c.week.peak], [13, 6]);
+  assert.deepEqual(c.fiveHourSamples.map(([, v]) => v), [5, 5, 12, 12, 12, 13]); // the peak, once a minute
 });
 
 test("stale weeks leave the raw reading, reset time and weekly history intact", (t) => {

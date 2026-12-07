@@ -355,7 +355,8 @@ export function widgetForecast(rows, hovered) {
     return { agent: null, level: "ok", words: shown.length === 2 ? "都够用" : "全部够用" };
   }
   // Dry, then runs dry before its reset, then tight: a hidden window only when worse than the shown.
-  const rank = (x) => ({ out: 3, over: 2, tight: 1, ok: 0 })[x?.level] ?? -1;
+  // A reading that is out of date ranks below any current one.
+  const rank = (x) => (x?.old ? -1 : ({ out: 3, over: 2, tight: 1, ok: 0 })[x?.level] ?? -1);
   const top = shown.find((x) => x.primary);
   const warn = warns.reduce((a, w) => (rank(w) > rank(a) ? w : a), null);
   if (warn && (!top || rank(warn) > rank(top))) return warn;

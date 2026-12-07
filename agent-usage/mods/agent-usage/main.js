@@ -287,7 +287,9 @@ export default class Usage extends View {
       for (;;) {
         const c = await nextCommand();
         if (c === "refresh") await this.collect(cx);
-        // Not bound: a range, the names or a limit chosen from a shell, for a look at them.
+        // Not bound: a range, the names, Display settings, the widget's menu or a limit chosen from
+        // a shell (`herdr-app do agent-usage.<command>`), for a look at them; the dialog listens,
+        // so it must be open.
         else if (RANGES.some((r) => r.id === c)) this.range = c;
         else if (c === "names") this.flipNames();
         else if (c === "display") this.showPrefs = !this.showPrefs;
