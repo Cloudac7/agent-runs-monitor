@@ -414,7 +414,8 @@ class AgentRunTests(RunCase):
                             "probe": {"command": ["opencode"], "session_db_command": []},
                             "term_empty": {"command": ["opencode"], "terminal_resume": []},
                             "term_blank": {"command": ["opencode"], "terminal_resume": [""]},
-                            "term_str": {"command": ["opencode"], "terminal_resume": "opencode -s {}"}})
+                            "term_str": {"command": ["opencode"], "terminal_resume": "opencode -s {}"},
+                            "term_noid": {"command": ["opencode"], "terminal_resume": ["opencode", "-c"]}})
         for argv, code, message in (
                 (["nosuch", "t"], 2, "没有名为 nosuch 的 runner"),
                 (["opencode", "-e", "high", "t"], 2, "-e 须与 -m 一起给"),
@@ -426,6 +427,7 @@ class AgentRunTests(RunCase):
                 (["term_empty", "t"], 2, "terminal_resume 须是非空字符串数组"),
                 (["term_blank", "t"], 2, "terminal_resume 须是非空字符串数组"),
                 (["term_str", "t"], 2, "terminal_resume 须是非空字符串数组"),
+                (["term_noid", "t"], 2, "terminal_resume 须在某一项里用 {} 代表会话 id"),
                 (["opencode", "--mode", "yolo", "t"], 2, "--mode 只接受 auto|default|plan"),
                 (["bad", "t"], 2, "缺少 command"),
                 (["codex", "t"], 2, "请用专用包装脚本 codex-run"),

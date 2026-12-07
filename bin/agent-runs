@@ -1435,8 +1435,10 @@ def terminal_resume_command(kind, session, workdir=None, template=None):
     if not isinstance(session, str) or not session:
         return None
     if template is not None:
+        # A template that never names the session would give every run the same command.
         if not (isinstance(template, list) and template
-                and all(isinstance(part, str) for part in template) and template[0]):
+                and all(isinstance(part, str) for part in template) and template[0]
+                and any("{}" in part for part in template)):
             return None
         cmd = " ".join(shlex.quote(part.replace("{}", session)) for part in template)
     elif kind == "claude":
