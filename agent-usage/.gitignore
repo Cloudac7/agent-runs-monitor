@@ -1,2 +1,3 @@
-agent-usage/gpui-kit.d.ts
+mods/*/gpui-kit.d.ts
+mods/*/jsconfig.json
 .DS_Store
