@@ -58,6 +58,9 @@ export const agentIcon = (agent, size) => (
 );
 const NAMES = { claude: "Claude", codex: "Codex", gemini: "Gemini", agy3p: "AGY 3P" };
 const MENU_W = 326, MENU_H = 244;
+// The space between the widget's bars, by how many rows it has: as much as the layout's 92 px
+// block leaves (13 px a row, the forecast line 18 px and 2 px more above it). Four rows fit at 4.
+const BAR_GAP = { 2: 8, 3: 7, 4: 4 };
 
 function find(node, id) {
   if (node?.id === id) return node;
@@ -485,16 +488,16 @@ export default class Glance {
       el.child(this.track(t, x, 4, 8));
     } else if (rows.length === 1) {
       // One agent with both windows: a full row each, with its even-pace tick.
-      el.gap(5);
+      el.gap(BAR_GAP[2]);
       for (const x of rows[0].parts) el.child(this.singleRow(t, x, width, mono));
     } else {
-      el.gap(rows.length >= 3 ? 3 : 5);
+      el.gap(BAR_GAP[rows.length] ?? BAR_GAP[4]);
       for (const r of rows) el.child(r.parts ? this.dualRow(t, r, width, mono) : this.singleRow(t, r, width, mono));
     }
 
     const x = widgetForecast(rows, this.hoverKey);
     const color = x.old || x.missing ? t.dim : x.level === "ok" ? t.muted : levelColor(x.level, t);
-    const footer = h_flex().id("usage-forecast").gap(6).items_center().text_size(11.5)
+    const footer = h_flex().id("usage-forecast").gap(6).items_center().text_size(11.5).when(rows.length > 1 || Boolean(rows[0].parts), (d) => d.mt(2))
       .tooltip(x.agent ? this.tip(x) : rows.flatMap((r) => r.parts ?? [r]).map((r) => this.tip(r)).join("\n"))
       .when(Boolean(x.agent), (d) => d.child(agentIcon(x.agent, 12)))
       .when(Boolean(x.tag), (d) => d.child(div().flex_none().ml(-3).text_color(t.dim).child(x.tag)))
