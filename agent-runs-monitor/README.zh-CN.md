@@ -29,10 +29,10 @@
 
 ### 方式一：通过 Herdr 安装
 
-在 Herdr 中让它的 agent 添加本 mod，并给出 GitHub 仓库地址：
+在 Herdr 中让它的 agent 添加本 mod，并给出本目录在 GitHub 上的地址（本面板是 `herdr-agents` 仓库里的 `agent-runs-monitor/` 目录）：
 
 ```text
-https://github.com/Cloudac7/agent-runs-monitor
+https://github.com/Cloudac7/herdr-agents/tree/main/agent-runs-monitor
 ```
 
 上架后也会在 [herdr.dev/mods](https://herdr.dev/mods) 列出。
@@ -42,8 +42,8 @@ https://github.com/Cloudac7/agent-runs-monitor
 ### 方式二：手动安装
 
 ```bash
-git clone https://github.com/Cloudac7/agent-runs-monitor.git
-cd agent-runs-monitor
+git clone https://github.com/Cloudac7/herdr-agents.git
+cd herdr-agents/agent-runs-monitor
 ./install.sh
 ```
 

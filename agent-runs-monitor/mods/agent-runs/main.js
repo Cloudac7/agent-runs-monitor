@@ -735,7 +735,7 @@ export default class AgentRuns extends View {
   }
 
   body(t) {
-    if (this.error === "missing") return this.hint(t, "找不到 agent-runs 命令", "在 agent-runs-monitor 仓库里运行 ./install.sh，它会把命令装到 ~/.local/bin。");
+    if (this.error === "missing") return this.hint(t, "找不到 agent-runs 命令", "在 herdr-agents 仓库的 agent-runs-monitor 目录里运行 ./install.sh，它会把命令装到 ~/.local/bin。");
     if (this.error && !this.data) return this.hint(t, "读取失败", this.error.slice(0, 300), ["重试", (_e, cx) => this.refreshNow(cx)]);
     if (!this.data) return this.hint(t, "读取中…");
     const all = this.data.runs;

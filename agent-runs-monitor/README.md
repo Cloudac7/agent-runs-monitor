@@ -29,10 +29,10 @@ A real-time monitoring panel for [Herdr](https://herdr.dev), paired with a light
 
 ### Option A: Install via Herdr
 
-Ask Herdr's agent to add this mod using the GitHub repository URL:
+Ask Herdr's agent to add this mod, giving it this folder's GitHub URL (the panel is the `agent-runs-monitor/` folder of the `herdr-agents` repository):
 
 ```text
-https://github.com/Cloudac7/agent-runs-monitor
+https://github.com/Cloudac7/herdr-agents/tree/main/agent-runs-monitor
 ```
 
 It will also be listed on [herdr.dev/mods](https://herdr.dev/mods) once published.
@@ -42,8 +42,8 @@ Because this panel depends on the `agent-runs` CLI, wrapper scripts, and host ho
 ### Option B: Manual Installation
 
 ```bash
-git clone https://github.com/Cloudac7/agent-runs-monitor.git
-cd agent-runs-monitor
+git clone https://github.com/Cloudac7/herdr-agents.git
+cd herdr-agents/agent-runs-monitor
 ./install.sh
 ```
 
