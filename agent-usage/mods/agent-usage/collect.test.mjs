@@ -7,6 +7,7 @@ import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { prepare, weekView } from './reduce.js';
+import { updateCache } from '../statusline/cache-limits.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const SCRIPT = path.join(HERE, 'collect.mjs');
@@ -121,6 +122,9 @@ if (cmd === 'exec') {
   die('exec: unknown ' + rest[0], 127);
 }
 die('unknown command ' + cmd, 125);
+`, { mode: 0o755 });
+fs.writeFileSync(path.join(FAKE_BIN, 'agy'), `#!${process.execPath}
+process.stdout.write(process.env.FAKE_AGY_USAGE);
 `, { mode: 0o755 });
 
 // ------------------------------------------------------------------ fixture
@@ -604,6 +608,100 @@ function poller() {
   return { h, state, at, checks };
 }
 const T = 1795600000000, MIN = 60000;
+
+function quotaFiles(t) {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'usage-quota-'));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const cache = path.join(home, '.claude', 'statusline', '.usage-cache.json');
+  const state = path.join(home, '.local', 'state', 'herdr-usage', 'limits.json');
+  return { home, cache, state, saved: () => JSON.parse(fs.readFileSync(state, 'utf8')) };
+}
+
+test('Claude 5h drops legacy regressions before minute bucketing', (t) => {
+  const { home, cache, state, saved } = quotaFiles(t);
+  const resets = NOW + 120 * MIN;
+  const series = [21, 16, 21, 16, 16, 21].map((pct, i) => [NOW - (8 - i) * MIN, pct]);
+  const peak = [NOW - 2 * MIN, 24];
+  put(state, JSON.stringify({ v: 1, claude5h: { [resets]: [...series, peak] } }));
+  put(cache, JSON.stringify({ fiveHour: 16, fiveHourResets: new Date(resets).toISOString(), fiveHourSamples: [[peak[0] + 1, 16]] }));
+  fs.utimesSync(cache, new Date(NOW), new Date(NOW));
+  const c = run(home, ['--limits']).limits.claude;
+  const expected = [series[0], series[2], series[5], peak];
+  assert.deepEqual(c.fiveHour, { pct: 24, resets, samples: expected });
+  assert.equal(c.week, null);
+  assert.deepEqual(saved().claude5h[resets], expected);
+});
+
+test('--limits keeps a 5h-only Claude cache and honors its early reset', (t) => {
+  const { home, cache, saved } = quotaFiles(t);
+  const resets = NOW + 120 * MIN;
+  const poll = (at, pct) => {
+    updateCache(cache, { session_id: 'active', rate_limits: { five_hour: { used_percentage: pct, resets_at: resets } } }, at);
+    fs.utimesSync(cache, new Date(at), new Date(at));
+    return run(home, ['--limits', '--now', String(at)]).limits.claude;
+  };
+  const first = poll(NOW, 21);
+  assert.deepEqual(first.fiveHour, { pct: 21, resets, samples: [[NOW, 21]] });
+  assert.equal(first.week, null);
+  const next = poll(NOW + MIN, 16);
+  assert.deepEqual(next.fiveHour, { pct: 16, resets, samples: [[NOW + MIN, 16]] });
+  assert.deepEqual(saved().claude5h[resets], next.fiveHour.samples);
+});
+
+test('5h tracking does not persist an empty window', (t) => {
+  const { home, cache, saved } = quotaFiles(t);
+  put(cache, JSON.stringify({ fiveHour: 21, fiveHourResets: NOW + 300 * MIN, sevenDay: 40, sevenDayResets: NOW + 1440 * MIN }));
+  fs.utimesSync(cache, new Date(NOW - MIN), new Date(NOW - MIN));
+  const c = run(home, ['--limits']).limits.claude;
+  assert.equal(c.week.pct, 40);
+  assert.equal(c.fiveHour.samples, undefined);
+  assert.equal(saved().claude5h, undefined);
+});
+
+function pollAgy(home, now, groups) {
+  return run(home, ['--limits-agy', '--now', String(now)], 'file', {
+    PATH: FAKE_BIN, FAKE_AGY_USAGE: JSON.stringify({ command: { data: { groups } } }),
+  }).limits;
+}
+const agyBucket = (id, window, pct, resets) => ({
+  id, window, remaining_fraction: 1 - pct / 100, reset_time: new Date(resets).toISOString(),
+});
+
+test('Gemini and AGY 3P keep the latest hourly week reading and live 5h drops', (t) => {
+  const { home, saved } = quotaFiles(t);
+  const weekEnd = NOW + 2 * 1440 * MIN, fiveEnd = NOW + 180 * MIN;
+  const poll = (min, pct) => pollAgy(home, NOW + min * MIN, ['gemini', '3p'].map((id) => ({
+    buckets: [agyBucket(id + '-weekly', 'weekly', pct, weekEnd), agyBucket(id + '-5h', '5h', pct, fiveEnd)],
+  })));
+  poll(0, 9.6);
+  const lower = poll(10, 7.1);
+  const nextHour = poll(60, 8.9);
+  const flat = poll(120, 8.9);
+  const drop = poll(121, 2);
+  for (const agent of ['gemini', 'agy3p']) {
+    assert.deepEqual(lower[agent].week.trail, [[NOW + 10 * MIN, 7.1]]);
+    assert.deepEqual(nextHour[agent].week.trail, [[NOW + 10 * MIN, 7.1], [NOW + 60 * MIN, 8.9]]);
+    assert.deepEqual(nextHour[agent].fiveHour.samples.map((p) => p[1]), [9.6, 7.1, 8.9]);
+    assert.deepEqual(flat[agent].week.trail.at(-1), [NOW + 120 * MIN, 8.9]);
+    assert.deepEqual(drop[agent].week.trail, [...nextHour[agent].week.trail, [NOW + 121 * MIN, 2]]);
+    assert.deepEqual(saved()[agent + 'Weeks'][weekEnd], drop[agent].week.trail);
+  }
+});
+
+test('AGY ignores inactive, invalid and expired buckets, not a live 0% bucket', (t) => {
+  const { home, saved } = quotaFiles(t);
+  const resets = NOW + 120 * MIN;
+  const limits = pollAgy(home, NOW, [
+    { buckets: [agyBucket('3p-weekly', 'weekly', 8.9, NOW + 1440 * MIN), agyBucket('3p-5h', '5h', 0, 0)] },
+    { buckets: [agyBucket('gemini-5h', '5h', 0, resets), agyBucket('gemini-weekly', 'weekly', 70, NOW - MIN),
+      { ...agyBucket('gemini-5h', '5h', 90, resets), reset_time: 'unknown' }] },
+  ]);
+  assert.equal(limits.agy3p.fiveHour, null);
+  assert.equal(limits.agy3p.week.pct, 8.9);
+  assert.equal(saved().agy3p5h, undefined);
+  assert.equal(limits.gemini.week, null);
+  assert.deepEqual(limits.gemini.fiveHour, { pct: 0, resets, samples: [[NOW, 0]] });
+});
 
 test('Claude: a reset inside the window is believed once two writes ten minutes apart say it', () => {
   const { h, state, at } = poller();

@@ -1,6 +1,6 @@
 {
   "place": "none",
-  "title": "Agent Usage",
+  "title": "额度与用量",
   "overlay": {
     "kind": "dialog",
     "width": 1280,
@@ -8,13 +8,13 @@
   },
   "palette": [
     {
-      "title": "Agent Usage",
+      "title": "额度与用量",
       "command": "mod.open",
       "args": {
         "name": "agent-usage"
       },
-      "group": "Usage",
-      "words": "limits tokens cost pace dashboard"
+      "group": "用量",
+      "words": "limits tokens cost pace dashboard usage 额度 用量 费用 配额"
     }
   ]
 }

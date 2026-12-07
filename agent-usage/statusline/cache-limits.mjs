@@ -16,6 +16,8 @@ const FIVE_HOUR_MS = 5 * 3600_000;
 const KEEP_SAMPLES_MS = 90 * 60_000;
 const KEEP_SEEN_MS = 7 * 86_400_000;
 const RESET_DROP = 5;
+const LOCK_WAIT_MS = 200;
+const LOCK_STALE_MS = 2000;
 
 function parseArgs(argv) {
   let cache = DEFAULT_CACHE;
@@ -46,18 +48,101 @@ function readJson(file) {
   try { return JSON.parse(fs.readFileSync(file, "utf8")); } catch { return null; }
 }
 
-function writeAtomic(file, obj) {
+function canClaimLock(lock) {
+  // Read the owner names before checking the age. Even if two writers find
+  // the same stale lock, neither can remove the next owner's unique file.
+  let owners;
+  try { owners = fs.readdirSync(lock); } catch (e) {
+    if (e.code === "ENOENT") return true;
+    throw e;
+  }
+  const st = fs.lstatSync(lock, { throwIfNoEntry: false });
+  if (!st) return true;
+  if (!st.isDirectory() || Date.now() - st.mtimeMs <= LOCK_STALE_MS) return false;
+  for (const name of owners) fs.rmSync(path.join(lock, name), { force: true });
+  return true;
+}
+
+function writeCacheLocked(file, merge) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
-  const tmp = path.join(path.dirname(file), `.${path.basename(file)}.${process.pid}.${Math.random().toString(36).slice(2)}.tmp`);
+  const lock = file + ".lock";
+  const deadline = performance.now() + LOCK_WAIT_MS;
+  const sleeper = new Int32Array(new SharedArrayBuffer(4));
+  let staging, name, acquired = false;
   try {
-    fs.writeFileSync(tmp, JSON.stringify(obj));
-    fs.renameSync(tmp, file);
-  } catch {
-    try { fs.rmSync(tmp, { force: true }); } catch {}
+    while (performance.now() < deadline) {
+      if (canClaimLock(lock)) {
+        if (!staging) {
+          staging = fs.mkdtempSync(`${lock}-${process.pid}-`);
+          name = path.basename(staging);
+          fs.writeFileSync(path.join(staging, name), "");
+        }
+        // A directory rename can replace an empty directory, never another
+        // live writer's nonempty one. The owner file doubles as the draft.
+        try { fs.renameSync(staging, lock); acquired = true; break; } catch (e) {
+          if (e.code !== "EEXIST" && e.code !== "ENOTEMPTY") throw e;
+        }
+      }
+      Atomics.wait(sleeper, 0, 0, Math.min(10, Math.max(0, deadline - performance.now())));
+    }
+    if (!acquired) return;
+    const next = merge(readJson(file) ?? {});
+    if (!next) return;
+    const draft = path.join(lock, name);
+    // Don't recreate a draft that was reclaimed while this process was paused.
+    fs.writeFileSync(draft, JSON.stringify(next), { flag: "r+" });
+    fs.renameSync(draft, file);
+  } finally {
+    if (acquired) {
+      fs.rmSync(path.join(lock, name), { force: true });
+      try { fs.rmdirSync(lock); } catch (e) {
+        if (e.code !== "ENOENT" && e.code !== "ENOTEMPTY" && e.code !== "EEXIST") throw e;
+      }
+    } else if (staging) fs.rmSync(staging, { recursive: true, force: true });
   }
 }
 
-export function updateCache(cacheFile, data, now = Date.now()) {
+// A redraw repeats a session's last percentage. Only a *changed* reading from
+// a session already seen in this window can establish an early reset.
+function mergeWindow(prev, pct, resets, { now, sessionId, jitter, sampleStart }) {
+  if (pct === null) return null;
+  const prevMs = toMs(prev.resets);
+  // A percentage alone is still useful until we have a dated window.
+  if (resets === null) return prevMs === null ? { resets: null, peak: pct } : null;
+  if (resets <= now || (prevMs !== null && resets < prevMs - jitter)) return null;
+
+  const seen = Object.create(null);
+  const samples = [];
+  let peak = pct, resetAt = null;
+  if (prevMs !== null && Math.abs(prevMs - resets) <= jitter) {
+    for (const [id, entry] of Object.entries(prev.seen ?? {})) {
+      if (Array.isArray(entry) && Number.isFinite(entry[0]) && Number.isFinite(entry[1]) && now - entry[1] <= KEEP_SEEN_MS) {
+        seen[id] = entry;
+      }
+    }
+    for (const s of Array.isArray(prev.samples) ? prev.samples : []) {
+      if (!Array.isArray(s) || !Number.isFinite(s[0]) || !Number.isFinite(s[1]) || s[0] < sampleStart || s[0] > now) continue;
+      // Old 5h caches stored the last writer, even when an earlier sample was higher.
+      if (!samples.length || s[1] >= samples.at(-1)[1]) samples.push(s);
+    }
+    const prevPeak = Math.max(Number.isFinite(prev.peak) ? prev.peak : pct, samples.at(-1)?.[1] ?? pct);
+    const prevSess = sessionId && seen[sessionId];
+    if (prevSess && prevSess[0] !== pct && Math.round((prevPeak - pct) * 10) >= RESET_DROP * 10) {
+      samples.length = 0;
+      resetAt = now;
+    } else {
+      peak = Math.max(prevPeak, pct);
+      resetAt = prev.resetAt ?? null;
+    }
+  }
+  if (sessionId) seen[sessionId] = [pct, now];
+  const last = samples.at(-1);
+  if (last && Math.floor(last[0] / 60_000) === Math.floor(now / 60_000)) samples.pop();
+  samples.push([now, peak]);
+  return { resets: new Date(resets).toISOString(), peak, samples, seen, resetAt };
+}
+
+export function updateCache(cacheFile, data, now) {
   const rl = data?.rate_limits;
   if (!rl || typeof rl !== "object") return;
 
@@ -67,78 +152,34 @@ export function updateCache(cacheFile, data, now = Date.now()) {
   const weekMs = toMs(rl.seven_day?.resets_at);
   if (fivePct === null && weekPct === null) return;
 
-  const prev = readJson(cacheFile);
   const sessionId = typeof data?.session_id === "string" && data.session_id ? data.session_id : null;
-
-  const next = {
-    fiveHour: fivePct !== null ? fivePct : (typeof prev?.fiveHour === "number" ? prev.fiveHour : null),
-    fiveHourResets: fivePct !== null ? (fiveMs !== null ? new Date(fiveMs).toISOString() : null) : (prev?.fiveHourResets ?? null),
-    sevenDay: weekPct !== null ? weekPct : (typeof prev?.sevenDay === "number" ? prev.sevenDay : null),
-    sevenDayResets: weekPct !== null ? (weekMs !== null ? new Date(weekMs).toISOString() : null) : (prev?.sevenDayResets ?? null),
-  };
-
-  if (weekPct !== null && weekMs !== null) {
-    const resetsIso = new Date(weekMs).toISOString();
-    const pw = prev?.week && typeof prev.week === "object" ? prev.week : null;
-    const prevMs = toMs(pw?.resets);
-    const sameWindow = prevMs !== null && Math.abs(prevMs - weekMs) <= SAME_WINDOW_MS;
-
-    let seen = {};
-    let samples = [];
-    let peak = weekPct;
-
-    if (sameWindow) {
-      if (pw.seen && typeof pw.seen === "object") {
-        for (const [id, entry] of Object.entries(pw.seen)) {
-          if (Array.isArray(entry) && Number.isFinite(entry[0]) && Number.isFinite(entry[1]) && now - entry[1] <= KEEP_SEEN_MS) {
-            seen[id] = [entry[0], entry[1]];
-          }
-        }
+  writeCacheLocked(cacheFile, (prev) => {
+    now ??= Date.now();
+    const five = mergeWindow({
+      ...(prev.five ?? { resets: prev.fiveHourResets, peak: prev.fiveHour }), samples: prev.fiveHourSamples,
+    }, fivePct, fiveMs, { now, sessionId, jitter: SAME_5H_WINDOW_MS, sampleStart: fiveMs - FIVE_HOUR_MS });
+    const week = mergeWindow(prev.week ?? { resets: prev.sevenDayResets }, weekPct, weekMs, {
+      now, sessionId, jitter: SAME_WINDOW_MS, sampleStart: now - KEEP_SAMPLES_MS,
+    });
+    if (!five && !week) return;
+    const next = { fiveHour: null, fiveHourResets: null, sevenDay: null, sevenDayResets: null, ...prev };
+    if (five) {
+      const { resets, peak, samples, seen, resetAt } = five;
+      next.fiveHour = peak;
+      next.fiveHourResets = resets;
+      if (samples) {
+        next.fiveHourSamples = samples;
+        next.five = { resets, peak, seen, ...(resetAt !== null ? { resetAt } : {}) };
       }
-      const prevPeak = typeof pw.peak === "number" && Number.isFinite(pw.peak) ? pw.peak : weekPct;
-      const prevSess = sessionId ? seen[sessionId] : null;
-      const resetDetected = Boolean(prevSess && prevSess[0] !== weekPct && weekPct <= prevPeak - RESET_DROP);
-
-      if (resetDetected) {
-        peak = weekPct;
-        samples = [[now, peak]];
-      } else {
-        peak = Math.max(prevPeak, weekPct);
-        samples = (Array.isArray(pw.samples) ? pw.samples : [])
-          .filter((s) => Array.isArray(s) && Number.isFinite(s[0]) && Number.isFinite(s[1]) && now - s[0] <= KEEP_SAMPLES_MS && s[0] <= now)
-          .map((s) => [s[0], s[1]]);
-        const last = samples[samples.length - 1];
-        if (last && Math.floor(last[0] / 60_000) === Math.floor(now / 60_000)) samples.pop();
-        samples.push([now, peak]);
-      }
-    } else {
-      samples = [[now, peak]];
     }
-
-    if (sessionId) seen[sessionId] = [weekPct, now];
-    next.week = { resets: resetsIso, peak, samples, seen };
-  } else if (prev?.week) {
-    next.week = prev.week;
-  }
-
-  if (fivePct !== null && fiveMs !== null) {
-    const prevFiveMs = toMs(prev?.fiveHourResets);
-    const same5h = prevFiveMs !== null && Math.abs(prevFiveMs - fiveMs) <= SAME_5H_WINDOW_MS;
-    const winStart = fiveMs - FIVE_HOUR_MS;
-    const prevSamples = same5h && Array.isArray(prev?.fiveHourSamples)
-      ? prev.fiveHourSamples
-          .filter((s) => Array.isArray(s) && Number.isFinite(s[0]) && Number.isFinite(s[1]) && s[0] >= winStart && s[0] <= now)
-          .map((s) => [s[0], s[1]])
-      : [];
-    const last5 = prevSamples[prevSamples.length - 1];
-    if (last5 && Math.floor(last5[0] / 60_000) === Math.floor(now / 60_000)) prevSamples.pop();
-    prevSamples.push([now, fivePct]);
-    next.fiveHourSamples = prevSamples;
-  } else if (Array.isArray(prev?.fiveHourSamples)) {
-    next.fiveHourSamples = prev.fiveHourSamples;
-  }
-
-  writeAtomic(cacheFile, next);
+    if (week) {
+      const { resets, peak, samples, seen } = week;
+      next.sevenDay = weekPct; // The session's raw reading; week.peak is the believed one.
+      next.sevenDayResets = resets;
+      if (samples) next.week = { resets, peak, samples, seen };
+    }
+    return next;
+  });
 }
 
 export function formatLine(data) {
@@ -161,9 +202,9 @@ async function main() {
   const raw = Buffer.concat(chunks).toString("utf8").trim();
   if (!raw) return;
   const data = JSON.parse(raw);
-  updateCache(cache, data, Date.now());
   const line = formatLine(data);
   if (line) process.stdout.write(line);
+  updateCache(cache, data);
 }
 
 if (process.argv[1] && pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url) {

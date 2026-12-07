@@ -38,8 +38,8 @@ import { exec, readTextFile, writeTextFile, home, appHome, checking, machines, s
 import { prepare, weekView, shortView, rangeView, yearView, burning, tokens, weekSpan, RANGES, WEEKDAYS, MONTHS, SCRATCH_KEY, YEAR_WEEKS, COLORS, TOP, shiftDay } from "./reduce.js";
 import { HOUR_MS, localMidnight, nextLocalMidnight, usableStart, WEEK_MS, evenAt } from "./pace.js";
 import { verdict, limitBlock, paceWords, levelColor, dayWord, clock, dur, dryAt, byDanger, shortWhen as whenShort } from "./limits.js";
-import Glance, { agentIcon, publishLimits } from "./glance.js";
-import { PREFS_KEY, AGENT_LIST, AGENT_LABELS, CHART_SPECS, normalizePrefs, toggleAgent, toggleChart, resetPrefs, chartEnabled } from "./prefs.js";
+import Glance, { agentIcon, publishLimits, WidgetMenu } from "./glance.js";
+import { PREFS_KEY, DIALOG_KEY, AGENT_LIST, AGENT_LABELS, CHART_SPECS, WIDGET_MODES, WIDGET_MODE_LABELS, RULER_MODES, RULER_MODE_LABELS, normalizePrefs, toggleAgent, toggleChart, resetPrefs, chartEnabled, setWidgetMode, setRulers, rulerEnabled } from "./prefs.js";
 import * as alias from "./alias.js";
 
 const HERE = () => `${appHome()}/mods/agent-usage`;
@@ -77,6 +77,8 @@ const MONO = "Geist Mono";
 const LABEL = 11.5, BODY = 13, SECTION = 15, FIGURE = 20, HEADLINE = 28;
 const ROW_H_ = 20;
 const PAD = 24;
+// Display settings: the rows' labels, and the width from which the widget's row is one line.
+const PREF_LABEL = 46, WIDGET_ONE_ROW = 1140;
 const HEAD_H = 44;
 // The verdict: its height, the colored bar at its left included.
 const HEADLINE_H = 76, STACKED_HEADLINE_H = 112;
@@ -114,14 +116,15 @@ const CHEVRON = { open: "mods/workspace-chrome/chevron-down.svg", shut: "mods/wo
 // ---------------------------------------------------------------- words
 
 const short = (ms) => WEEKDAYS[new Date(ms).getDay()].slice(0, 3);
-const date = (ms) => { const t = new Date(ms); return `${t.getDate()} ${MONTHS[t.getMonth()]}`; };
+const date = (ms) => { const t = new Date(ms); return `${t.getMonth() + 1}月${t.getDate()}日`; };
 const when = (ms, now) => `${dayWord(ms, now)} ${clock(ms)}`;
-function ago(ms, now) {
+// "刚刚更新", "5 分钟前更新", "3 小时前更新"; a day or more: "更新于周五 11:30".
+function updated(ms, now) {
   const m = Math.floor((now - ms) / 60_000);
-  if (m < 1) return "just now";
-  if (m < 60) return `${m} min ago`;
-  if (m < 24 * 60) return `${Math.floor(m / 60)} h ago`;
-  return `on ${dayWord(ms, now)} ${clock(ms)}`;
+  if (m < 1) return "刚刚更新";
+  if (m < 60) return `${m} 分钟前更新`;
+  if (m < 24 * 60) return `${Math.floor(m / 60)} 小时前更新`;
+  return `更新于${dayWord(ms, now)} ${clock(ms)}`;
 }
 const commas = (n) => String(Math.round(n)).replace(/\B(?=(\d{3})+(?!\d))/g, ",");
 // "$4,818"; under a dollar "<$1"; "≈" when `est`, the estimated part, is 5% of it or more.
@@ -141,8 +144,8 @@ const PLANS = { prolite: "Pro Lite", pro: "Pro", plus: "Plus", team: "Team", bus
 const plan = (p) => (p ? PLANS[p] ?? p[0].toUpperCase() + p.slice(1) : null);
 const AGENTS = { claude: "Claude", codex: "Codex", gemini: "Gemini", agy3p: "AGY 3P" };
 const AGENT_ORDER = ["claude", "codex", "gemini", "agy3p"];
-// About how wide a text is, px, in the UI font at `size`.
-const textW = (s, size) => s.length * size * 0.56;
+// About how wide a text is, px, in the UI font at `size`: a CJK character is a full em.
+const textW = (s, size) => { let w = 0; for (const ch of s) w += ch.charCodeAt(0) > 0x2e7f ? 1 : 0.56; return w * size; };
 // A color with its alpha multiplied: "#rrggbb" or "#rrggbbaa".
 function fade(c, a) {
   if (typeof c !== "string" || !c.startsWith("#") || (c.length !== 7 && c.length !== 9)) return c;
@@ -217,6 +220,12 @@ export default class Usage extends View {
       this.glance.init(cx, role);
       return;
     }
+    // And the widget's menu (glance.js), a popup.
+    if (role === "menu") {
+      this.menu = new WidgetMenu();
+      this.menu.init(cx);
+      return;
+    }
     // Kept: after an `await`, props() may answer for another copy.
     this.overlay = props()?.overlay ?? null;
     this.handle = cx.focus_handle();
@@ -246,7 +255,8 @@ export default class Usage extends View {
     this.paint = null;      // palette(): { key, colors }
     this.busy = false;
     this.failed = null;
-    this.showPrefs = false; // inline Display preferences strip
+    this.showPrefs = Boolean(props()?.showPrefs); // inline Display preferences strip (the widget's menu opens it so)
+    this.prefsH = null;     // its height, px at zoom 1, once drawn
     this.hoverAt = null;    // a time on a chart, of hoverChart's
     this.hoverChart = null;
     this.hoverBar = null;   // an index in the range's bars
@@ -260,6 +270,8 @@ export default class Usage extends View {
     this.drawMost = 0;
     this.memo = null;       // reading()
     if (checking()) return;
+    // Which overlay is the open dialog, for the widget's menu.
+    if (this.overlay) setShared(DIALOG_KEY, this.overlay);
     cx.timer.after(300, () => this.handle.focus());
     cx.spawn(async (cx) => {
       this.hasSettings = await readTextFile(`${appHome()}/mods/${SETTINGS_MOD}/mod.json`).then(text => text != null, () => false);
@@ -284,6 +296,10 @@ export default class Usage extends View {
         cx.notify();
       }
     });
+  }
+
+  async close(_cx) {
+    if (this.overlay && shared(DIALOG_KEY) === this.overlay) setShared(DIALOG_KEY, null);
   }
 
   // Every TICK: the age of the figures changes, and they are collected again every EVERY (every
@@ -367,8 +383,8 @@ export default class Usage extends View {
       let failed = null;
       for (const a of answers) {
         let doc = null, error = a.error ?? null;
-        if (!error && a.r.code !== 0) error = (a.r.stderr || `exit code ${a.r.code}`).trim().split("\n")[0];
-        if (!error) { try { doc = JSON.parse(a.r.stdout); } catch (e) { error = `unreadable answer: ${e.message}`; } }
+        if (!error && a.r.code !== 0) error = (a.r.stderr || `采集器退出码 ${a.r.code}`).trim().split("\n")[0];
+        if (!error) { try { doc = JSON.parse(a.r.stdout); } catch (e) { error = `采集器输出无法解析：${e.message}`; } }
         await cx.sleep(0);
         if (doc) docs.push({ machine: a.machine, doc });
         if (a.machine === null) { if (error) failed = error; }
@@ -575,7 +591,7 @@ export default class Usage extends View {
   hidden() { return shared("names.hidden") === true; }
   flipNames() { setShared("names.hidden", !this.hidden()); }
   name(key) {
-    if (key === SCRATCH_KEY) return "Other folders";
+    if (key === SCRATCH_KEY) return "其他文件夹";
     const real = this.snap?.projects?.[key]?.name ?? "";
     return this.hidden() ? alias.project(real) : real;
   }
@@ -649,10 +665,11 @@ export default class Usage extends View {
   zoom() { return Number(settings()?.zoom) || 1; }
 
   // The verdict, the rulers and the default focus, at the snapshot's own moment: filtered by
-  // the user's enabled agents in Display settings.
+  // the user's enabled agents in Display settings, the rulers also by its 额度条 choice.
   reading() {
-    const p = this.prefs().agents;
-    const key = `${this.version}|${AGENT_ORDER.map((a) => (p[a] ? 1 : 0)).join("")}`;
+    const pr = this.prefs();
+    const p = pr.agents;
+    const key = `${this.version}|${AGENT_ORDER.map((a) => (p[a] ? 1 : 0)).join("")}|${pr.rulers}|${CHART_SPECS.map((c) => (chartEnabled(pr, c) ? 1 : 0)).join("")}`;
     if (this.memo?.key === key) return this.memo;
     const s = this.snap;
     const now = s?.at ?? Date.now();
@@ -668,7 +685,7 @@ export default class Usage extends View {
       if (!b) continue;
       verdicts.push({ agent, level: b.level, ...verdict(AGENTS[agent], b, w.burst, now) });
       const tag = agent === "codex" ? plan(lx?.plan) : (agent === "gemini" || agent === "agy3p") ? "Antigravity" : null;
-      rulers.push({ id: `${agent}-week`, agent, week: true, name: `${AGENTS[agent]} week`, plan: tag, block: b, view: w });
+      rulers.push({ id: `${agent}-week`, agent, week: true, name: `${AGENTS[agent]} 周额度`, plan: tag, block: b, view: w });
     }
     // The shorter windows, when there is a reading of one.
     const addFive = (agent, label) => {
@@ -679,20 +696,21 @@ export default class Usage extends View {
         if (b) rulers.push({ id: `${agent}-5h`, agent, week: false, name: label, plan: null, block: b, windowMs: 5 * HOUR_MS });
       }
     };
-    addFive("claude", "Claude 5 hours");
+    addFive("claude", "Claude 5 小时");
     if (p.codex) {
       for (const x of [lx?.primary, lx?.secondary]) {
         if (!x || x.pct == null || !x.resets || !x.windowMinutes || x.windowMinutes >= 10080) continue;
         const b = limitBlock(x.pct, x.resets, x.windowMinutes * 60_000, now);
-        if (b) rulers.push({ id: `codex-${x.windowMinutes}`, agent: "codex", week: false, name: x.windowMinutes === 300 ? "Codex 5 hours" : `Codex ${dur(x.windowMinutes * 60_000)}`, plan: null, block: b, windowMs: x.windowMinutes * 60_000 });
+        if (b) rulers.push({ id: `codex-${x.windowMinutes}`, agent: "codex", week: false, name: x.windowMinutes === 300 ? "Codex 5 小时" : `Codex ${dur(x.windowMinutes * 60_000)}`, plan: null, block: b, windowMs: x.windowMinutes * 60_000 });
       }
     }
-    addFive("gemini", "Gemini 5 hours");
-    addFive("agy3p", "AGY 3P 5 hours");
+    addFive("gemini", "Gemini 5 小时");
+    addFive("agy3p", "AGY 3P 5 小时");
     const weekly = rulers.filter((r) => r.week);
     const worstAgent = byDanger(weekly)[0]?.agent ?? byDanger(rulers)[0]?.agent ?? "codex";
     const worst = `${worstAgent}:week`;
-    this.memo = { key, verdicts, rulers, worst };
+    const shown = rulers.filter((r) => rulerEnabled(pr, r.agent, r.week));
+    this.memo = { key, verdicts, rulers: shown, hiddenRulers: rulers.length - shown.length, worst };
     return this.memo;
   }
 
@@ -714,11 +732,11 @@ export default class Usage extends View {
     const s = this.snap;
     const working = agents().filter((a) => a.status === "working").length;
     const el = h_flex().flex_none().h(HEAD_H).px(PAD).gap(14).items_center()
-      .child(div().text_size(SECTION).font_semibold().child("Agent Usage"));
+      .child(div().text_size(SECTION).font_semibold().child("额度与用量"));
     if (working > 0) {
       el.child(h_flex().gap(7).items_center().text_size(BODY).text_color(t.muted)
         .child(div().size(6).rounded(3).flex_none().bg(t.working).loop("opacity", { from: 0.25, to: 1, period: 1600 }))
-        .child(div().child(`${working} ${working === 1 ? "agent" : "agents"} working`)));
+        .child(div().child(`${working} 个 agent 运行中`)));
     }
     el.child(div().flex_1());
     const hidden = this.hidden();
@@ -727,14 +745,14 @@ export default class Usage extends View {
       .when(this.showPrefs, (d) => d.bg(t.selected))
       .hover((st) => st.bg(t.hover).text_color(t.foreground))
       .on_click((_e, cx) => { this.showPrefs = !this.showPrefs; cx.notify(); })
-      .child(div().child("Display"))
+      .child(div().child("显示设置"))
       .child(div().text_color(t.dim).child("D")));
     el.child(div().id("usage-names").px(7).py(3).rounded(4).cursor_pointer().text_size(LABEL).text_color(hidden ? t.foreground : t.muted)
       .when(hidden, (d) => d.bg(t.selected))
       .hover((st) => st.bg(t.hover).text_color(t.foreground))
       .on_click(() => this.flipNames())
-      .child(hidden ? "Show names" : "Hide names"));
-    el.child(div().text_size(LABEL).text_color(t.muted).child(s ? `updated ${ago(s.at, now)}` : this.busy ? "reading…" : ""))
+      .child(hidden ? "显示名称" : "隐藏名称"));
+    el.child(div().text_size(LABEL).text_color(t.muted).child(s ? updated(s.at, now) : this.busy ? "读取中…" : ""))
       .child(h_flex().id("usage-refresh").gap(5).items_center().px(5).py(3).ml(-8).rounded(4).cursor_pointer().text_color(t.muted)
         .hover((st) => st.bg(t.hover).text_color(t.foreground))
         .on_click((_e, cx) => cx.spawn(async (cx) => this.collect(cx)))
@@ -750,56 +768,83 @@ export default class Usage extends View {
     return el;
   }
 
-  // Collapsible inline preferences strip: pick which agents appear (sidebar, forecasts, rulers)
-  // and which line charts (Week / 5h) appear in the chart grid.
+  // The Display settings strip (D): which agents appear at all; what the sidebar widget shows of
+  // each; which charts; which rulers. Narrower, the widget's and the charts' rows wrap in two.
   prefsPanel(t, lay) {
+    const raw = shared(PREFS_KEY);
     const p = this.prefs();
+    const label = (text) => div().w(PREF_LABEL).flex_none().text_size(LABEL).text_color(t.dim).child(text);
+    const line = (text, ...items) => h_flex().gap(6).items_center().child(label(text)).children(items);
     const pill = (id, on, iconAgent, text, hasData, onClick) => h_flex().id(id).gap(5).px(8).py(3).rounded(5).items_center().cursor_pointer()
       .text_size(LABEL).border(1)
       .when(on, (d) => d.bg(t.selected).border_color(fade(t.accent, 0.7)).text_color(t.foreground))
       .when(!on, (d) => d.bg(t.popover).border_color(t.border).text_color(t.dim))
       .hover((st) => st.bg(t.hover).text_color(t.foreground))
-      .when(!hasData, (d) => d.tooltip("No live reading yet — will appear once data arrives"))
+      .when(!hasData, (d) => d.tooltip("暂无数据：有了数据才会显示"))
       .on_click((_e, cx) => onClick(cx))
       .child(div().size(5).rounded(2.5).flex_none().bg(on ? (hasData ? t.accent : t.muted) : t.border))
       .child(agentIcon(iconAgent, 12))
       .child(div().whitespace_nowrap().child(text));
+    // A choice of one: segments side by side, the chosen one filled.
+    const segs = (id, values, labels, current, pick) => h_flex().flex_none().rounded(5).border(1).border_color(t.border).overflow_hidden().text_size(LABEL)
+      .children(values.map((v, i) => div().id(`${id}-${v}`).px(7).py(2).cursor_pointer().whitespace_nowrap()
+        .when(i > 0, (d) => d.border_l(1).border_color(t.border))
+        .when(v === current, (d) => d.bg(t.selected).text_color(t.foreground))
+        .when(v !== current, (d) => d.text_color(t.muted).hover((st) => st.bg(t.hover).text_color(t.foreground)))
+        .on_click((_e, cx) => pick(v, cx))
+        .child(labels[v])));
 
     const hasAgentData = (a) => {
       const w = this.snap?.weeks?.[a];
       const sh = this.chartData({ id: `${a}:5h`, agent: a, kind: "5h" });
       return Boolean((w && !w.none) || (sh && !sh.none));
     };
-    const row1 = h_flex().gap(6).items_center()
-      .child(div().w(58).flex_none().text_size(LABEL).text_color(t.dim).child("Agents"))
-      .children(AGENT_LIST.map((a) => pill(
-        `usage-pref-agent-${a}`, p.agents[a], a, AGENT_LABELS[a], hasAgentData(a),
-        (cx) => this.updatePrefs(toggleAgent(p, a), cx),
-      )))
+    const agentsLine = line("Agent", ...AGENT_LIST.map((a) => pill(
+      `usage-pref-agent-${a}`, p.agents[a], a, AGENT_LABELS[a], hasAgentData(a),
+      (cx) => this.updatePrefs(toggleAgent(raw, a), cx),
+    )))
       .child(div().flex_1())
       .child(div().id("usage-pref-reset").px(7).py(3).rounded(4).cursor_pointer().text_size(LABEL).text_color(t.muted)
         .hover((st) => st.bg(t.hover).text_color(t.foreground))
+        .tooltip("Agent、挂件、图表和额度条全部恢复默认")
         .on_click((_e, cx) => this.updatePrefs(resetPrefs(), cx))
-        .child("Reset defaults"));
+        .child("恢复默认"));
 
-    const makeChartPill = (spec) => {
+    // The widget: each agent's window, as its menu sets it. An agent that is off keeps its choice, dim.
+    const widgetItem = (a) => h_flex().id(`usage-pref-w-${a}`).flex_none().gap(5).items_center()
+      .when(!p.agents[a], (d) => d.opacity(0.55).tooltip(`${AGENTS[a]} 已关闭；选“隐藏”以外的选项会同时把它打开`))
+      .child(agentIcon(a, 12))
+      .child(div().flex_none().text_size(LABEL).text_color(p.agents[a] ? t.muted : t.dim).child(AGENTS[a]))
+      .child(segs(`usage-pref-widget-${a}`, WIDGET_MODES, WIDGET_MODE_LABELS, p.widget[a], (m, cx) => this.updatePrefs(setWidgetMode(raw, a, m), cx)));
+    const widgetRows = lay.W >= WIDGET_ONE_ROW ? [AGENT_LIST] : [AGENT_LIST.slice(0, 2), AGENT_LIST.slice(2)];
+
+    // The charts, by agent as above, each its 5h then its week.
+    const specs = AGENT_LIST.flatMap((a) => ["5h", "week"].map((k) => CHART_SPECS.find((c) => c.id === `${a}:${k}`)).filter(Boolean));
+    const chartPill = (spec) => {
       const d = this.chartData(spec);
-      const hasData = Boolean(d && !d.none);
-      return pill(
-        `usage-pref-chart-${spec.id}`, chartEnabled(p, spec), spec.agent, spec.pill, hasData,
-        (cx) => this.updatePrefs(toggleChart(p, spec.id), cx),
-      );
+      return pill(`usage-pref-chart-${spec.id}`, chartEnabled(p, spec), spec.agent, spec.pill, Boolean(d && !d.none),
+        (cx) => this.updatePrefs(toggleChart(raw, spec.id), cx));
     };
-    const chartRows = lay.W >= 1060
-      ? [CHART_SPECS]
-      : [CHART_SPECS.slice(0, 4), CHART_SPECS.slice(4)];
-    const row2 = v_flex().gap(6).children(chartRows.map((group, idx) => h_flex().gap(6).items_center()
-      .child(div().w(58).flex_none().text_size(LABEL).text_color(t.dim).child(idx === 0 ? "Charts" : ""))
-      .children(group.map(makeChartPill))));
+    const chartRows = lay.W >= 1060 ? [specs] : [specs.slice(0, 4), specs.slice(4)];
 
     return v_flex().id("usage-prefs-panel").flex_none().px(PAD).py(10).gap(7)
       .bg(fade(t.hover, 0.45)).border_y(1).border_color(t.border)
-      .child(row1).child(row2);
+      .on_size_change((size, cx) => {
+        const h = size.height / this.zoom();
+        if (Math.abs((this.prefsH ?? 0) - h) > 1) { this.prefsH = h; cx.notify(); }
+      })
+      .child(agentsLine)
+      .children(widgetRows.map((g, i) => line(i === 0 ? "挂件" : "", h_flex().gap(16).items_center().children(g.map(widgetItem)))))
+      .children(chartRows.map((g, i) => line(i === 0 ? "图表" : "", ...g.map(chartPill))))
+      .child(line("额度条",
+        segs("usage-pref-rulers", RULER_MODES, RULER_MODE_LABELS, p.rulers, (m, cx) => this.updatePrefs(setRulers(raw, m), cx)),
+        div().ml(4).text_size(LABEL).text_color(t.dim).truncate().child(p.rulers === "charts" ? "只显示上面打开了图表的额度" : p.rulers === "off" ? "对话框上方不显示额度条" : "每个额度一条")));
+  }
+
+  // The strip's height before it is first drawn: its rows (24 px), 7 apart, 10 above and below.
+  prefsGuess(W) {
+    const rows = 2 + (W >= WIDGET_ONE_ROW ? 1 : 2) + (W >= 1060 ? 1 : 2);
+    return rows * 24 + (rows - 1) * 7 + 20 + 2;
   }
 
   // ---------------------------------------------------------------- the verdict
@@ -832,8 +877,8 @@ export default class Usage extends View {
     if (notes.length) return row.children(notes.map(draw));
     const anyAgent = AGENT_ORDER.some((a) => this.prefs().agents[a]);
     const one = !anyAgent
-      ? "All agents hidden — click Display (D) to enable."
-      : this.snap ? "No weekly limit reading yet." : this.failed ? "No figures yet." : "Reading transcripts…";
+      ? "所有 agent 都已关闭，点“显示设置”（D）打开。"
+      : this.snap ? "暂无周额度读数。" : this.failed ? "暂无数据。" : "正在读取对话记录…";
     return row.child(draw({ level: "none", one }));
   }
 
@@ -846,11 +891,13 @@ export default class Usage extends View {
         if (Math.abs((this.rulerW ?? 0) - w) > 1) { this.rulerW = w; cx.notify(); }
       });
     if (!this.snap) return el;
-    const { rulers } = this.reading();
+    const { rulers, hiddenRulers } = this.reading();
+    // Every ruler hidden in Display settings: no room kept for them.
+    if (!rulers.length && (hiddenRulers || this.prefs().rulers === "off")) return el;
     if (!rulers.length) {
       const w = this.snap.weeks?.claude;
       return el.child(div().h(NAME_H).text_size(BODY).text_color(t.muted)
-        .child(w?.stale ? `No reading since the reset ${when(w.stale, Date.now())}.` : "No limit reading yet."));
+        .child(w?.stale ? `${when(w.stale, Date.now())} 重置后还没有数据。` : "暂无额度数据。"));
     }
     rulers.forEach((r, i) => el.child(this.ruler(t, r).when(i > 0, (d) => d.mt(RULER_GAP))));
     return el;
@@ -877,20 +924,20 @@ export default class Usage extends View {
       .child(div().flex_1());
     if (stale) {
       const at = this.snap.weeks[r.agent].at;
-      row1.child(div().text_size(LABEL).text_color(t.dim).child(`at ${Date.now() - at > 86_400_000 ? `${short(at)} ` : ""}${clock(at)}`));
+      row1.child(div().text_size(LABEL).text_color(t.dim).child(`截至 ${Date.now() - at > 86_400_000 ? `${short(at)} ` : ""}${clock(at)}`));
     }
-    row1.child(div().text_size(BODY).text_color(dim ? t.dim : t.muted).child(out ? "dry" : paceWords(b)));
+    row1.child(div().text_size(BODY).text_color(dim ? t.dim : t.muted).child(out ? "已用完" : paceWords(b)));
     row1.child(div().font_family(MONO).text_size(FIGURE).font_semibold().child(`${Math.round(b.pct)}%`));
     // What can't stand in the bar stands here, after the percentage.
     const x = (v) => Math.max(0, Math.min(100, v)) / 100 * (W ?? 0);
-    const dryWords = dryTime ? `dry ${whenShort(dryTime, now)}` : null;
-    const endWords = !out && !dryTime && p ? `ends at ${Math.round(p.projected)}%` : null;
+    const dryWords = dryTime ? `${whenShort(dryTime, now)} 用完` : null;
+    const endWords = !out && !dryTime && p ? `重置时约 ${Math.round(p.projected)}%` : null;
     const hatchW = x(end) - x(b.pct);
     const dryInside = dryWords && hatchW >= textW(dryWords, LABEL) + 16;
     const endInside = endWords && (W ?? 0) - x(end) >= textW(endWords, LABEL) + 10;
     if (dryWords && !dryInside) row1.child(div().text_size(BODY).text_color(dim ? t.dim : tone).child(dryWords));
     if (endWords && !endInside && W) row1.child(div().text_size(BODY).text_color(t.muted).child(endWords));
-    row1.child(div().text_size(BODY).text_color(dim ? t.dim : t.muted).child(out ? `until ${whenShort(b.resets, now)}` : `resets ${whenShort(b.resets, now)}`));
+    row1.child(div().text_size(BODY).text_color(dim ? t.dim : t.muted).child(out ? `${whenShort(b.resets, now)} 恢复` : `${whenShort(b.resets, now)} 重置`));
     const el = v_flex().id(`usage-ruler-${r.id}`).flex_none().cursor_pointer()
       .on_click((_e, cx) => { this.focus = `${r.agent}:${r.week ? "week" : "5h"}`; cx.notify(); })
       .child(row1);
@@ -924,7 +971,7 @@ export default class Usage extends View {
       if (k !== undefined) seg.on_hover((on, cx) => (on ? this.hoverOn(k, cx, r.id) : this.hoverOff(k, cx)));
       // A segment wide enough carries its name and points.
       if (k !== undefined) {
-        const nm = k === null ? "other" : this.name(k);
+        const nm = k === null ? "其他" : this.name(k);
         const pts = String(Math.round(v));
         if (w1 - w0 - 2 >= textW(nm, LABEL) + pts.length * 7.5 + 16) {
           seg.child(h_flex().size_full().px(7).gap(5).items_center().text_size(LABEL).text_color(t.popover)
@@ -960,7 +1007,7 @@ export default class Usage extends View {
       let a0 = 0, v0 = null;
       for (const [sk, sv] of segs) { if (sk === k) { v0 = sv; break; } a0 += sv; }
       if (v0 !== null) {
-        const words = `${this.name(k)}  ${Math.round(v0)} ${Math.round(v0) === 1 ? "point" : "points"}`;
+        const words = `${this.name(k)}  ${Math.round(v0)} 点`;
         const cw = textW(words, LABEL) + 16;
         const cxp = Math.max(0, Math.min(W - cw, x(a0 + v0 / 2) - cw / 2));
         bar.child(div().absolute().left(cxp).top(-24).h(20).px(7).rounded(4).bg(t.popover).border(1).border_color(t.border)
@@ -1163,14 +1210,14 @@ export default class Usage extends View {
     const h = CHART_TITLE + 6 + lay.chart + burnH(lay.burn);
     const s = this.snap;
     const list = this.activeCharts();
-    if (!s) return h_flex().flex_none().mt(14).mb(12).px(PAD).h(h).child(this.note(t, this.failed ? "" : "Reading transcripts…"));
+    if (!s) return h_flex().flex_none().mt(14).mb(12).px(PAD).h(h).child(this.note(t, this.failed ? "" : "正在读取对话记录…"));
     if (!list.length) {
       const p = this.prefs();
       const anyEnabled = CHART_SPECS.some((spec) => chartEnabled(p, spec));
       const w = s.weeks?.claude;
       const msg = !anyEnabled
-        ? "All charts hidden — open Display to enable."
-        : w?.stale ? `No reading since the reset ${when(w.stale, Date.now())}.` : "No active chart reading yet.";
+        ? "所有图表都已关闭，在“显示设置”里打开。"
+        : w?.stale ? `${when(w.stale, Date.now())} 重置后还没有数据。` : "所选图表暂无数据。";
       return h_flex().flex_none().mt(14).mb(12).px(PAD).h(h).child(this.note(t, msg));
     }
     if (!lay.wide) {
@@ -1203,7 +1250,7 @@ export default class Usage extends View {
     if (last) {
       const hasWeek = chunk.some((c) => c.kind === "week");
       const hasShort = chunk.some((c) => c.kind === "5h");
-      const legend = hasWeek && hasShort ? "week: 00–08 shaded · 5h: clock" : hasWeek ? "shaded: 00–08, not counted" : "clock window";
+      const legend = hasWeek && hasShort ? "周：00–08 阴影不计入匀速 · 5h：按钟点" : hasWeek ? "阴影 00–08 不计入匀速" : "按钟点计";
       title.child(div().text_size(LABEL).text_color(t.dim).whitespace_nowrap().child(legend));
     }
     return v_flex().flex_1().min_w(0)
@@ -1296,18 +1343,18 @@ export default class Usage extends View {
       if (dryTime) {
         box.child(div().absolute().left(ex - 4).top(ey - 4).size(8).rounded(4).border(1.5).border_color(tone).bg(t.popover));
         rects.push([ex - 5, ey - 5, ex + 5, ey + 5]);
-        const words = `dry for ${dur(w.end - dryTime)}`;
+        const words = `提前 ${dur(w.end - dryTime)} 用完`;
         const chipW = textW(words, LABEL) + 8;
         const chipX = x1 - ex >= chipW + 10 ? ex + 6 : Math.max(x0 + 4, ex - 6 - chipW);
         box.child(div().absolute().left(chipX).top(y1 - 22).px(4).py(1).rounded(2).bg(t.popover).text_size(LABEL).text_color(tone).whitespace_nowrap().child(words));
         rects.push([chipX, y1 - 22, chipX + chipW, y1 - 4]);
       } else {
-        const words = `heading for ${Math.round(w.pace.projected)}%`;
+        const words = `预计用到 ${Math.round(w.pace.projected)}%`;
         box.child(div().absolute().right(size.width - ex + 2).top(ey - 18).text_size(LABEL).text_color(tone).whitespace_nowrap().child(words));
         rects.push([ex - 2 - textW(words, LABEL), ey - 18, ex - 2, ey - 2]);
       }
     }
-    const evenW = textW("even pace", LABEL) + 8, evenH = 16;
+    const evenW = textW("匀速线", LABEL) + 8, evenH = 16;
     const lx = x1 - evenW;
     const at = w.start + (lx - x0) / (x1 - x0) * (w.end - w.start);
     const yl = y(this.readingAt(w, Math.max(w.start, at)).even);
@@ -1316,7 +1363,7 @@ export default class Usage extends View {
     if (ly + evenH > y1 || hits([lx, ly, x1, ly + evenH])) ly = Math.max(0, yl - evenH - 4);
     const onHatch = dryTime !== null && lx >= x(dryTime) - 2;
     box.child(div().absolute().right(size.width - x1).top(ly).px(4).h(evenH).flex().items_center().rounded(2).when(onHatch, (d) => d.bg(t.popover))
-      .text_size(LABEL).text_color(t.muted).whitespace_nowrap().child("even pace"));
+      .text_size(LABEL).text_color(t.muted).whitespace_nowrap().child("匀速线"));
     rects.push([lx, ly, x1, ly + evenH]);
     // Now: a hairline, and the dot at the reading (pulsing while an agent of this kind works).
     box.child(div().absolute().left(x(now)).top(y0).w(1).h(y1 - y0).bg(fade(t.foreground, 0.22)));
@@ -1329,7 +1376,7 @@ export default class Usage extends View {
       const hx = x(this.hoverAt);
       box.child(div().absolute().left(hx).top(y0).w(1).h(y1 - y0).bg(t.muted));
       const whenLabel = w.short ? clock(this.hoverAt) : whenShort(this.hoverAt, Date.now());
-      const text = `${whenLabel}: ${r.v === null ? "—" : `${Math.round(r.v)}%`} ${r.used ? "used" : "projected"}, pace ${Math.round(r.even)}%`;
+      const text = `${whenLabel}：${r.used ? "已用" : "预计"} ${r.v === null ? "—" : `${Math.round(r.v)}%`}，匀速 ${Math.round(r.even)}%`;
       const tw = textW(text, LABEL) + 14, left = hx > (x0 + x1) / 2;
       const tx0 = left ? hx - 6 - tw : hx + 6;
       let ty = y0 + 2;
@@ -1383,9 +1430,9 @@ export default class Usage extends View {
     if (spec.kind === "5h") {
       const w = this.chartData(spec);
       const now = this.snap?.at ?? Date.now();
-      const subtitle = agent === "gemini" ? "Gemini models" : agent === "agy3p" ? "Claude & GPT" : "Clock pace";
+      const subtitle = agent === "gemini" ? "Gemini 模型" : agent === "agy3p" ? "Claude 与 GPT" : "按钟点计速";
       const head = h_flex().flex_none().h(20).gap(8).items_center()
-        .child(div().text_size(BODY).font_semibold().child("5h window"))
+        .child(div().text_size(BODY).font_semibold().child("5 小时窗口"))
         .child(div().text_size(LABEL).text_color(t.dim).child(subtitle))
         .child(div().flex_1());
       const workingMine = agents().filter((a) => a.status === "working" && matchesAgent(a, agent));
@@ -1397,22 +1444,22 @@ export default class Usage extends View {
             if (this.overlay) closeOverlay(this.overlay);
           })
           .child(div().size(5).rounded(2.5).flex_none().bg(t.working).loop("opacity", pulse))
-          .child(div().child(`${workingMine.length} ${workingMine.length === 1 ? "agent" : "agents"}`)));
+          .child(div().child(`${workingMine.length} 个 agent`)));
       }
       el.child(head);
-      let text = "No 5h reading";
+      let text = "暂无 5 小时额度数据";
       if (w && !w.none) {
-        if (w.pct >= 100) text = `Dry until ${whenShort(w.end, now)}`;
-        else if (w.pace?.runsOutAt) text = `Dry ~${clock(w.pace.runsOutAt)} · resets ${whenShort(w.end, now)}`;
-        else text = `Heading for ${Math.round(w.pace?.projected ?? w.pct)}% · resets ${whenShort(w.end, now)}`;
+        if (w.pct >= 100) text = `已用完，${whenShort(w.end, now)} 恢复`;
+        else if (w.pace?.runsOutAt) text = `约 ${clock(w.pace.runsOutAt)} 用完 · ${whenShort(w.end, now)} 重置`;
+        else text = `预计用到 ${Math.round(w.pace?.projected ?? w.pct)}% · ${whenShort(w.end, now)} 重置`;
       }
       return el.child(div().h(ROW_H).flex().items_center().text_size(BODY).text_color(t.muted).child(text));
     }
     const w = this.snap.weeks?.[agent];
     if (agent === "gemini" || agent === "agy3p") {
       const head = h_flex().flex_none().h(20).gap(8).items_center()
-        .child(div().text_size(BODY).font_semibold().child("Antigravity quota"))
-        .child(div().text_size(LABEL).text_color(t.dim).child(agent === "gemini" ? "Gemini models" : "Claude & GPT"))
+        .child(div().text_size(BODY).font_semibold().child("Antigravity 额度"))
+        .child(div().text_size(LABEL).text_color(t.dim).child(agent === "gemini" ? "Gemini 模型" : "Claude 与 GPT"))
         .child(div().flex_1());
       const workingAgy = agents().filter((a) => a.status === "working" && isAgy(a));
       if (workingAgy.length) {
@@ -1423,19 +1470,19 @@ export default class Usage extends View {
             if (this.overlay) closeOverlay(this.overlay);
           })
           .child(div().size(5).rounded(2.5).flex_none().bg(t.working).loop("opacity", pulse))
-          .child(div().child(`${workingAgy.length} ${workingAgy.length === 1 ? "agent" : "agents"}`)));
+          .child(div().child(`${workingAgy.length} 个 agent`)));
       }
       el.child(head);
       const fh = w?.fiveHour;
       const now = this.snap.at ?? Date.now();
       const text = fh && fh.pct != null && fh.resets && fh.resets > now
-        ? (fh.pct >= 100 ? `5h limit dry until ${whenShort(fh.resets, now)}` : `5h limit: ${Math.round(fh.pct)}% used, resets ${whenShort(fh.resets, now)}`)
-        : "Live quota via agy usage";
+        ? (fh.pct >= 100 ? `5 小时额度已用完，${whenShort(fh.resets, now)} 恢复` : `5 小时额度：已用 ${Math.round(fh.pct)}%，${whenShort(fh.resets, now)} 重置`)
+        : "实时额度来自 agy usage";
       return el.child(div().h(ROW_H).flex().items_center().text_size(BODY).text_color(t.muted).child(text));
     }
     const head = h_flex().flex_none().h(20).gap(8).items_center()
-      .child(div().text_size(BODY).font_semibold().child("Burning now"))
-      .child(div().text_size(LABEL).text_color(t.dim).child("last hour"))
+      .child(div().text_size(BODY).font_semibold().child("正在消耗"))
+      .child(div().text_size(LABEL).text_color(t.dim).child("近 1 小时"))
       .child(div().flex_1());
     // What one percent of the limit costs at API prices, once there is enough to say.
     if (w && !w.none && w.pct >= 5 && w.cost > 0) {
@@ -1445,7 +1492,7 @@ export default class Usage extends View {
     }
     el.child(head);
     const recent = this.snap.recent;
-    if (!recent) return el.child(div().h(ROW_H).text_size(BODY).text_color(t.dim).child("Needs a newer collector."));
+    if (!recent) return el.child(div().h(ROW_H).text_size(BODY).text_color(t.dim).child("需要更新版本的采集器。"));
     return el.child(this.burning(t, agent, recent[agent] ?? { rows: [], more: 0, moreTok: 0 }));
   }
 
@@ -1461,7 +1508,7 @@ export default class Usage extends View {
   // An agent's projects that spent most in the last hour, with its Herdr agents working in them.
   burning(t, agent, b) {
     const el = v_flex().flex_none();
-    if (!b.rows.length) return el.child(div().h(ROW_H).flex().items_center().text_size(BODY).text_color(t.dim).child("Nothing in the last hour."));
+    if (!b.rows.length) return el.child(div().h(ROW_H).flex().items_center().text_size(BODY).text_color(t.dim).child("近 1 小时没有消耗。"));
     const at = this.working();
     b.rows.forEach((x, i) => {
       const list = (at.get(x.p) ?? []).filter((a) => matchesAgent(a, agent));
@@ -1474,7 +1521,7 @@ export default class Usage extends View {
         // Herdr's agents at work there: a pulsing dot in the working color and their number.
         .when(list.length > 0, (d) => d.child(h_flex().flex_none().gap(4).items_center().text_size(LABEL).text_color(t.dim)
           .child(div().size(5).rounded(2.5).flex_none().bg(t.working).loop("opacity", pulse))
-          .child(div().child(`${list.length} ${list.length === 1 ? "agent" : "agents"}`))))
+          .child(div().child(`${list.length} 个 agent`))))
         .child(div().flex_1())
         .child(div().flex_none().font_family(MONO).child(tokens(x.tok60 ?? 0)))
         .child(div().w(58).flex_none().text_right().whitespace_nowrap().font_family(MONO).text_color(t.muted).child(ph === null ? "" : ph < 0.05 ? "<0.1%/h" : `${ph < 10 ? ph.toFixed(1) : Math.round(ph)}%/h`));
@@ -1487,7 +1534,7 @@ export default class Usage extends View {
       }
       el.child(row);
     });
-    if (b.more > 0) el.child(div().h(ROW_H).flex().items_center().text_size(LABEL).text_color(t.dim).child(`${b.more} more, ${tokens(b.moreTok)} tokens`));
+    if (b.more > 0) el.child(div().h(ROW_H).flex().items_center().text_size(LABEL).text_color(t.dim).child(`另有 ${b.more} 个，共 ${tokens(b.moreTok)} token`));
     return el;
   }
 
@@ -1521,26 +1568,26 @@ export default class Usage extends View {
     if (fig) {
       const big = h_flex().items_end().gap(6)
         .child(div().font_family(MONO).text_size(FIGURE).font_semibold().child(tokens(fig.T)))
-        .child(div().mb(3).text_size(BODY).child("tokens"));
+        .child(div().mb(3).text_size(BODY).child("token"));
       // Per full day, against as many full days before; nothing when those aren't on record.
       if (fig.prev && range.before) {
         const c = fig.prev.change, n = Math.round(Math.abs(c) * 100);
-        big.child(div().ml(-5).mb(3).text_size(BODY).text_color(t.muted).child(n === 0 ? ", flat" : `, ${c > 0 ? "up" : "down"} ${n}%`));
+        big.child(div().mb(3).text_size(BODY).text_color(t.muted).child(n === 0 ? "，与之前持平" : `，比之前${c > 0 ? "多" : "少"} ${n}%`));
       }
       line.child(big);
       const [i, o, w, r] = fig.tok;
       const part = (v, words) => h_flex().gap(4).child(div().font_family(MONO).child(tokens(v))).child(div().text_color(t.muted).child(words));
-      if (lay.W >= TOOLBAR_SPLIT) line.child(h_flex().gap(12).items_center().text_size(12).child(part(i, "input")).child(part(o, "output")).child(part(w, "cache write")).child(part(r, "cache read")));
+      if (lay.W >= TOOLBAR_SPLIT) line.child(h_flex().gap(12).items_center().text_size(12).child(part(i, "输入")).child(part(o, "输出")).child(part(w, "缓存写入")).child(part(r, "缓存读取")));
     } else if (rv?.empty) line.child(div().text_color(t.muted).child(range.empty));
     line.child(div().flex_1());
     if (fig && fig.cost > 0) {
       line.child(h_flex().gap(5).items_baseline().text_color(t.muted)
         .child(div().font_family(MONO).text_size(BODY).text_color(t.foreground).child(money(fig.cost, fig.est)))
-        .child(div().child("at API prices")));
+        .child(div().child("按 API 价格")));
     }
     if (!hb && !hp) {
       const away = (this.snap?.machines ?? []).filter((m) => !m.ok).map((m) => this.machineName(m.name));
-      if (away.length) line.child(div().text_size(LABEL).text_color(t.dim).child(`without ${away.join(", ")}`));
+      if (away.length) line.child(div().text_size(LABEL).text_color(t.dim).child(`不含 ${away.join("、")}`));
     }
     return line;
   }
@@ -1561,16 +1608,16 @@ export default class Usage extends View {
 
   barTitle(rv, b) {
     if (rv.unit === "hour") return `${short(b.at)} ${clock(b.at)}`;
-    if (rv.unit === "week") return `Week of ${date(b.at)}`;
-    return `${WEEKDAYS[new Date(b.at).getDay()]} ${date(b.at)}`;
+    if (rv.unit === "week") return `${date(b.at)} 起的一周`;
+    return `${date(b.at)} ${WEEKDAYS[new Date(b.at).getDay()]}`;
   }
 
   // Under its own bar: every sixth hour, every weekday, else every seventh bar from the last.
   barTick(rv, b, i, n) {
-    if (i === n - 1) return rv.unit === "hour" ? "now" : rv.unit === "week" ? "this week" : "today";
+    if (i === n - 1) return rv.unit === "hour" ? "现在" : rv.unit === "week" ? "本周" : "今天";
     if (rv.unit === "hour") { const h = new Date(b.at).getHours(); return h % 6 === 0 ? clock(b.at) : null; }
     if (rv.id === "week") return short(b.at);
-    // Not so near the last that it runs into "this week", which ends with its bar.
+    // Not so near the last that it runs into "本周", which ends with its bar.
     return (n - 1 - i) % 7 === 0 && (rv.unit !== "week" || n - 1 - i >= 10) ? date(b.at) : null;
   }
 
@@ -1602,7 +1649,7 @@ export default class Usage extends View {
   }
 
   projects(t, rv, lay) {
-    const el = v_flex().w(lay.three ? "36%" : "50%").min_w(0).h_full().pl(PAD).pr(16).pt(14).child(this.title("Projects", null, t));
+    const el = v_flex().w(lay.three ? "36%" : "50%").min_w(0).h_full().pl(PAD).pr(16).pt(14).child(this.title("项目", null, t));
     const list = v_flex().id("usage-projects").flex_1().min_h(0).overflow_y_scroll().track_scroll(this.projectsScroll)
       .on_hover((on, cx) => { if (!on && this.hoverProject && !this.hoverRuler) { this.hoverProject = null; cx.notify(); } });
     if (!rv || !rv.projects.length) return el.child(this.contain("usage-projects-wheel", list, this.projectsScroll));
@@ -1638,7 +1685,7 @@ export default class Usage extends View {
       list.child(div().id("usage-more").flex_none().h(ROW_H).px(6).rounded(4).flex().items_center().cursor_pointer().text_size(LABEL).text_color(t.muted)
         .hover((st) => st.bg(t.hover).text_color(t.foreground))
         .on_click((_e, cx) => { this.open = !this.open; cx.notify(); })
-        .child(this.open ? "fewer" : `${more.length} more, ${tokens(T)} tokens`));
+        .child(this.open ? "收起" : `另有 ${more.length} 个，共 ${tokens(T)} token`));
     }
     return el.child(this.contain("usage-projects-wheel", list, this.projectsScroll));
   }
@@ -1663,8 +1710,8 @@ export default class Usage extends View {
     if (this.snap?.hasTop) {
       el.child(div().h(12).flex_none());
       // "All" has no sessions older than the collector's 31 days.
-      el.child(this.title(rv.id === "all" ? "Biggest sessions, last 31 days" : "Biggest sessions", null, t));
-      if (!rv.biggest?.length) el.child(div().h(ROW_H).text_size(BODY).text_color(t.dim).child("None in this range"));
+      el.child(this.title(rv.id === "all" ? "高消耗会话（近 31 天）" : "高消耗会话", null, t));
+      if (!rv.biggest?.length) el.child(div().h(ROW_H).text_size(BODY).text_color(t.dim).child("这段时间没有会话"));
       // As many whole rows as the column holds under the bars, SESSION_GAP apart.
       const left = lay.lower - 14 - (BARS_H + 16 + (rv.older ? 19 : 0)) - 12 - 28 - 4;
       const room = Math.floor((left + SESSION_GAP) / (SESSION_H + SESSION_GAP));
@@ -1672,10 +1719,10 @@ export default class Usage extends View {
       const today = localMidnight(now), yesterday = localMidnight(today - 12 * HOUR_MS);
       (rv.biggest ?? []).slice(0, Math.max(1, room)).forEach((s, i) => {
         const d = localMidnight(s.last);
-        const day = d === today ? "today" : d === yesterday ? "yesterday" : now - s.last < 6 * 86_400_000 ? short(s.last) : date(s.last);
+        const day = d === today ? "今天" : d === yesterday ? "昨天" : now - s.last < 6 * 86_400_000 ? short(s.last) : date(s.last);
         const bits = [this.name(s.p), day];
-        if (s.sub > 0.5) bits.push("mostly subagents");
-        const title = s.title ? (this.hidden() ? alias.title(s.title) : s.title) : s.agent === "codex" ? "Codex session" : "Untitled session";
+        if (s.sub > 0.5) bits.push("主要由子 agent 消耗");
+        const title = s.title ? (this.hidden() ? alias.title(s.title) : s.title) : s.agent === "codex" ? "Codex 会话" : "未命名会话";
         el.child(v_flex().flex_none().h(SESSION_H).when(i > 0, (d) => d.mt(SESSION_GAP))
           .child(h_flex().gap(8).items_center().text_size(BODY).line_height(1.3)
             .child(div().flex_1().min_w(0).truncate().child(title))
@@ -1683,7 +1730,7 @@ export default class Usage extends View {
             .child(div().w(USD_W).flex_none().text_right().font_family(MONO).text_color(t.dim).child(s.cost > 0 ? money(s.cost, s.est) : "")))
           .child(h_flex().gap(5).items_center().text_size(LABEL).line_height(1.3).text_color(t.muted)
             .child(agentIcon(s.agent ?? "claude", 11))
-            .child(div().min_w(0).truncate().child(bits.filter(Boolean).join(", ")))));
+            .child(div().min_w(0).truncate().child(bits.filter(Boolean).join(" · ")))));
       });
     }
     return el;
@@ -1746,7 +1793,7 @@ export default class Usage extends View {
     if (rv.older) {
       const o = rv.older;
       el.child(div().mt(2).text_size(LABEL).text_color(t.muted).truncate().child(
-        `Before ${o.before ? date(o.before) : "the first transcript"}: ${commas(o.msgs)} messages, ${commas(o.sessions)} sessions${o.since ? ` since ${date(o.since)}` : ""}`));
+        `${o.before ? date(o.before) : "最早的对话记录"}之前：${o.since ? `自 ${date(o.since)} 起 ` : ""}${commas(o.msgs)} 条消息、${commas(o.sessions)} 个会话`));
     }
     return el;
   }
@@ -1783,7 +1830,7 @@ export default class Usage extends View {
     const el = v_flex().id("usage-models-col").min_w(0).pt(14)
       .when(three, (d) => d.w("28%").h_full().pl(16).pr(PAD))
       .when(!three, (d) => d.w("50%").pl(PAD).pr(16));
-    el.child(this.title("Models", null, t));
+    el.child(this.title("模型", null, t));
     if (!rv) return el;
     // The models scroll inside what is left (three columns); every share is of all the range's tokens.
     const list = three ? v_flex().id("usage-models").flex_1().min_h(0).overflow_y_scroll().track_scroll(this.modelsScroll).pb(6) : v_flex().flex_none();
@@ -1802,14 +1849,14 @@ export default class Usage extends View {
       const fold = small.length >= 2;
       for (const m of fold ? ms.filter((x, i) => i === 0 || x.share >= 0.01) : ms) {
         list.child(this.barRow(t, {
-          name: [div().min_w(0).truncate().child(m.name), ...(m.priced ? [] : [div().flex_none().text_size(LABEL).text_color(t.dim).child("no price")])],
+          name: [div().min_w(0).truncate().child(m.name), ...(m.priced ? [] : [div().flex_none().text_size(LABEL).text_color(t.dim).child("无价格")])],
           indent: CHILD, bar: m.share / top, part: m.share,
         }));
       }
       if (fold) {
         const sum = small.reduce((a, m) => a + m.share, 0);
         list.child(div().flex_none().h(ROW_H).pl(CHILD).flex().items_center().text_size(LABEL).text_color(t.dim)
-          .child(`${small.length} more, ${sum < 0.01 ? "<1%" : share(sum)}`));
+          .child(`另有 ${small.length} 个，共 ${sum < 0.01 ? "<1%" : share(sum)}`));
       }
     };
     group("claude", rv.cgroup, rv.claude);
@@ -1830,7 +1877,7 @@ export default class Usage extends View {
       .when(pinned, (d) => d.pt(10).pb(10).border_t(1).border_color(t.border))
       .when(!pinned, (d) => d.w("50%").min_w(0).pl(16).pr(PAD).pt(14));
     const ms = rv?.machines ?? [];
-    el.child(this.title("Machines", null, t));
+    el.child(this.title("机器", null, t));
     if (!rv) return el;
     const topM = Math.max(...ms.map((m) => m.T), 1);
     const seen = new Set();
@@ -1844,7 +1891,7 @@ export default class Usage extends View {
         const name = [
           boxes ? svg(shut ? CHEVRON.shut : CHEVRON.open).size(10).flex_none().text_color(t.dim) : div().w(10).flex_none(),
           div().min_w(0).truncate().font_semibold().child(this.machineName(m.m)),
-          ...(boxes && shut ? [div().flex_none().text_size(LABEL).text_color(t.dim).child(`${boxes} ${boxes === 1 ? "container" : "containers"}`)] : []),
+          ...(boxes && shut ? [div().flex_none().text_size(LABEL).text_color(t.dim).child(`${boxes} 个容器`)] : []),
         ];
         const row = this.barRow(t, { id: boxes ? `usage-fold-${id}` : null, name, indent: 0, bar: m.T / topM, T: m.T, part: m.share });
         if (boxes) row.px(4).mx(-4).rounded(4).cursor_pointer().hover((st) => st.bg(t.hover)).on_click((_e, cx) => this.fold(id, cx));
@@ -1852,7 +1899,7 @@ export default class Usage extends View {
         return;
       }
       if (this.folds[`machine:${m.m || "here"}`]) return;
-      const name = [div().min_w(0).truncate().child(this.hidden() ? alias.project(m.box) : m.box), div().flex_none().text_size(LABEL).text_color(t.dim).child("container")];
+      const name = [div().min_w(0).truncate().child(this.hidden() ? alias.project(m.box) : m.box), div().flex_none().text_size(LABEL).text_color(t.dim).child("容器")];
       // One indent further than a model row: a machine has no icon, so its name is at CHILD.
       el.child(this.barRow(t, { name, indent: 2 * CHILD, bar: m.T / topM, T: m.T, part: m.share }));
     });
@@ -1860,39 +1907,38 @@ export default class Usage extends View {
       if (seen.has(st.name)) continue;
       el.child(h_flex().flex_none().h(ROW_H).gap(10).pl(CHILD).items_center().text_size(BODY)
         .child(div().flex_1().truncate().font_semibold().child(this.machineName(st.name)))
-        .child(div().text_color(t.dim).child(st.ok ? "idle" : "unreachable")));
+        .child(div().text_color(t.dim).child(st.ok ? "空闲" : "连不上")));
     }
     // Docker or OrbStack did not answer: no dev container was read there.
     const docker = Object.entries(this.snap.docker ?? {}).filter(([, v]) => v !== "ok" && v !== "absent");
     for (const [m, v] of docker) {
-      el.child(div().text_size(LABEL).text_color(t.dim).mt(2).child(`${this.machineName(m)}: ${v === "timeout" ? "Docker did not answer" : `Docker failed: ${v}`}`));
+      el.child(div().text_size(LABEL).text_color(t.dim).mt(2).child(`${this.machineName(m)}：${v === "timeout" ? "Docker 没有响应" : `Docker 出错：${v}`}`));
     }
-    if (!docker.length && this.snap.blocked) el.child(div().text_size(LABEL).text_color(t.dim).mt(2).child("OrbStack did not answer"));
+    if (!docker.length && this.snap.blocked) el.child(div().text_size(LABEL).text_color(t.dim).mt(2).child("OrbStack 没有响应"));
     if (this.hasSettings && (docker.length || this.snap.blocked)) {
       el.child(v_flex().mt(6).gap(3).text_size(LABEL)
-        .child(div().text_color(t.muted).child("Don’t use devcontainers for Claude Code or Codex? Turn off Collect devcontainer usage in Power Tools Settings → Agent Usage."))
+        .child(div().text_color(t.muted).child("不在 devcontainer 里用 Claude Code 或 Codex？可在 Power Tools Settings → Agent Usage 里关掉 Collect devcontainer usage。"))
         .child(div().id("usage-open-settings").self_start().text_color(t.accent).cursor_pointer()
           .hover(s => s.text_color(t.foreground))
           .on_click(() => openOverlay({ mod: SETTINGS_MOD, kind: "dialog", width: 880, props: { section: "usage" } }))
-          .child("Open settings")));
+          .child("打开设置")));
     }
     if (rv.sub !== null && rv.sub !== undefined) {
       el.child(h_flex().flex_none().mt(4).text_size(BODY).text_color(t.muted)
-        .child(div().child("Subagents: "))
-        .child(div().font_family(MONO).text_color(t.foreground).child(share(rv.sub)))
-        .child(div().child(" of the tokens")));
+        .child(div().child("子 agent 占全部 token 的 "))
+        .child(div().font_family(MONO).text_color(t.foreground).child(share(rv.sub))));
     }
     return el;
   }
 
   // ---------------------------------------------------------------- the year
 
-  // "less ▢▢▢▢▢ more": the five steps of a heat map.
+  // "少 ▢▢▢▢▢ 多": the five steps of a heat map.
   heatKey(t, cell) {
     return h_flex().flex_none().gap(2).items_center().text_size(LABEL).text_color(t.dim)
-      .child(div().mr(3).child("less"))
+      .child(div().mr(3).child("少"))
       .children(STEPS.map((a) => div().size(cell).flex_none().bg(fade(t.accent, a))))
-      .child(div().ml(3).child("more"));
+      .child(div().ml(3).child("多"));
   }
 
   // Cells drawn as shapes, one per step: made once per data version and pitch. `split`: the
@@ -1936,7 +1982,7 @@ export default class Usage extends View {
     const months = div().relative().h(15).ml(YEAR_LABELS).w(gridW);
     for (const [c, name] of y.months) months.child(div().absolute().left(colX(c)).top(0).text_size(LABEL - 1).text_color(t.dim).child(name));
     const days = div().relative().w(YEAR_LABELS).h(pitch * 7).flex_none();
-    for (const [r, d] of [[0, "Mon"], [2, "Wed"], [4, "Fri"]]) days.child(div().absolute().left(0).top(r * pitch + cell / 2 - 7).text_size(LABEL - 1).text_color(t.dim).child(d));
+    for (const [r, d] of [[0, "周一"], [2, "周三"], [4, "周五"]]) days.child(div().absolute().left(0).top(r * pitch + cell / 2 - 7).text_size(LABEL - 1).text_color(t.dim).child(d));
     const cells = div().id("usage-year-cells").relative().w(gridW).h(pitch * 7).flex_none()
       .on_mouse_move((e, cx) => {
         const z = this.zoom();
@@ -1958,15 +2004,15 @@ export default class Usage extends View {
     // The title and the records.
     const rec = y.records;
     const groups = this.earlierGroups();
-    const recs = v_flex().min_w(0).child(this.title("The year", null, t))
+    const recs = v_flex().min_w(0).child(this.title("近一年", null, t))
       .when(groups.length > 0, (d) => d.w(RECORDS_W).flex_none())
       .when(!groups.length, (d) => d.flex_1());
     const line = (label, value) => recs.child(h_flex().h(ROW_H).items_center().text_size(BODY)
       .child(div().flex_1().text_color(t.dim).child(label)).child(div().font_family(MONO).child(value)));
     if (rec) {
-      line("Busiest day", rec.busiest ? `${date(rec.busiest.day)}, ${tokens(rec.busiest.T)}` : "—");
-      line("Active days", rec.days ? `${rec.active} of ${rec.days}` : "—");
-      line("Longest streak", `${rec.streak} ${rec.streak === 1 ? "day" : "days"}`);
+      line("用量最多的一天", rec.busiest ? `${date(rec.busiest.day)} · ${tokens(rec.busiest.T)}` : "—");
+      line("有用量的天数", rec.days ? `${rec.active} / ${rec.days}` : "—");
+      line("最长连续天数", `${rec.streak} 天`);
     }
     // The earlier weeks, per agent, once there are any: to the right edge. One agent's bars are
     // twice as tall, so the block is as tall with one agent as with two.
@@ -1974,8 +2020,8 @@ export default class Usage extends View {
     if (groups.length) {
       // The hovered week's days and peak, at the title's right end: a line reserved already.
       const hw = this.hoverWeek;
-      const said = hw ? `${groups.length > 1 ? `${AGENTS[hw.agent]}, ` : ""}${weekSpan(hw.resets)}: ${hw.peak >= 100 ? "ran dry" : `${Math.round(hw.peak)}%`}` : null;
-      ew = v_flex().flex_1().min_w(0).child(this.title("Earlier weeks", said, t));
+      const said = hw ? `${groups.length > 1 ? `${AGENTS[hw.agent]} · ` : ""}${weekSpan(hw.resets)}：${hw.peak >= 100 ? "用完了" : `用到 ${Math.round(hw.peak)}%`}` : null;
+      ew = v_flex().flex_1().min_w(0).child(this.title("过往各周", said, t));
       const h = groups.length === 1 ? 2 * EARLIER_H + 8 : groups.length === 2 ? EARLIER_H : Math.max(16, Math.floor((2 * EARLIER_H + 8 - (groups.length - 1) * 6) / groups.length));
       // One pitch for both rows, from the room between the label and the percentage and the
       // longer row, so the rows' weeks line up from the newest.
@@ -2027,11 +2073,11 @@ export default class Usage extends View {
   dayWords(y, i) {
     const d = shiftDay(y.first, i);
     const v = y.vals[i];
-    const name = `${WEEKDAYS[new Date(d).getDay()]} ${date(d)}`;
-    if (!v) return `${name}: no record`;
+    const name = `${date(d)} ${WEEKDAYS[new Date(d).getDay()]}`;
+    if (!v) return `${name}：无记录`;
     const [T, cost, msgs] = v;
-    if (msgs) return `${date(d)}: ${commas(msgs)} messages`;
-    return `${name}: ${tokens(T)} tokens${cost > 0 ? `, ${money(cost)}` : ""}`;
+    if (msgs) return `${date(d)}：${commas(msgs)} 条消息`;
+    return `${name}：${tokens(T)} token${cost > 0 ? `，${money(cost)}` : ""}`;
   }
 
   // ---------------------------------------------------------------- the layout
@@ -2045,8 +2091,9 @@ export default class Usage extends View {
   fit() {
     const W = this.dims?.width ?? 1280, H = this.dims?.height ?? 1040;
     const clamp = (v, a, b) => Math.max(a, Math.min(b, Math.round(v)));
-    const n = this.snap ? this.reading().rulers.length : 2;
-    const rulersH = n ? n * RULER_H + (n - 1) * RULER_GAP : NAME_H;
+    const rd = this.snap ? this.reading() : null;
+    const n = rd ? rd.rulers.length : 2;
+    const rulersH = n ? n * RULER_H + (n - 1) * RULER_GAP : rd && (rd.hiddenRulers || this.prefs().rulers === "off") ? 0 : NAME_H;
     const earlier = this.earlierGroups().length > 0;
     const yearOne = W >= YEAR_ONE_ROW;
     const inner = W - 2 * PAD;
@@ -2064,7 +2111,7 @@ export default class Usage extends View {
     const stackNotes = W < WIDE_CHARTS && verdictCount > 1;
     const multiRowNotes = !stackNotes && verdictCount >= 3;
     const headlineH = stackNotes ? Math.max(STACKED_HEADLINE_H, verdictCount * 54) : multiRowNotes ? 124 : HEADLINE_H;
-    const prefsH = this.showPrefs ? (W >= 1060 ? 74 : 104) : 0;
+    const prefsH = this.showPrefs ? (this.prefsH ?? this.prefsGuess(W)) : 0;
     const one = HEAD_H + prefsH + headlineH + rulersH + CHART_FIXED + burnH(burn) + (this.failed ? 36 : 0);
     const spare = H - one - 1 - TOOLBAR_H - yearH;
     let chart, lower;
@@ -2098,6 +2145,7 @@ export default class Usage extends View {
 
   render(cx) {
     if (this.glance) return this.glance.render(cx);
+    if (this.menu) return this.menu.render(cx);
     const t0 = Date.now();
     const el = this.draw(cx);
     this.drawMost = Math.max(this.drawMost, Date.now() - t0);
@@ -2128,7 +2176,7 @@ export default class Usage extends View {
         .child(div().id("usage-retry").px(8).py(3).rounded(5).cursor_pointer().text_color(t.muted)
           .hover((st) => st.bg(t.hover).text_color(t.foreground))
           .on_click((_e, cx) => cx.spawn(async (cx) => this.collect(cx)))
-          .child("Try again")));
+          .child("重试")));
     }
     // Zone one: will it last.
     body.child(this.headline(t, lay));

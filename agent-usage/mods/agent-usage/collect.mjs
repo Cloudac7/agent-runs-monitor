@@ -1233,7 +1233,7 @@ function claudeLimits(home) {
     week = { pct: r.pct, resets, samples: r.samples, trail: [], restarts: [] };
   }
   // `obs` is the history step's (claudeWeek) and is taken out before printing.
-  return { at: Math.round(st.mtimeMs), fiveHour, week, weeks: [], obs };
+  return { at: Math.round(st.mtimeMs), fiveHour, week, weeks: [], obs: { week: obs, fiveResetAt: ms(c.five?.resetAt) } };
 }
 
 // The statusline's `week.seen`: { session id: [its last reading, when it moved there] }.
@@ -1343,14 +1343,15 @@ function claudeWeek(l, limits, now = Date.now()) {
   if (!l.claudeWeeks || typeof l.claudeWeeks !== 'object') l.claudeWeeks = {};
   if (!l.claudeChecks || typeof l.claudeChecks !== 'object') l.claudeChecks = {};
   const weeks = l.claudeWeeks, checks = l.claudeChecks;
+  const { week: obs, fiveResetAt } = limits.obs;
   let key = null, changed = false;
-  if (limits.week && limits.week.resets !== null && limits.obs) {
+  if (limits.week && limits.week.resets !== null && obs) {
     key = String(limits.week.resets);
     const ck = checks[key] && typeof checks[key] === 'object' ? checks[key] : {};
     const p = ck.pend;
     const pend = p && typeof p === 'object' && (p.dir === 'down' || p.dir === 'up') && [p.at, p.pct, p.last].every(Number.isFinite) ? p : null;
     const prevSeen = ck.seen && typeof ck.seen === 'object' ? seenMap(ck.seen) : null;
-    const r = claudeStep({ trail: pairs(weeks[key]), restarts: pairs(ck.restarts), pend, seen: prevSeen }, limits.obs);
+    const r = claudeStep({ trail: pairs(weeks[key]), restarts: pairs(ck.restarts), pend, seen: prevSeen }, obs);
     if (JSON.stringify(r.trail) !== JSON.stringify(weeks[key])) { weeks[key] = r.trail; changed = true; }
     const next = r.restarts.length || r.pend || r.seen ? { restarts: r.restarts, pend: r.pend, ...(r.seen ? { seen: r.seen } : {}) } : undefined;
     if (JSON.stringify(next) !== JSON.stringify(checks[key])) {
@@ -1365,34 +1366,39 @@ function claudeWeek(l, limits, now = Date.now()) {
   for (const k of Object.keys(checks)) if (!(k in weeks)) { delete checks[k]; changed = true; }
   // The earlier windows, newest first: the highest reading each reached.
   limits.weeks = earlierWeeks(weeks, key);
-  if (limits.fiveHour && fiveHourTrack(l, 'claude5h', limits.fiveHour, limits.at ?? now, now)) changed = true;
+  if (limits.fiveHour && fiveHourTrack(l, 'claude5h', limits.fiveHour, limits.at ?? now, now, { monotonic: true, resetAt: fiveResetAt })) changed = true;
   return { key, changed };
 }
 
 // Tracks a 5-hour quota window's 1-minute sample series in limits.json so 5h line charts
 // reflect real usage over the 5h window.
-function fiveHourTrack(l, storeKey, fh, at, now) {
-  if (!fh || typeof fh.pct !== 'number' || !Number.isFinite(fh.resets) || fh.resets <= now) return false;
+function fiveHourTrack(l, storeKey, fh, at, now, { monotonic = false, resetAt = null } = {}) {
+  if (!fh || !Number.isFinite(fh.pct) || !Number.isFinite(fh.resets) || fh.resets <= now) return false;
   if (!l[storeKey] || typeof l[storeKey] !== 'object') l[storeKey] = {};
   const store = l[storeKey];
-  const winStart = fh.resets - FIVE_HOUR_MS;
+  const winStart = Math.max(fh.resets - FIVE_HOUR_MS, resetAt ?? -Infinity);
   const k = Object.keys(store).find((x) => Math.abs(Number(x) - fh.resets) <= SHORT_JITTER_MS) ?? String(fh.resets);
-  const byMin = new Map();
-  const add = (ts, pct) => {
-    if (!Number.isFinite(ts) || !Number.isFinite(pct) || ts < winStart || ts > fh.resets) return;
-    const min = Math.floor(ts / 60000);
-    const prev = byMin.get(min);
-    if (!prev || ts >= prev[0]) byMin.set(min, [ts, pct]);
-  };
-  for (const [ts, pct] of pairs(store[k])) add(ts, pct);
-  for (const [ts, pct] of pairs(fh.samples)) add(ts, pct);
-  add(Number.isFinite(at) ? at : now, fh.pct);
-  const merged = [...byMin.values()].sort((a, b) => a[0] - b[0]);
+  const points = [...pairs(store[k]), ...pairs(fh.samples), [Number.isFinite(at) ? at : now, fh.pct]];
+  const merged = [];
+  for (const p of points.sort((a, b) => a[0] - b[0])) {
+    if (p[0] < winStart || p[0] > fh.resets) continue;
+    const last = merged.at(-1);
+    // Drop an idle Claude redraw before it can displace the peak of the same minute.
+    if (last && monotonic && p[1] < last[1]) continue;
+    if (last && Math.floor(p[0] / 60000) === Math.floor(last[0] / 60000)) merged.pop();
+    merged.push(p);
+  }
   let changed = false;
-  if (JSON.stringify(merged) !== JSON.stringify(store[k])) { store[k] = merged; changed = true; }
+  if (merged.length) {
+    fh.samples = merged;
+    if (monotonic) fh.pct = merged.at(-1)[1];
+    if (JSON.stringify(merged) !== JSON.stringify(store[k])) { store[k] = merged; changed = true; }
+  } else if (k in store) {
+    delete store[k];
+    changed = true;
+  }
   const keys = Object.keys(store).sort((a, b) => Number(a) - Number(b));
   while (keys.length > SHORT_WINDOWS) { delete store[keys.shift()]; changed = true; }
-  if (merged.length) fh.samples = merged;
   return changed;
 }
 
@@ -1424,7 +1430,6 @@ function parseAgyUsage(text, now) {
   const groups = j?.command?.data?.groups;
   if (!Array.isArray(groups)) return { gemini: null, agy3p: null };
   const pctOf = (rem) => (typeof rem === 'number' && Number.isFinite(rem) ? Math.max(0, Math.min(100, Math.round((1 - rem) * 1000) / 10)) : null);
-  const msOf = (s) => { const t = Date.parse(s); return Number.isFinite(t) ? t : null; };
   const out = { gemini: null, agy3p: null };
   for (const g of groups) {
     if (!g || !Array.isArray(g.buckets)) continue;
@@ -1436,8 +1441,8 @@ function parseAgyUsage(text, now) {
     for (const b of g.buckets) {
       if (!b || typeof b !== 'object') continue;
       const pct = pctOf(b.remaining_fraction);
-      const resets = msOf(b.reset_time);
-      if (pct === null || resets === null) continue;
+      const resets = Date.parse(b.reset_time);
+      if (pct === null || !Number.isFinite(resets) || resets <= 0 || resets <= now) continue;
       if (b.window === 'weekly' || /weekly/i.test(String(b.id || ''))) {
         week = { pct, resets, samples: [], trail: [], restarts: [] };
       } else if (b.window === '5h' || /5h/i.test(String(b.id || ''))) {
@@ -1479,27 +1484,24 @@ function agyWeek(l, weeksKey, samplesKey, shortKey, lim, now) {
   let key = null, changed = false;
   if (lim?.week && lim.week.pct !== null && lim.week.resets !== null) {
     key = Object.keys(weeks).find((x) => Math.abs(Number(x) - lim.week.resets) <= CODEX_JITTER_MS) ?? String(lim.week.resets);
-    const trail = pairs(weeks[key]);
+    const previous = pairs(weeks[key]);
     const pct = lim.week.pct;
     const restarts = [];
     let samples = pairs(sampleMap[key]).filter(([ts]) => ts >= now - CODEX_SAMPLE_MS && ts <= now);
-    const last = trail[trail.length - 1];
-    if (!last) {
-      trail.push([now, pct]);
-      samples = [[now, pct]];
-    } else if (pct <= last[1] - CHECK_POINTS) {
+    const last = previous.at(-1);
+    if (last && pct <= last[1] - CHECK_POINTS) {
       restarts.push([now, last[1]]);
-      trail.push([now, pct]);
-      samples = [[now, pct]];
-    } else {
-      if (pct > last[1]) {
-        if (Math.floor(now / 3600000) === Math.floor(last[0] / 3600000)) { last[0] = now; last[1] = pct; }
-        else trail.push([now, pct]);
-      }
-      const slast = samples[samples.length - 1];
-      if (slast && Math.floor(slast[0] / 60000) === Math.floor(now / 60000)) samples.pop();
-      samples.push([now, pct]);
+      samples = [];
     }
+    const slast = samples.at(-1);
+    if (slast && Math.floor(slast[0] / 60000) === Math.floor(now / 60000)) samples.pop();
+    samples.push([now, pct]);
+    // Include older trails: a large drop used to add a second point in the same hour.
+    const hourly = new Map();
+    for (const point of [...previous, [now, pct]].sort((a, b) => a[0] - b[0])) {
+      hourly.set(Math.floor(point[0] / 3600000), point);
+    }
+    const trail = [...hourly.values()];
     if (JSON.stringify(trail) !== JSON.stringify(weeks[key])) { weeks[key] = trail; changed = true; }
     if (JSON.stringify(samples) !== JSON.stringify(sampleMap[key])) { sampleMap[key] = samples; changed = true; }
     Object.assign(lim.week, { trail, samples, restarts });

@@ -59,7 +59,7 @@ test('scratch folders are one project; a name two machines share gets the machin
   assert.ok(data.projects[SCRATCH_KEY]);
   const as = Object.values(data.projects).filter((p) => p.name === 'a');
   assert.equal(as.length, 2);
-  assert.deepEqual(as.map((p) => p.dim).sort(), ['server', 'this Mac']);
+  assert.deepEqual(as.map((p) => p.dim).sort(), ['server', '本机']);
 });
 
 test('the week: the used band ends at the limit, the even pace runs 0 to 100', () => {
@@ -190,12 +190,28 @@ test('a reset inside the week: the curve holds until it, falls to the lower read
   assert.equal(flat.readings.every((r, i, a) => i === 0 || r[1] >= a[i - 1][1]), true);
 });
 
+test('Gemini and AGY 3P weekly bands follow each poll and meet the projection at 8.9%', () => {
+  const observed = [[now - 55 * 60_000, 9.6], [now - 44 * 60_000, 7.1], [now - 15 * 60_000, 8.9]];
+  for (const agent of ['gemini', 'agy3p']) {
+    const limit = { at: observed[2][0], week: { resets, pct: 8.9, trail: [observed[0]], samples: [observed[1]] } };
+    const rows = agent === 'gemini' ? [row({ d: day(0), h: 18, agent, project: '/fixtures/u/a' })] : [];
+    const d = prepare([{ machine: null, doc: { rows, limits: { [agent]: limit } } }], now);
+    const w = weekView(d, now, agent);
+    assert.deepEqual(w.readings, observed);
+    const top = w.tops.at(-1); // cumulative upper edge, including all bands
+    for (const [t, pct] of observed) assert.equal(top[w.times.indexOf(t)], pct);
+    assert.equal(w.pct, 8.9);
+    assert.equal(top.at(-1), 8.9);
+    assert.equal(w.projection[0][1], 8.9);
+  }
+});
+
 test('the home folder and folders holding projects join "Other folders"', () => {
   const rows = [row({ d: day(0), h: 10, project: '/fixtures/u', cost: 3 }), row({ d: day(0), h: 10, project: '/fixtures/workspace', cost: 4 }),
     row({ d: day(0), h: 10, project: '/fixtures/workspace/app', cost: 5 }), row({ d: day(0), h: 10, project: '/fixtures/workspace/site', cost: 1 }),
     row({ d: day(0), h: 10, project: '/fixtures/workspace/app/plugin', cost: 2 })];
   const d = prepare([{ machine: null, doc: { ...here, rows } }], now);
-  assert.equal(d.projects[SCRATCH_KEY].name, 'Other folders');
+  assert.equal(d.projects[SCRATCH_KEY].name, '其他文件夹');
   assert.ok(!d.projects['\n/fixtures/u'] && !d.projects['\n/fixtures/workspace']);
   // A project with one project inside it stays a project, and so does the one inside.
   assert.ok(d.projects['\n/fixtures/workspace/app'] && d.projects['\n/fixtures/workspace/app/plugin']);
@@ -266,7 +282,7 @@ test('the year: 53 weeks to this one, days ranked within their kind, the gap nam
   assert.equal(new Date(y.first).getDay(), 1);
   const gap = prepare([{ machine: null, doc: { ...here, rows: here.rows.filter((r) => r.d >= day(-1)), older: { activity: [{ date: dayString(now - 12 * 86_400_000), messageCount: 9, sessionCount: 1 }] } } }], now);
   const g = yearView(gap, now);
-  assert.equal(g.caption, "Before 23 Nov: Claude Code's message counts. 13\u201322 Nov: no record.");
+  assert.equal(g.caption, '11月23日之前按 Claude Code 的消息数计。11月13\u201322日无记录。');
   assert.equal(g.split, Math.floor(Math.round((new Date(2026, 10, 23).getTime() - g.first) / 86_400_000) / 7));
 });
 
@@ -300,7 +316,7 @@ test('model names', () => {
   assert.equal(modelName('claude-3-5-sonnet-20241022'), 'Sonnet 3.5');
   assert.equal(modelName('gpt-6.1-sol'), 'GPT-6.1 Sol');
   assert.equal(modelName('codex-auto-review'), 'Codex Auto Review');
-  assert.equal(modelName('unknown'), 'Unknown model');
+  assert.equal(modelName('unknown'), '未知模型');
 });
 
 test('tokens: a value that rounds to 1000 of a unit is said in the next one', () => {
@@ -309,6 +325,6 @@ test('tokens: a value that rounds to 1000 of a unit is said in the next one', ()
 });
 
 test('weekSpan: the days of a weekly window', () => {
-  assert.equal(weekSpan(new Date(2026, 10, 16, 6, 0).getTime()), '9–15 Nov');
-  assert.equal(weekSpan(new Date(2026, 11, 7, 6, 0).getTime()), '30 Nov – 6 Dec');
+  assert.equal(weekSpan(new Date(2026, 10, 16, 6, 0).getTime()), '11月9–15日');
+  assert.equal(weekSpan(new Date(2026, 11, 7, 6, 0).getTime()), '11月30日–12月6日');
 });

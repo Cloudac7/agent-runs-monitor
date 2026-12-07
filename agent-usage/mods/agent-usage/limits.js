@@ -7,41 +7,47 @@
 //   limitBlock() one limit: its percentage, the even-pace point, the verdict, the reset
 //   danger()     how bad a block is; byDanger() sorts blocks, the most in danger first
 //   verdict()    the dialog's two lines for one agent's weekly limit
-//   short()      the sidebar widget's few words
+//   short()      the sidebar widget's few words; widgetRows() its rows, by each agent's chosen window
 
 import { pace, verdict as gauge, burn, BURN_KEEP_MS, usableMsBetween, formatBudget, formatRate, WEEK_MS, HOUR_MS, USABLE_DAY_MS, localMidnight } from "./pace.js";
 
 const DAY_MS = 86_400_000;
-export const WEEKDAYS = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+export const WEEKDAYS = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"];
 const pad = (n) => (n < 10 ? "0" : "") + n;
 export const clock = (ms) => { const t = new Date(ms); return `${pad(t.getHours())}:${pad(t.getMinutes())}`; };
 
-// "today", "tomorrow" or the weekday.
+// "今天", "明天" or the weekday ("周五").
 export function dayWord(ms, now) {
   const d = localMidnight(ms), today = localMidnight(now);
-  if (d === today) return "today";
+  if (d === today) return "今天";
   const next = new Date(today); next.setDate(next.getDate() + 1);
-  if (d === next.getTime()) return "tomorrow";
+  if (d === next.getTime()) return "明天";
   return WEEKDAYS[new Date(ms).getDay()];
 }
-// "Fri 11:32", or "today 11:32".
+// "周五 11:32", or "今天 11:32".
 export function shortWhen(ms, now) {
-  const w = dayWord(ms, now);
-  return `${w === "today" || w === "tomorrow" ? w : w.slice(0, 3)} ${clock(ms)}`;
+  return `${dayWord(ms, now)} ${clock(ms)}`;
 }
-// "3d 19h", "5h 12m", "40m".
+// "3 天 19 小时", "5 小时 12 分", "40 分钟".
 export function span(ms) {
   const m = Math.max(0, Math.floor(ms / 60_000)), d = Math.floor(m / 1440), h = Math.floor((m % 1440) / 60);
-  return d > 0 ? `${d}d ${h}h` : h > 0 ? `${h}h ${m % 60}m` : `${m % 60}m`;
+  return d > 0 ? `${d} 天 ${h} 小时` : h > 0 ? `${h} 小时 ${m % 60} 分` : `${m % 60} 分钟`;
 }
-// A span as said aloud: to the hour ("1d 21h", "5h"), with minutes under three hours ("2h 20m").
+// A span as said aloud: to the hour ("1 天 21 小时", "5 小时"), with minutes under three hours
+// ("2 小时 20 分").
 export function dur(ms) {
   if (ms < 3 * HOUR_MS) {
     const m = Math.max(0, Math.round(ms / 60_000)), h = Math.floor(m / 60);
-    return h > 0 ? (m % 60 ? `${h}h ${m % 60}m` : `${h}h`) : `${m}m`;
+    return h > 0 ? (m % 60 ? `${h} 小时 ${m % 60} 分` : `${h} 小时`) : `${m} 分钟`;
   }
   const h = Math.round(ms / HOUR_MS), d = Math.floor(h / 24);
-  return d > 0 ? (h % 24 ? `${d}d ${h % 24}h` : `${d}d`) : `${h}h`;
+  return d > 0 ? (h % 24 ? `${d} 天 ${h % 24} 小时` : `${d} 天`) : `${h} 小时`;
+}
+// A window's tag in labels: "周", "5h", or a shorter Codex window's own length ("1h", "30m").
+export function windowTag(windowMs) {
+  if (windowMs >= DAY_MS) return "周";
+  const m = Math.round(windowMs / 60_000);
+  return m % 60 === 0 ? `${m / 60}h` : `${m}m`;
 }
 
 // A run-out time moves by many minutes between readings: it is said to the half hour.
@@ -56,8 +62,11 @@ export function dryAt(ms) { return Math.round(ms / HALF_HOUR) * HALF_HOUR; }
 export function fromCache(text) {
   let c;
   try { c = JSON.parse(text); } catch { return null; }
-  if (!c || typeof c !== "object" || typeof c.sevenDay !== "number") return null;
+  if (!c || typeof c !== "object") return null;
   const ms = (x) => { if (x === null || x === undefined) return null; const t = typeof x === "number" ? x : Date.parse(x); return Number.isFinite(t) ? t : null; };
+  const fiveHour = fiveFromCache(c, ms);
+  // A five-hour reading stands without a weekly one.
+  if (typeof c.sevenDay !== "number") return fiveHour ? { pct: null, resets: null, samples: [], fiveHour } : null;
   const resets = ms(c.sevenDayResets);
   let pct = c.sevenDay;
   const w = c.week && typeof c.week === "object" ? c.week : null;
@@ -68,8 +77,22 @@ export function fromCache(text) {
     if (w && ms(w.resets) === resets && typeof w.peak === "number") pct = Math.max(pct, w.peak);
     for (const s of samples) pct = Math.max(pct, s[1]);
   }
-  const fiveHour = typeof c.fiveHour === "number" ? { pct: c.fiveHour, resets: ms(c.fiveHourResets) } : null;
   return { pct, resets, samples, fiveHour };
+}
+
+// The five-hour reading of the cache: the highest of its reading and its samples of the same
+// window. A statusline from before the five-hour guard wrote whatever the last session held,
+// an idle session's lower reading too; the samples kept the window's real ones.
+function fiveFromCache(c, ms) {
+  if (typeof c.fiveHour !== "number") return null;
+  const resets = ms(c.fiveHourResets);
+  let pct = c.fiveHour;
+  if (resets !== null && Array.isArray(c.fiveHourSamples)) {
+    for (const s of c.fiveHourSamples) {
+      if (Array.isArray(s) && Number.isFinite(s[0]) && Number.isFinite(s[1]) && s[0] >= resets - 5 * HOUR_MS && s[0] <= resets) pct = Math.max(pct, s[1]);
+    }
+  }
+  return { pct, resets };
 }
 
 // The widget's Codex, by collect.mjs's rules: readings of a window whose resets are this close
@@ -170,13 +193,12 @@ export function limitBlock(pct, resets, windowMs, now) {
   return { pct, resets, start, even, diff: Math.round(pct - even), level, pace: p };
 }
 
-// "23 points over an even pace".
-// "17 points over pace", "36 under pace", "on pace" (within one point).
+// "高于匀速 17 个百分点", "低于匀速 36 个百分点", "与匀速持平" (within one point).
 export function paceWords(b) {
   const d = b.diff;
-  if (Math.abs(d) <= 1) return "on pace";
+  if (Math.abs(d) <= 1) return "与匀速持平";
   const n = Math.abs(d);
-  return d > 0 ? `${n} points over pace` : `${n} under pace`;
+  return d > 0 ? `高于匀速 ${n} 个百分点` : `低于匀速 ${n} 个百分点`;
 }
 
 // The week's average per usable day, with the statusline's floor of one usable day.
@@ -204,81 +226,137 @@ export function byDanger(list, get = (x) => x.block ?? x) {
 }
 
 // One weekly ruler's forecast, using the same recent pace as its chart. "Pace" is the ruler's even
-// line only ("3 points over pace"): the projection is said as "heading for", because in the week's
-// first usable day perDay() counts what was used as a whole day, and the projection can be far under
+// line only ("高于匀速 3 个百分点"): the projection is said as "预计用到", because in the week's first
+// usable day perDay() counts what was used as a whole day, and the projection can be far under
 // 100% while the ruler is over its even line. The second line then says so.
 export function verdict(name, b, burst, now) {
   if (b.pace.state === "out") {
-    return { one: `${name}'s week is dry.`, two: `Resets ${dayWord(b.resets, now)} ${clock(b.resets)}, in ${dur(b.resets - now)}.` };
+    return { one: `${name} 周额度已用完。`, two: `${dayWord(b.resets, now)} ${clock(b.resets)} 恢复，还有 ${dur(b.resets - now)}。` };
   }
   const p = b.pace;
   let detail;
   if (burst) {
-    const time = shortWhen(burst.runsOutAt, now).replace(/^today /, "");
-    detail = `Last hour ${formatRate(burst.perHour)}%/h, dry by ${time} at that rate.`;
+    const time = shortWhen(burst.runsOutAt, now).replace(/^今天 /, "");
+    detail = `近 1 小时 ${formatRate(burst.perHour)}%/h，照此速度 ${time} 用完。`;
   } else {
     const rate = formatRate(perDay(b.pct, b.resets, now));
-    detail = firstDay(b.resets, now) ? `${rate}% so far, counted as a whole day's use.` : `Using ${rate}% a day.`;
-    if (p.budgetPerDay != null) detail += ` ${b.level === "ok" ? "Up to " : ""}${formatBudget(p.budgetPerDay)}% would last.`;
+    detail = firstDay(b.resets, now) ? `目前已用 ${rate}%，按一整天计。` : `每天用 ${rate}%。`;
+    if (p.budgetPerDay != null) {
+      const budget = formatBudget(p.budgetPerDay);
+      detail += b.level === "ok" ? `每天不超过 ${budget}% 就够用。` : `每天要控制在 ${budget}% 以内才够用。`;
+    }
   }
   if (p.runsOutAt) {
     const r = dryAt(p.runsOutAt);
-    return { one: `${name} runs ${short(b, now)}.`, two: `${dur(b.resets - r)} before reset. ${detail}` };
+    return { one: `${name} 预计${shortWhen(r, now)} 左右用完。`, two: `比重置早 ${dur(b.resets - r)}。${detail}` };
   }
-  return { one: `${name} is heading for ${Math.round(p.projected)}%.`, two: detail };
+  return { one: `${name} 预计用到 ${Math.round(p.projected)}%。`, two: detail };
 }
 
-// The sidebar widget's words: "dry Fri ~11:30", "tight: heading for 97%", "heading for 86%",
-// "dry until Sun 06:00".
+// "周五约 11:30": a run-out time, said to the half hour (dryAt) with its day.
+function dryWords(ms, now) {
+  const [day, time] = shortWhen(ms, now).split(" ");
+  return `${day}约 ${time}`;
+}
+
+// The sidebar widget's words, short enough for its footer: "周五约 11:30 用完", "偏紧：预计用到
+// 97%", "预计用到 86%", "周日 06:00 恢复" (dry until then).
 export function short(b, now) {
-  if (!b) return "No reading yet";
+  if (!b) return "暂无数据";
   const p = b.pace;
-  if (p?.state === "out") return `dry until ${shortWhen(b.resets, now)}`;
-  if (p?.runsOutAt) { const w = shortWhen(dryAt(p.runsOutAt), now).split(" "); return `dry ${w[0]} ~${w[1]}`; }
-  if (b.level === "tight") return `tight: heading for ${Math.round(p.projected)}%`;
-  return `heading for ${Math.round(p?.projected ?? b.pct)}%`;
+  if (p?.state === "out") return `${shortWhen(b.resets, now)} 恢复`;
+  if (p?.runsOutAt) return `${dryWords(dryAt(p.runsOutAt), now)} 用完`;
+  if (b.level === "tight") return `偏紧：预计用到 ${Math.round(p.projected)}%`;
+  return `预计用到 ${Math.round(p?.projected ?? b.pct)}%`;
 }
 
-// One forecast per agent in sidebar order. Each speaks for that agent's most urgent window.
-export function widgetRows(claude, codex, now, extra = {}) {
-  const blocks = [];
-  const add = (agent, label, x, windowMs) => {
-    const b = x ? limitBlock(x.pct, x.resets, windowMs, now) : null;
-    if (b) blocks.push({ agent, label, weekly: windowMs === WEEK_MS, b });
+const WIDGET_AGENTS = ["claude", "codex", "gemini", "agy3p"];
+const WIDGET_NAMES = { claude: "Claude", codex: "Codex", gemini: "Gemini", agy3p: "AGY 3P" };
+// A reading older than this is said as its time, and drawn dim.
+const STALE_MS = 6 * HOUR_MS;
+
+// The sidebar widget's rows, one per agent in sidebar order, by `modes` ({ agent: mode }, each
+// "auto" when missing): "auto" speaks for the agent's most urgent window; "5h" and "week" for that
+// window, a row with no reading (`missing`) when there is none, and a `warn` when the other window
+// runs dry before its reset; "both" is one row with both windows as `parts` (the short one first);
+// "off" leaves the agent out. `primary`: the most urgent window shown (a part's row has it too).
+// Each window: { key, agent, kind ("week" | "5h"), tag, label, weekly, pct, even, level, old,
+// words, rate, missing }.
+export function widgetRows(claude, codex, now, extra = {}, modes = {}) {
+  const windows = {
+    claude: [claude, claude?.fiveHour, 5 * HOUR_MS],
+    codex: [codex?.week, codex?.short, codex?.short?.windowMs ?? 5 * HOUR_MS],
+    gemini: [extra?.gemini, extra?.gemini?.fiveHour, 5 * HOUR_MS],
+    agy3p: [extra?.agy3p, extra?.agy3p?.fiveHour, 5 * HOUR_MS],
   };
-  add("claude", "Claude", claude, WEEK_MS);
-  add("claude", "Claude 5h", claude?.fiveHour, 5 * HOUR_MS);
-  add("codex", "Codex", codex?.week, WEEK_MS);
-  if (codex?.short) add("codex", `Codex ${dur(codex.short.windowMs)}`, codex.short, codex.short.windowMs);
-  add("gemini", "Gemini", extra?.gemini, WEEK_MS);
-  add("gemini", "Gemini 5h", extra?.gemini?.fiveHour, 5 * HOUR_MS);
-  add("agy3p", "AGY 3P", extra?.agy3p, WEEK_MS);
-  add("agy3p", "AGY 3P 5h", extra?.agy3p?.fiveHour, 5 * HOUR_MS);
-  const ranked = byDanger(blocks, (x) => x.b);
   const rows = [];
-  for (const agent of ["claude", "codex", "gemini", "agy3p"]) {
-    const worst = ranked.find((x) => x.agent === agent);
-    if (!worst) continue;
-    const { label, weekly, b } = worst;
-    const reading = agent === "claude" ? claude : agent === "codex" ? codex?.week : extra?.[agent];
-    const staleAt = agent === "codex" ? null : reading?.at ?? null;
-    const stale = staleAt != null && now - staleAt > 6 * HOUR_MS;
-    const bu = weekly && !stale && reading ? burn(reading, reading.at ?? now, now) : null;
-    const words = stale ? `as of ${WEEKDAYS[new Date(staleAt).getDay()]} ${clock(staleAt)}` : short(b, now);
-    rows.push({ agent, label, weekly, primary: worst === ranked[0], pct: Math.round(b.pct), even: Math.round(b.even * 2) / 2,
-      level: b.level, old: stale, words, rate: bu ? `${formatRate(bu.perHour)}%/h` : null });
+  const blocks = new Map();
+  for (const agent of WIDGET_AGENTS) {
+    const mode = modes?.[agent] ?? "auto";
+    if (mode === "off") continue;
+    const [week, five, fiveMs] = windows[agent];
+    const reading = agent === "codex" ? null : (week ?? five);
+    const staleAt = reading?.at ?? null;
+    const stale = staleAt != null && now - staleAt > STALE_MS;
+    const make = (kind, x, windowMs) => {
+      const weekly = kind === "week";
+      const tag = windowTag(windowMs);
+      const e = { key: `${agent}:${kind}`, agent, kind, tag, label: `${WIDGET_NAMES[agent]} ${tag}`, weekly };
+      const b = x ? limitBlock(x.pct, x.resets, windowMs, now) : null;
+      if (!b) return { ...e, pct: null, even: null, level: "none", old: false, missing: true, rate: null, words: `暂无${weekly ? "周额度" : ` ${tag} 额度`}数据` };
+      const bu = weekly && !stale ? burn(x, x.at ?? now, now) : null;
+      const out = { ...e, pct: Math.round(b.pct), even: Math.round(b.even * 2) / 2, level: b.level, old: stale, missing: false,
+        words: stale ? `截至${WEEKDAYS[new Date(staleAt).getDay()]} ${clock(staleAt)}` : short(b, now),
+        rate: bu ? `${formatRate(bu.perHour)}%/h` : null };
+      blocks.set(out, b);
+      return out;
+    };
+    const w = make("week", week, WEEK_MS), f = make("5h", five, fiveMs);
+    const have = [w, f].filter((x) => !x.missing);
+    if (mode === "both") {
+      rows.push({ key: `${agent}:both`, agent, kind: "both", label: WIDGET_NAMES[agent], parts: [f, w], old: stale, missing: !have.length });
+    } else if (mode === "5h" || mode === "week") {
+      const [row, other] = mode === "5h" ? [f, w] : [w, f];
+      if (!other.missing && !other.old && danger(blocks.get(other))[0] >= 2) row.warn = { key: other.key, agent, kind: other.kind, tag: other.tag, label: other.label, level: other.level, words: other.words };
+      rows.push(row);
+    } else if (have.length) {
+      rows.push(byDanger(have, (x) => blocks.get(x))[0]);
+    }
+  }
+  const shown = rows.flatMap((r) => r.parts ?? [r]).filter((x) => !x.missing);
+  const top = byDanger(shown, (x) => blocks.get(x))[0] ?? null;
+  for (const r of rows) {
+    for (const x of r.parts ?? []) x.primary = x === top;
+    r.primary = r === top || Boolean(r.parts?.includes(top));
+    if (r.parts) {
+      const worst = byDanger(r.parts.filter((x) => !x.missing), (x) => blocks.get(x))[0] ?? null;
+      Object.assign(r, { pct: worst?.pct ?? null, level: worst?.level ?? "none", words: worst?.words ?? "暂无数据", rate: r.parts[1].rate, worst: worst?.key ?? null });
+    }
   }
   return rows;
 }
 
-// The footer previews the pointed-at row and returns to the account summary on pointer exit.
-export function widgetForecast(rows, hoveredAgent) {
-  const hovered = rows.find((r) => r.agent === hoveredAgent);
-  if (hovered) return hovered;
-  if (rows.length >= 2 && rows.every((r) => !r.old && r.level === "ok" && !r.rate)) {
-    return { agent: null, level: "ok", words: rows.length === 2 ? "both will last" : "all will last" };
+// The widget's windows, a "both" row's parts in its place.
+export function widgetEntries(rows) {
+  return rows.flatMap((r) => r.parts ?? [r]);
+}
+
+// The footer previews the pointed-at window (by key, or the first of an agent's) and returns to
+// the account summary on pointer exit: "都够用" / "全部够用" while every window shown (with a
+// reading) is fine and no hidden one runs dry; else the most urgent window shown, or a hidden
+// window that runs dry (`warn`) when nothing shown is as bad.
+export function widgetForecast(rows, hovered) {
+  const all = widgetEntries(rows);
+  const pointed = hovered ? all.find((x) => x.key === hovered) ?? all.find((x) => x.agent === hovered) : null;
+  if (pointed) return pointed;
+  const shown = all.filter((x) => !x.missing);
+  const warns = all.filter((x) => x.warn).map((x) => ({ ...x.warn, primary: false, old: false, missing: false, rate: null, pct: null }));
+  if (!warns.length && shown.length >= 2 && shown.every((x) => !x.old && x.level === "ok" && !x.rate)) {
+    return { agent: null, level: "ok", words: shown.length === 2 ? "都够用" : "全部够用" };
   }
-  return rows.find((r) => r.primary);
+  const top = shown.find((x) => x.primary);
+  if (warns.length && !(top && (top.level === "over" || top.level === "out"))) return warns[0];
+  return top ?? all[0] ?? { agent: null, level: "none", words: "暂无数据" };
 }
 
 // Theme color of a level.

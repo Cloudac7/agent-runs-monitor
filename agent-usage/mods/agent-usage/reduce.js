@@ -40,14 +40,14 @@ const SCRATCH = ["/private/tmp/", "/private/var/", "/tmp/", "/var/folders/"];
 export const SCRATCH_KEY = "scratch";
 
 export const RANGES = [
-  { id: "day", label: "24 hours", title: "Last 24 hours", before: "the day before", empty: "Nothing ran in the last 24 hours." },
-  { id: "week", label: "7 days", title: "Last 7 days", before: "the 7 days before", empty: "Nothing ran in the last 7 days." },
-  { id: "month", label: "30 days", title: "Last 30 days", before: "the 30 days before", empty: "Nothing ran in the last 30 days." },
-  { id: "all", label: "All", title: "Everything on record", before: null, empty: "Nothing on record yet." },
+  { id: "day", label: "24 小时", title: "近 24 小时", before: "前一天", empty: "近 24 小时没有用量。" },
+  { id: "week", label: "7 天", title: "近 7 天", before: "再往前 7 天", empty: "近 7 天没有用量。" },
+  { id: "month", label: "30 天", title: "近 30 天", before: "再往前 30 天", empty: "近 30 天没有用量。" },
+  { id: "all", label: "全部", title: "全部记录", before: null, empty: "还没有任何记录。" },
 ];
 
-export const WEEKDAYS = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
-export const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+export const WEEKDAYS = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"];
+export const MONTHS = ["1月", "2月", "3月", "4月", "5月", "6月", "7月", "8月", "9月", "10月", "11月", "12月"];
 
 const pad = (n) => (n < 10 ? "0" : "") + n;
 export const dayString = (ms) => { const t = new Date(ms); return `${t.getFullYear()}-${pad(t.getMonth() + 1)}-${pad(t.getDate())}`; };
@@ -75,12 +75,12 @@ export function tokens(v) {
   return String(Math.round(v));
 }
 
-// A weekly window that ends at `resets`, as its days: "9–15 Nov", "30 Nov – 6 Dec". Its last
+// A weekly window that ends at `resets`, as its days: "11月9–15日", "11月30日–12月6日". Its last
 // day is the one 12 hours before the reset (a reset on Sunday morning ends the week on Saturday).
 export function weekSpan(resets) {
   const a = new Date(resets - 7 * DAY_MS), b = new Date(resets - 12 * 3_600_000);
-  if (a.getMonth() === b.getMonth()) return `${a.getDate()}–${b.getDate()} ${MONTHS[b.getMonth()]}`;
-  return `${a.getDate()} ${MONTHS[a.getMonth()]} – ${b.getDate()} ${MONTHS[b.getMonth()]}`;
+  if (a.getMonth() === b.getMonth()) return `${MONTHS[b.getMonth()]}${a.getDate()}–${b.getDate()}日`;
+  return `${MONTHS[a.getMonth()]}${a.getDate()}日–${MONTHS[b.getMonth()]}${b.getDate()}日`;
 }
 
 export function monday(ms) {
@@ -107,7 +107,7 @@ export function prepare(docs, now) {
   const projects = new Map();
   const project = (m, p) => {
     if (scratch(p)) {
-      if (!projects.has(SCRATCH_KEY)) projects.set(SCRATCH_KEY, { key: SCRATCH_KEY, name: "Other folders", dim: "", path: null, machine: null });
+      if (!projects.has(SCRATCH_KEY)) projects.set(SCRATCH_KEY, { key: SCRATCH_KEY, name: "其他文件夹", dim: "", path: null, machine: null });
       return SCRATCH_KEY;
     }
     const key = `${m ?? ""}\n${p}`;
@@ -178,7 +178,7 @@ export function prepare(docs, now) {
     if (home || children >= 2) other.set(x.key, SCRATCH_KEY);
   }
   if (other.size) {
-    if (!projects.has(SCRATCH_KEY)) projects.set(SCRATCH_KEY, { key: SCRATCH_KEY, name: "Other folders", dim: "", path: null, machine: null });
+    if (!projects.has(SCRATCH_KEY)) projects.set(SCRATCH_KEY, { key: SCRATCH_KEY, name: "其他文件夹", dim: "", path: null, machine: null });
     for (const k of other.keys()) projects.delete(k);
     for (const r of rows) r.p = other.get(r.p) ?? r.p;
     for (const x of sessions) x.p = other.get(x.p) ?? x.p;
@@ -194,7 +194,7 @@ export function prepare(docs, now) {
   for (const l of byName.values()) {
     if (l.length < 2) continue;
     const parents = new Set(l.map((x) => x.parent));
-    for (const x of l) x.dim = parents.size === l.length ? x.parent : (x.machine ?? "this Mac");
+    for (const x of l) x.dim = parents.size === l.length ? x.parent : (x.machine ?? "本机");
   }
   top.sort((a, b) => b.tok - a.tok);
   // blocked: OrbStack's volumes did not answer on some machine (collector v1).
@@ -287,9 +287,9 @@ export function weekView(data, now, agent = "claude") {
   // The limit's percentage is not in the rows: the weight so far is scaled to the readings. Where
   // the collector and the statusline kept readings of this week (trail, samples), the curve
   // passes through each of them, the weight between two readings scaled to the rise between
-  // them; without any, the whole weight is scaled to today's reading. It only rises, but at a
-  // restart (the limit was reset inside the window, `week.restarts`): there it holds until the
-  // first lower reading, and falls to it.
+  // them; without any, the whole weight is scaled to today's reading. Claude and Codex only
+  // fall at a restart. Antigravity's server readings can fall without a reset.
+  const serverReadings = agent === "gemini" || agent === "agy3p";
   const C = [0];
   for (let i = 0; i < slots; i++) { let x = 0; for (let b = 0; b < bands; b++) x += per[b][i]; C.push(C[i] + x); }
   const costAt = (t) => {
@@ -306,7 +306,7 @@ export function weekView(data, now, agent = "claude") {
   for (const [t, v] of readings) {
     const last = pts[pts.length - 1];
     const fall = restarts.some((r) => r > last[0] && r <= t);
-    const pv = fall ? Math.min(100, v) : Math.max(last[1], Math.min(100, v));
+    const pv = serverReadings || fall ? Math.min(100, v) : Math.max(last[1], Math.min(100, v));
     if (t === last[0]) { last[1] = pv; continue; }
     if (fall && pv < last[1] && t - 1 > last[0]) pts.push([t - 1, last[1], costAt(t - 1)]);
     pts.push([t, pv, costAt(t)]);
@@ -322,23 +322,27 @@ export function weekView(data, now, agent = "claude") {
     let k = 0;
     while (k + 1 < pts.length && pts[k + 1][0] <= t) k++;
     const [t0, v0, c0] = pts[k];
-    if (k + 1 >= pts.length) return Math.min(100, v0 + (c - c0) * tail);
+    if (k + 1 >= pts.length) return serverReadings ? v0 : Math.min(100, v0 + (c - c0) * tail);
     const [t1, v1, c1] = pts[k + 1];
     if (c1 > c0) return v0 + (c - c0) / (c1 - c0) * (v1 - v0);
     if (total === 0 && t1 > t0) return v0 + (t - t0) / (t1 - t0) * (v1 - v0);
     return v0;
   };
-  const V = times.map(valueAt);
+  // The drawn bands need vertices at server polls too: two turns within one hour would
+  // otherwise disappear between the hourly columns.
+  const plotTimes = serverReadings ? [...new Set([...times, ...pts.map(([t]) => t)])].sort((a, b) => a - b) : times;
+  const V = plotTimes.map(valueAt);
   // tops[b][i]: the top edge of band b (the bands under it included) at times[i]. Each hour's
   // rise is split among the bands as its weight was; a rise with none seen goes to the rest. At a
   // restart's fall every band shrinks by the same share, so they still add up to the curve.
   const run = new Float64Array(bands);
   const tops = Array.from({ length: bands }, () => [0]);
-  for (let i = 0; i < slots; i++) {
+  for (let i = 0; i < plotTimes.length - 1; i++) {
     if (V[i + 1] < V[i] && V[i] > 0) { const k = Math.max(0, V[i + 1]) / V[i]; for (let b = 0; b < bands; b++) run[b] *= k; }
     const rise = Math.max(0, V[i + 1] - V[i]);
-    const sum = C[i + 1] - C[i];
-    for (let b = 0; b < bands; b++) run[b] += sum > 0 ? rise * per[b][i] / sum : b === bands - 1 ? rise : 0;
+    const hour = Math.min(slots - 1, Math.max(0, Math.floor((plotTimes[i] - start) / HOUR_MS)));
+    const sum = C[hour + 1] - C[hour];
+    for (let b = 0; b < bands; b++) run[b] += sum > 0 ? rise * per[b][hour] / sum : b === bands - 1 ? rise : 0;
     let acc = 0;
     for (let b = 0; b < bands; b++) { acc += run[b]; tops[b].push(round2(acc)); }
   }
@@ -362,7 +366,7 @@ export function weekView(data, now, agent = "claude") {
   }
   return {
     agent, none: false, start, end, now: upto, pct: week.pct, at: lim.at, fiveHour: lim.fiveHour ?? null,
-    samples, pace: p, verdict: v, burst: burn(week, lim.at, now), top, times, tops, even, projection,
+    samples, pace: p, verdict: v, burst: burn(week, lim.at, now), top, times: plotTimes, tops, even, projection,
     cost: round2(cost), tok, est: round2(est), earlier, points, pts: share.slice(0, POINTS_MOST), ptsRest,
     readings: pts.slice(1).map(([t, v]) => [t, v]),
   };
@@ -752,13 +756,13 @@ export function yearView(data, now) {
   // What the colors stand on, with the days between the two kinds of record.
   let caption = "";
   if (lastOlder !== null && data.firstClaude !== null && data.firstClaude > lastOlder) {
-    const date = (ms) => { const t = new Date(ms); return `${t.getDate()} ${MONTHS[t.getMonth()]}`; };
-    caption = `Before ${date(data.firstClaude)}: Claude Code's message counts.`;
+    const date = (ms) => { const t = new Date(ms); return `${MONTHS[t.getMonth()]}${t.getDate()}日`; };
+    caption = `${date(data.firstClaude)}之前按 Claude Code 的消息数计。`;
     const a = shiftDay(lastOlder, 1), b = shiftDay(data.firstClaude, -1);
     if (b >= a) {
       const ta = new Date(a), tb = new Date(b);
-      const from = ta.getMonth() === tb.getMonth() ? String(ta.getDate()) : date(a);
-      caption += a === b ? ` ${date(a)}: no record.` : ` ${from}\u2013${date(b)}: no record.`;
+      const span = ta.getMonth() === tb.getMonth() ? `${MONTHS[ta.getMonth()]}${ta.getDate()}\u2013${tb.getDate()}日` : `${date(a)}\u2013${date(b)}`;
+      caption += a === b ? `${date(a)}无记录。` : `${span}无记录。`;
     }
   }
   // The column where Claude's own rows begin, after its message counts: drawn with a wider gap.
@@ -769,7 +773,7 @@ export function yearView(data, now) {
 
 // "claude-opus-5-5" is "Opus 5.5"; "gpt-5.1-codex-mini" is "GPT-5.1 Codex Mini".
 export function modelName(id) {
-  if (!id || id === "unknown") return "Unknown model";
+  if (!id || id === "unknown") return "未知模型";
   let m = /^claude-([a-z]+)-(\d+)(?:-(\d{1,2}))?(?:-\d{8})?$/.exec(id);
   if (m) return `${cap(m[1])} ${m[2]}${m[3] !== undefined ? "." + m[3] : ""}`;
   m = /^claude-(\d+)(?:-(\d{1,2}))?-([a-z]+)(?:-\d{8})?$/.exec(id);
