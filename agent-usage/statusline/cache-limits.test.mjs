@@ -74,6 +74,39 @@ test("5h restarts on a changed session reading five points below the peak", (t) 
   assert.deepEqual(read(file).fiveHourSamples, [[NOW + 7 * MIN, 4.2]]);
 });
 
+test("a session rising below another's peak is not a reset", (t) => {
+  const file = cacheFile(t);
+  updateCache(file, report("a", reading(60)), NOW);
+  updateCache(file, report("b", reading(20)), NOW + MIN);
+  updateCache(file, report("b", reading(21)), NOW + 2 * MIN);
+  const c = read(file);
+  assert.equal(c.fiveHour, 60);
+  assert.equal(c.five.resetAt, undefined);
+});
+
+test("after an early reset, a session repeating its old reading doesn't raise the peak", (t) => {
+  const file = cacheFile(t);
+  const end = NOW + 48 * H;
+  updateCache(file, report("a", reading(90), reading(70, end)), NOW);
+  updateCache(file, report("c", reading(75), reading(60, end)), NOW + MIN);
+  // a's own readings fall: both windows were reset early.
+  updateCache(file, report("a", reading(5), reading(2, end)), NOW + 2 * MIN);
+  let c = read(file);
+  assert.deepEqual([c.fiveHour, c.week.peak, c.five.resetAt, c.week.resetAt], [5, 2, NOW + 2 * MIN, NOW + 2 * MIN]);
+  // c redraws what it said before the reset: old news, twice.
+  for (const at of [NOW + 3 * MIN, NOW + 4 * MIN]) {
+    updateCache(file, report("c", reading(75), reading(60, end)), at);
+    c = read(file);
+    assert.deepEqual([c.fiveHour, c.week.peak], [5, 2]);
+  }
+  // A new session, or c with a new reading, counts.
+  updateCache(file, report("d", reading(7), reading(3, end)), NOW + 5 * MIN);
+  updateCache(file, report("c", reading(8), reading(4, end)), NOW + 6 * MIN);
+  c = read(file);
+  assert.deepEqual([c.fiveHour, c.week.peak], [8, 4]);
+  assert.deepEqual(c.fiveHourSamples.map(([, v]) => v), [5, 5, 5, 7, 8]); // the peak, once a minute
+});
+
 test("stale weeks leave the raw reading, reset time and weekly history intact", (t) => {
   const file = cacheFile(t);
   const end = NOW + 48 * H;

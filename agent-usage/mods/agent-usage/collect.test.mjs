@@ -667,7 +667,7 @@ const agyBucket = (id, window, pct, resets) => ({
   id, window, remaining_fraction: 1 - pct / 100, reset_time: new Date(resets).toISOString(),
 });
 
-test('Gemini and AGY 3P keep the latest hourly week reading and live 5h drops', (t) => {
+test('Gemini and AGY 3P keep each hour\'s last week reading, its peak before it, and live 5h drops', (t) => {
   const { home, saved } = quotaFiles(t);
   const weekEnd = NOW + 2 * 1440 * MIN, fiveEnd = NOW + 180 * MIN;
   const poll = (min, pct) => pollAgy(home, NOW + min * MIN, ['gemini', '3p'].map((id) => ({
@@ -679,13 +679,32 @@ test('Gemini and AGY 3P keep the latest hourly week reading and live 5h drops', 
   const flat = poll(120, 8.9);
   const drop = poll(121, 2);
   for (const agent of ['gemini', 'agy3p']) {
-    assert.deepEqual(lower[agent].week.trail, [[NOW + 10 * MIN, 7.1]]);
-    assert.deepEqual(nextHour[agent].week.trail, [[NOW + 10 * MIN, 7.1], [NOW + 60 * MIN, 8.9]]);
+    assert.deepEqual(lower[agent].week.trail, [[NOW, 9.6], [NOW + 10 * MIN, 7.1]]);
+    assert.deepEqual(nextHour[agent].week.trail, [[NOW, 9.6], [NOW + 10 * MIN, 7.1], [NOW + 60 * MIN, 8.9]]);
     assert.deepEqual(nextHour[agent].fiveHour.samples.map((p) => p[1]), [9.6, 7.1, 8.9]);
     assert.deepEqual(flat[agent].week.trail.at(-1), [NOW + 120 * MIN, 8.9]);
-    assert.deepEqual(drop[agent].week.trail, [...nextHour[agent].week.trail, [NOW + 121 * MIN, 2]]);
+    assert.deepEqual(drop[agent].week.trail, [...nextHour[agent].week.trail, [NOW + 120 * MIN, 8.9], [NOW + 121 * MIN, 2]]);
     assert.deepEqual(saved()[agent + 'Weeks'][weekEnd], drop[agent].week.trail);
   }
+});
+
+test('a week that ran dry and fell within the hour keeps its peak in the earlier weeks', (t) => {
+  const { home } = quotaFiles(t);
+  const end1 = NOW + 30 * MIN, end2 = end1 + 7 * 1440 * MIN;
+  const poll = (min, pct, end) => pollAgy(home, NOW + min * MIN, [{ buckets: [agyBucket('gemini-weekly', 'weekly', pct, end)] }]);
+  poll(0, 100, end1);
+  poll(10, 20, end1);
+  const next = poll(40, 1, end2);
+  assert.deepEqual(next.gemini.weeks, [{ resets: end1, peak: 100 }]);
+});
+
+test('AGY keeps the earlier weeks while it reports only an expired window', (t) => {
+  const { home } = quotaFiles(t);
+  const end = NOW + 30 * MIN;
+  pollAgy(home, NOW, [{ buckets: [agyBucket('gemini-weekly', 'weekly', 64, end)] }]);
+  const after = pollAgy(home, NOW + 40 * MIN, [{ buckets: [agyBucket('gemini-weekly', 'weekly', 64, end)] }]);
+  assert.equal(after.gemini.week, null);
+  assert.deepEqual(after.gemini.weeks, [{ resets: end, peak: 64 }]);
 });
 
 test('AGY ignores inactive, invalid and expired buckets, not a live 0% bucket', (t) => {

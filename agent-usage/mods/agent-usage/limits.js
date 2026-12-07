@@ -317,7 +317,7 @@ export function widgetRows(claude, codex, now, extra = {}, modes = {}) {
       rows.push({ key: `${agent}:both`, agent, kind: "both", label: WIDGET_NAMES[agent], parts: [f, w], old: stale, missing: !have.length });
     } else if (mode === "5h" || mode === "week") {
       const [row, other] = mode === "5h" ? [f, w] : [w, f];
-      if (!other.missing && !other.old && danger(blocks.get(other))[0] >= 2) row.warn = { key: other.key, agent, kind: other.kind, tag: other.tag, label: other.label, level: other.level, words: other.words };
+      if (!other.missing && !other.old && danger(blocks.get(other))[0] >= 2) row.warn = { key: other.key, agent, kind: other.kind, tag: other.tag, label: other.label, level: other.level, pct: other.pct, words: other.words };
       rows.push(row);
     } else if (have.length) {
       rows.push(byDanger(have, (x) => blocks.get(x))[0]);
@@ -350,12 +350,15 @@ export function widgetForecast(rows, hovered) {
   const pointed = hovered ? all.find((x) => x.key === hovered) ?? all.find((x) => x.agent === hovered) : null;
   if (pointed) return pointed;
   const shown = all.filter((x) => !x.missing);
-  const warns = all.filter((x) => x.warn).map((x) => ({ ...x.warn, primary: false, old: false, missing: false, rate: null, pct: null }));
+  const warns = all.filter((x) => x.warn).map((x) => ({ ...x.warn, primary: false, old: false, missing: false, rate: null }));
   if (!warns.length && shown.length >= 2 && shown.every((x) => !x.old && x.level === "ok" && !x.rate)) {
     return { agent: null, level: "ok", words: shown.length === 2 ? "都够用" : "全部够用" };
   }
+  // Dry, then runs dry before its reset, then tight: a hidden window only when worse than the shown.
+  const rank = (x) => ({ out: 3, over: 2, tight: 1, ok: 0 })[x?.level] ?? -1;
   const top = shown.find((x) => x.primary);
-  if (warns.length && !(top && (top.level === "over" || top.level === "out"))) return warns[0];
+  const warn = warns.reduce((a, w) => (rank(w) > rank(a) ? w : a), null);
+  if (warn && (!top || rank(warn) > rank(top))) return warn;
   return top ?? all[0] ?? { agent: null, level: "none", words: "暂无数据" };
 }
 

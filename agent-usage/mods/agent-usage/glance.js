@@ -442,11 +442,13 @@ export default class Glance {
         .child(agentIcon(r.agent, 12))
         .child(this.nameTag(t, r.label, null, r.old || r.missing)));
     if (width < 250) {
+      // One part alone (narrowest) says both windows in its tooltip, as the rail does.
+      const one = width < 195;
       const part = (x) => div().id(`usage-part-${x.key}`).flex_none().whitespace_nowrap()
         .text_color(x.old || x.missing ? t.dim : levelColor(x.level, t))
-        .tooltip(this.tip(x)).on_hover((over, cx) => this.hover(x.key, over, cx))
+        .tooltip(one ? r.parts.map((p) => this.tip(p)).join("\n") : this.tip(x)).on_hover((over, cx) => this.hover(x.key, over, cx))
         .child(`${x.tag} ${this.pctText(x)}`);
-      const parts = width < 195 ? [r.parts.find((x) => x.key === r.worst) ?? r.parts[0]] : r.parts;
+      const parts = one ? [r.parts.find((x) => x.key === r.worst) ?? r.parts[0]] : r.parts;
       return row.child(h_flex().flex_1().min_w(0).justify_end().gap(8).font_family(mono).text_size(11).font_semibold()
         .children(parts.map(part)));
     }

@@ -102,8 +102,11 @@ function writeCacheLocked(file, merge) {
   }
 }
 
-// A redraw repeats a session's last percentage. Only a *changed* reading from
-// a session already seen in this window can establish an early reset.
+// A redraw repeats a session's last percentage. Only a session's own reading
+// falling, in a window it was already seen in, establishes an early reset: one
+// account's usage only rises inside a window. After such a reset, a session
+// still repeating what it said before it is old news and does not raise the
+// peak. `seen`: { session id: [its last reading, when it moved there] }.
 function mergeWindow(prev, pct, resets, { now, sessionId, jitter, sampleStart }) {
   if (pct === null) return null;
   const prevMs = toMs(prev.resets);
@@ -127,15 +130,17 @@ function mergeWindow(prev, pct, resets, { now, sessionId, jitter, sampleStart })
     }
     const prevPeak = Math.max(Number.isFinite(prev.peak) ? prev.peak : pct, samples.at(-1)?.[1] ?? pct);
     const prevSess = sessionId && seen[sessionId];
-    if (prevSess && prevSess[0] !== pct && Math.round((prevPeak - pct) * 10) >= RESET_DROP * 10) {
+    const prevReset = Number.isFinite(prev.resetAt) ? prev.resetAt : null;
+    const stale = Boolean(prevSess && prevSess[0] === pct && prevReset !== null && prevSess[1] < prevReset);
+    if (prevSess && pct < prevSess[0] && Math.round((prevPeak - pct) * 10) >= RESET_DROP * 10) {
       samples.length = 0;
       resetAt = now;
     } else {
-      peak = Math.max(prevPeak, pct);
-      resetAt = prev.resetAt ?? null;
+      peak = stale ? prevPeak : Math.max(prevPeak, pct);
+      resetAt = prevReset;
     }
   }
-  if (sessionId) seen[sessionId] = [pct, now];
+  if (sessionId) seen[sessionId] = seen[sessionId]?.[0] === pct ? seen[sessionId] : [pct, now];
   const last = samples.at(-1);
   if (last && Math.floor(last[0] / 60_000) === Math.floor(now / 60_000)) samples.pop();
   samples.push([now, peak]);
@@ -173,10 +178,10 @@ export function updateCache(cacheFile, data, now) {
       }
     }
     if (week) {
-      const { resets, peak, samples, seen } = week;
+      const { resets, peak, samples, seen, resetAt } = week;
       next.sevenDay = weekPct; // The session's raw reading; week.peak is the believed one.
       next.sevenDayResets = resets;
-      if (samples) next.week = { resets, peak, samples, seen };
+      if (samples) next.week = { resets, peak, samples, seen, ...(resetAt !== null ? { resetAt } : {}) };
     }
     return next;
   });

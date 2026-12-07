@@ -217,6 +217,12 @@ test('the widget shows each agent\'s chosen window', () => {
   const hid = rows({ claude: '5h', codex: 'off', gemini: 'off' });
   assert.equal(L.widgetForecast(hid, null).key, 'claude:week');
   assert.equal(L.widgetForecast(hid, 'claude:5h').key, 'claude:5h');
+  assert.equal(L.widgetForecast(hid, null).pct, 70); // its own percentage, for the tooltip
+  // A hidden window already dry outranks a shown one that only runs dry before its reset.
+  const dryWeek = { ...week(100), fiveHour: five(30) };
+  const over = L.widgetRows(dryWeek, { week: week(70) }, now, {}, { claude: '5h', codex: 'week', gemini: 'off' });
+  assert.equal(over[1].level, 'over');
+  assert.deepEqual([L.widgetForecast(over, null).key, L.widgetForecast(over, null).level], ['claude:week', 'out']);
   // Every shown window fine: one summary; missing windows don't count.
   const calm = L.widgetRows({ ...week(5), fiveHour: five(2) }, codex, now, {}, { claude: 'both', codex: '5h' });
   assert.equal(L.widgetForecast(calm, null).words, '都够用');

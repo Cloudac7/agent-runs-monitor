@@ -38,7 +38,7 @@ import { exec, readTextFile, writeTextFile, home, appHome, checking, machines, s
 import { prepare, weekView, shortView, rangeView, yearView, burning, tokens, weekSpan, RANGES, WEEKDAYS, MONTHS, SCRATCH_KEY, YEAR_WEEKS, COLORS, TOP, shiftDay } from "./reduce.js";
 import { HOUR_MS, localMidnight, nextLocalMidnight, usableStart, WEEK_MS, evenAt } from "./pace.js";
 import { verdict, limitBlock, paceWords, levelColor, dayWord, clock, dur, dryAt, byDanger, shortWhen as whenShort } from "./limits.js";
-import Glance, { agentIcon, publishLimits, WidgetMenu } from "./glance.js";
+import Glance, { agentIcon, publishLimits, WidgetMenu, openWidgetMenu } from "./glance.js";
 import { PREFS_KEY, DIALOG_KEY, AGENT_LIST, AGENT_LABELS, CHART_SPECS, WIDGET_MODES, WIDGET_MODE_LABELS, RULER_MODES, RULER_MODE_LABELS, normalizePrefs, toggleAgent, toggleChart, resetPrefs, chartEnabled, setWidgetMode, setRulers, rulerEnabled } from "./prefs.js";
 import * as alias from "./alias.js";
 
@@ -291,6 +291,7 @@ export default class Usage extends View {
         else if (RANGES.some((r) => r.id === c)) this.range = c;
         else if (c === "names") this.flipNames();
         else if (c === "display") this.showPrefs = !this.showPrefs;
+        else if (c === "menu") openWidgetMenu();
         else if (CHART_SPECS.some((s) => s.id === c)) this.focus = c;
         else if (AGENT_ORDER.includes(c)) this.focus = `${c}:week`;
         cx.notify();

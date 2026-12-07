@@ -1449,7 +1449,8 @@ function parseAgyUsage(text, now) {
         fiveHour = { pct, resets };
       }
     }
-    if (week || fiveHour) out[kind] = { at: now, fiveHour, week, weeks: [] };
+    // Kept without a live window too, so the weeks before it still show.
+    out[kind] = { at: now, fiveHour, week, weeks: [] };
   }
   return out;
 }
@@ -1496,12 +1497,15 @@ function agyWeek(l, weeksKey, samplesKey, shortKey, lim, now) {
     const slast = samples.at(-1);
     if (slast && Math.floor(slast[0] / 60000) === Math.floor(now / 60000)) samples.pop();
     samples.push([now, pct]);
-    // Include older trails: a large drop used to add a second point in the same hour.
+    // Each hour's last reading, so the curve ends at the reading; and its highest when that came
+    // before, so a week that ran dry and then fell keeps its peak (earlierWeeks).
     const hourly = new Map();
     for (const point of [...previous, [now, pct]].sort((a, b) => a[0] - b[0])) {
-      hourly.set(Math.floor(point[0] / 3600000), point);
+      const h = Math.floor(point[0] / 3600000), e = hourly.get(h);
+      if (!e) hourly.set(h, { top: point, last: point });
+      else { e.last = point; if (point[1] > e.top[1]) e.top = point; }
     }
-    const trail = [...hourly.values()];
+    const trail = [...hourly.values()].flatMap(({ top, last }) => (top === last || top[1] <= last[1] ? [last] : [top, last]));
     if (JSON.stringify(trail) !== JSON.stringify(weeks[key])) { weeks[key] = trail; changed = true; }
     if (JSON.stringify(samples) !== JSON.stringify(sampleMap[key])) { sampleMap[key] = samples; changed = true; }
     Object.assign(lim.week, { trail, samples, restarts });
