@@ -7,7 +7,7 @@ import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { prepare, weekView } from './reduce.js';
-import { updateCache } from '../statusline/cache-limits.mjs';
+import { updateCache } from '../../statusline/cache-limits.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const SCRIPT = path.join(HERE, 'collect.mjs');
