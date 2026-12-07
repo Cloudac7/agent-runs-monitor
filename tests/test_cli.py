@@ -2159,7 +2159,7 @@ class MultiHostTests(RunCase):
             started_at=self.now - 1000, updated_at=self.now - 1000))
 
         # External runs: claude-run, pending codex without session yet, superseded run,
-        # explicit terminal_resume template, explicit null, pre-upgrade opencode, legacy custom opencode, malformed.
+        # explicit terminal_resume template, explicit null, pre-upgrade opencode (no command guessed), legacy custom opencode, malformed.
         self.external("claude-ext", kind="claude", mode="auto", sandbox=None,
                       model=None, result_status="success")
         pending = self.external("codex-pending", kind="codex", state="running", ended_at=None, exit_code=None)
@@ -2222,8 +2222,8 @@ class MultiHostTests(RunCase):
                          "cd %s && mycli attach --id=ses_sample" % qwork)
         self.assertIsNotNone(runs["opencode-explicit-null"]["resume_cmd"])
         self.assertIsNone(runs["opencode-explicit-null"]["terminal_resume_cmd"])
-        self.assertEqual(runs["opencode-legacy"]["terminal_resume_cmd"],
-                         "cd %s && opencode -s ses_sample" % qwork)
+        self.assertIsNone(runs["opencode-legacy"]["terminal_resume_cmd"])
+        self.assertIsNotNone(runs["opencode-legacy"]["resume_cmd"])
         self.assertIsNone(runs["opencode-ancient"]["terminal_resume_cmd"])
         self.assertIsNone(runs["custom-bad-tpl"]["terminal_resume_cmd"])
         self.assertIsNone(runs["custom-noid-tpl"]["terminal_resume_cmd"])

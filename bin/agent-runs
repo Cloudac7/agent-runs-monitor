@@ -1464,13 +1464,10 @@ def terminal_resume_for_record(record, session):
     workdir = record.get("workdir")
     if kind in ("codex", "agy", "claude"):
         return terminal_resume_command(kind, session, workdir)
-    if "terminal_resume" in record:
-        template = record["terminal_resume"]
-        return terminal_resume_command(kind, session, workdir, template=template) if template is not None else None
-    # Pre-upgrade opencode runs recorded parser/resumable before terminal_resume existed.
-    if kind == "opencode" and record.get("parser") == "opencode" and record.get("resumable"):
-        return terminal_resume_command(kind, session, workdir, template=["opencode", "-s", "{}"])
-    return None
+    # agent-run records the runner's template. Older records have none, and the runner may have
+    # been a user's own opencode build, so no command is guessed for them.
+    template = record.get("terminal_resume")
+    return terminal_resume_command(kind, session, workdir, template=template) if template is not None else None
 
 
 def head_external_session(record):

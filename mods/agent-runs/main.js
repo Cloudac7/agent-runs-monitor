@@ -4,7 +4,7 @@
 
 import { View, div, svg } from "gpui-kit";
 import { h_flex, v_flex, ScrollHandle, TextView, InputState, Input, Popover } from "gpui-base";
-import { checking, closeOverlay, exec, focused, home, notify, openOverlay, panes, props, run, setBadge, setShared, settings, shared, theme, watchFolder, window } from "herdr";
+import { checking, closeOverlay, exec, focused, home, notify, openOverlay, panes, props, run, setBadge, setShared, settings, shared, terminals, theme, watchFolder, window } from "herdr";
 
 const MOD = "agent-runs";
 const PAGE_NAME = "Agent 运行";
@@ -471,6 +471,11 @@ export default class AgentRuns extends View {
     return new Set((panes() ?? []).map((p) => p.terminal).filter(Boolean));
   }
 
+  // Herdr 里还活着的终端，含「Send back」停放、没有窗格的（liveTerminals 只含有窗格、能跳转的）。
+  aliveTerminals() {
+    return new Set((terminals() ?? []).map((x) => x.address).filter(Boolean));
+  }
+
   sessionMap() {
     return new Map((this.data?.sessions ?? []).map((s) => [s.session_id, s]));
   }
@@ -510,11 +515,11 @@ export default class AgentRuns extends View {
     return out;
   }
 
-  // 在终端里续接会话 sid 的命令（known：调用方已有的）。会话正在运行、能「跳转终端」回到它时不给：另开一份会和它冲突。
-  // 终端已关而登记仍活跃的（如 Codex 共享守护进程里的会话）照给：跳转已不可用，续接是唯一的回路。
+  // 在终端里续接会话 sid 的命令（known：调用方已有的）。会话还在它的终端里运行时不给：另开一份会和它冲突。
+  // 终端已关而登记仍活跃的（如 Codex 共享守护进程里的会话）照给：那里已没有可回去的终端。
   sessionResumeCmd(sid, session = null, known = null) {
     const s = session ?? (sid ? this.sessionMap().get(sid) : null);
-    if (this.activeHere(s) && (!s.hc_terminal || this.liveTerminals().has(s.hc_terminal))) return null;
+    if (this.activeHere(s) && (!s.hc_terminal || this.aliveTerminals().has(s.hc_terminal))) return null;
     return known ?? s?.terminal_resume_cmd ?? (sid ? this.sessionResume.get(sid) : null) ?? null;
   }
 
