@@ -141,6 +141,8 @@ plan() {
         {error: "runner \($name) 的 session_db_command 须是非空字符串数组"}
       elif $r.terminal_resume != null and (($r.terminal_resume | strings | not) or ($r.terminal_resume | length) == 0 or $r.terminal_resume[0] == "") then
         {error: "runner \($name) 的 terminal_resume 须是非空字符串数组"}
+      elif $r.terminal_resume != null and ($r.terminal_resume | any(.[]; contains("{}")) | not) then
+        {error: "runner \($name) 的 terminal_resume 须在某一项里用 {} 代表会话 id（否则每个运行都得到同一条命令）"}
       elif ($r.prompt // ["{}"]) != "stdin" and (($r.prompt // ["{}"]) | strings | not) then
         {error: "runner \($name) 的 prompt 须是字符串数组或 \"stdin\""}
       elif (($r.env // {}) | type) != "object" or (($r.env // {}) | [.[]] | all(type == "string") | not) then

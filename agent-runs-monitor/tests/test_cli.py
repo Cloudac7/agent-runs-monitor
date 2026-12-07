@@ -2192,6 +2192,8 @@ class MultiHostTests(RunCase):
         self.external("opencode-ancient", kind="opencode", fixture="opencode.jsonl")
         self.external("custom-bad-tpl", kind="badcli", fixture="opencode.jsonl",
                       parser="opencode", resumable=True, terminal_resume=[""])
+        self.external("custom-noid-tpl", kind="noidcli", fixture="opencode.jsonl",
+                      parser="opencode", resumable=True, terminal_resume=["noidcli", "-c"])
 
         listing = self.data("ls")
         sessions = {s["session_id"]: s for s in listing["sessions"]}
@@ -2224,3 +2226,4 @@ class MultiHostTests(RunCase):
                          "cd %s && opencode -s ses_sample" % qwork)
         self.assertIsNone(runs["opencode-ancient"]["terminal_resume_cmd"])
         self.assertIsNone(runs["custom-bad-tpl"]["terminal_resume_cmd"])
+        self.assertIsNone(runs["custom-noid-tpl"]["terminal_resume_cmd"])

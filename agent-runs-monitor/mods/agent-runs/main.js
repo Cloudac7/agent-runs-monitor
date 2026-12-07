@@ -389,6 +389,7 @@ export default class AgentRuns extends View {
       if (follow) this.toLatestStep();
     } else {
       this.detail = null;
+      this.resumeMenu = false; // 操作栏随详情卸下：恢复后不自己弹出
       this.detailError = r.code === 3 ? "这条记录已不存在（可能已被清理）" : r.stderr.trim() || `agent-runs show 退出码 ${r.code}`;
     }
   }
@@ -509,10 +510,11 @@ export default class AgentRuns extends View {
     return out;
   }
 
-  // 在终端里续接会话 sid 的命令（known：调用方已有的）。会话正在运行时不给：去它的终端就是，另开一份会和它冲突。
+  // 在终端里续接会话 sid 的命令（known：调用方已有的）。会话正在运行、能「跳转终端」回到它时不给：另开一份会和它冲突。
+  // 终端已关而登记仍活跃的（如 Codex 共享守护进程里的会话）照给：跳转已不可用，续接是唯一的回路。
   sessionResumeCmd(sid, session = null, known = null) {
     const s = session ?? (sid ? this.sessionMap().get(sid) : null);
-    if (this.activeHere(s)) return null;
+    if (this.activeHere(s) && (!s.hc_terminal || this.liveTerminals().has(s.hc_terminal))) return null;
     return known ?? s?.terminal_resume_cmd ?? (sid ? this.sessionResume.get(sid) : null) ?? null;
   }
 
