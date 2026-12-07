@@ -1,3 +1,4 @@
+// Changed by Cloudac7 from the agent-usage mod of Herdr Power Tools (Apache-2.0, Copyright 2026 Stefano Ginella): see agent-usage/NOTICE.
 // node --test reduce.test.mjs
 // What the dashboard works out, on a small made-up answer of collect.mjs from two machines.
 import { test } from 'node:test';

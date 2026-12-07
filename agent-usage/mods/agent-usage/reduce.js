@@ -1,3 +1,4 @@
+// Changed by Cloudac7 from the agent-usage mod of Herdr Power Tools (Apache-2.0, Copyright 2026 Stefano Ginella): see agent-usage/NOTICE.
 // What the dashboard shows, worked out from the collectors' documents. Nothing in it touches the
 // app, so it runs under node: test a change to it there (reduce.test.mjs), against a real
 // collect.mjs answer.

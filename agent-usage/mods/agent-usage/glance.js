@@ -1,3 +1,4 @@
+// Changed by Cloudac7 from the agent-usage mod of Herdr Power Tools (Apache-2.0, Copyright 2026 Stefano Ginella): see agent-usage/NOTICE.
 // The glance of the limits: the sidebar widget (props `{ role: "side" }`). A click on it opens
 // the dialog; a right click, or its gear, opens the widget's menu (props `{ role: "menu" }`,
 // WidgetMenu), where each agent's window is chosen.

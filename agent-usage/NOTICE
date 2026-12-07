@@ -1,0 +1,26 @@
+Agent usage widget, in herdr-agents
+Copyright 2026 Cloudac7
+
+mods/agent-usage/ is a modified copy of the agent-usage mod of Herdr Power Tools
+(https://github.com/stefanoginella/herdr-powertools, packages/agent-usage/mods/agent-usage,
+as of commit c3cfeac of 2026-12-03), which is licensed under the Apache License,
+Version 2.0 (LICENSE in this folder) and carries this notice:
+
+  Herdr Power Tools
+  Copyright 2026 Stefano Ginella
+
+What was changed: each agent's sidebar row can show its 5-hour window, its weekly one,
+both, or nothing; the dialog has a settings panel for that, for its charts and for its
+rulers; the Claude, Codex, Gemini and AGY readings were fixed; the interface is in Chinese.
+
+- Changed files: collect.mjs, collect.test.mjs, glance.js, limits.js, limits.test.mjs,
+  main.js, mod.json, reduce.js, reduce.test.mjs. Each of these except mod.json says so
+  in its first line.
+- New files: prefs.js, prefs.test.mjs.
+- Unchanged copies: alias.js, pace.js, pace.test.mjs, refresh.svg.
+
+statusline/cache-limits.mjs is a Claude Code statusline script of this repository. It
+writes ~/.claude/statusline/.usage-cache.json in the format Herdr Power Tools reads.
+
+The changes and the statusline script are licensed under the Apache License,
+Version 2.0, like the rest of this folder.

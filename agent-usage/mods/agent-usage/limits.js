@@ -1,3 +1,4 @@
+// Changed by Cloudac7 from the agent-usage mod of Herdr Power Tools (Apache-2.0, Copyright 2026 Stefano Ginella): see agent-usage/NOTICE.
 // A limit reading as words and as a block: the dialog's verdict and limits column, and the sidebar
 // widget say it this way. Nothing in it touches the app, so it runs under
 // node (limits.test.mjs).

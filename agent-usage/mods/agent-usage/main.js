@@ -1,3 +1,4 @@
+// Changed by Cloudac7 from the agent-usage mod of Herdr Power Tools (Apache-2.0, Copyright 2026 Stefano Ginella): see agent-usage/NOTICE.
 // Usage: will the agents' limits last, and what is eating them; then where the usage went over
 // 24 hours, 7 days, 30 days or everything on record; then the year. Opened as a dialog
 // (`mod.open {name: "agent-usage"}`, the palette's "Usage", Cmd+Shift+U). The same mod is the sidebar

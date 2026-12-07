@@ -1,3 +1,4 @@
+// Changed by Cloudac7 from the agent-usage mod of Herdr Power Tools (Apache-2.0, Copyright 2026 Stefano Ginella): see agent-usage/NOTICE.
 // collect.mjs: token usage of Claude Code and Codex on this machine, as one JSON document.
 //
 //   node collect.mjs [flags]
