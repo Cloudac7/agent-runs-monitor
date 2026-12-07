@@ -17,7 +17,8 @@ from support import CLI, FIXTURES, LSTART, ROOT, RunCase
 
 
 SUMMARY = set(("id kind source title subtype model effort state state_reason session terminal background "
-               "started_at ended_at last_event_at steps current exit_code workdir run_dir paths resume_cmd").split())
+               "started_at ended_at last_event_at steps current exit_code workdir run_dir paths "
+               "resume_cmd terminal_resume_cmd").split())
 DETAIL = SUMMARY | set(("sandbox mode external_session review_target resume_of tokens telemetry timeline "
                         "stderr_tail final_preview prompt_preview").split())
 STEP = {"i", "kind", "text", "status", "duration_s", "at", "detail"}
@@ -39,7 +40,9 @@ class CliTests(RunCase):
         self.assertEqual(result["sessions"], [dict(session_id=sid, host="claude", hc_terminal="t1", cwd=str(self.work),
                                                     project=self.work.name, alive=True, active=True,
                                                     started_at=session["started_at"], updated_at=session["updated_at"],
-                                                    lineage=[])])
+                                                    lineage=[],
+                                                    terminal_resume_cmd="cd %s && claude --resume %s"
+                                                    % (shlex.quote(str(self.work)), sid))])
         self.assertEqual({r["kind"] for r in result["runs"]}, {"codex", "agy", "claude"})
         for run in result["runs"]:
             kind = run["kind"]
@@ -65,6 +68,7 @@ class CliTests(RunCase):
                     self.assertEqual((run["title"], run["subtype"], run["model"], run["effort"]),
                                      ("Inspect the sample", "Explore", "sample-model", None))
                     self.assertIsNone(run["resume_cmd"])
+                    self.assertIsNone(run["terminal_resume_cmd"])
                     self.assertEqual(detail["final_preview"], "Sample result.\nSecond line.")
                     self.assertEqual(detail["prompt_preview"], "Inspect the sample.")
                 else:
@@ -78,6 +82,9 @@ class CliTests(RunCase):
                     self.assertEqual(detail["external_session"], token)
                     self.assertEqual(shlex.split(run["resume_cmd"]),
                                      [kind + "-run", "-C", str(self.work), "-r", token, "..."])
+                    expected_term = ("cd %s && codex resume --no-daemon %s" if kind == "codex"
+                                     else "cd %s && agy --resume %s") % (shlex.quote(str(self.work)), token)
+                    self.assertEqual(run["terminal_resume_cmd"], expected_term)
                     self.assertEqual(detail["final_preview"], "Sample result.")
                     self.assertIsNone(detail["prompt_preview"])
 
@@ -239,14 +246,22 @@ class CliTests(RunCase):
         for sid in ("first", "cleared", "loop-a", "orphan"):
             self.agent(sid, "in-" + sid)
         groups = {g["session_id"]: g for g in self.data("ls")["sessions"]}
-        self.assertEqual(groups["branched"]["lineage"], [dict(session_id="cleared", via="fork", until=t3),
-                                                         dict(session_id="first", via="clear", until=t2)])
-        self.assertEqual(groups["cleared"]["lineage"], [dict(session_id="first", via="clear", until=t2)])
+        qwork = shlex.quote(str(self.work))
+        self.assertEqual(groups["branched"]["lineage"], [
+            dict(session_id="cleared", via="fork", until=t3,
+                 terminal_resume_cmd="cd %s && claude --resume cleared" % qwork),
+            dict(session_id="first", via="clear", until=t2,
+                 terminal_resume_cmd="cd %s && claude --resume first" % qwork)])
+        self.assertEqual(groups["cleared"]["lineage"], [
+            dict(session_id="first", via="clear", until=t2,
+                 terminal_resume_cmd="cd %s && claude --resume first" % qwork)])
         self.assertEqual(groups["first"]["lineage"], [])
         self.assertEqual([(g["active"], g["alive"]) for g in (groups["branched"], groups["cleared"], groups["first"])],
                          [(True, True), (False, False), (False, False)])
         self.assertEqual([link["session_id"] for link in groups["loop-a"]["lineage"]], ["loop-b"])
-        self.assertEqual(groups["orphan"]["lineage"], [dict(session_id="gone", via="fork", until=self.now - 4000)])
+        self.assertEqual(groups["orphan"]["lineage"], [
+            dict(session_id="gone", via="fork", until=self.now - 4000,
+                 terminal_resume_cmd="cd %s && claude --resume gone" % qwork)])
 
     def test_current_session_is_the_one_claude_code_names_for_its_process(self):
         # Claude Code's own file says which session the process is in, whatever the
@@ -2121,3 +2136,91 @@ class MultiHostTests(RunCase):
         self.assertEqual((r_codex.returncode, r_codex.stdout), (0, ""))
         for ext_id in ("ext-claude", "ext-agy", "ext-codex"):
             self.assertFalse((self.registry / "sessions" / (ext_id + ".json")).exists())
+
+    def test_terminal_resume_commands_for_sessions_and_runs(self):
+        qwork = shlex.quote(str(self.work))
+        # Host sessions across all three engines, plus empty cwd and dash-prefixed id.
+        self.session("claude-main", terminal="t1")
+        self.put("sessions", "codex-main", dict(
+            schema=1, host="codex", session_id="codex-main", cwd=str(self.work),
+            pid=os.getpid(), lstart=LSTART, hc_terminal="t2",
+            started_at=self.now - 4000, updated_at=self.now - 4000))
+        self.put("sessions", "agy-nocwd", dict(
+            schema=1, host="agy", session_id="agy-nocwd", cwd="",
+            pid=os.getpid(), lstart=LSTART, hc_terminal="t3",
+            started_at=self.now - 3000, updated_at=self.now - 3000))
+        self.put("sessions", "-dash-codex", dict(
+            schema=1, host="codex", session_id="-dash-codex", cwd=str(self.work),
+            pid=os.getpid(), lstart=LSTART, hc_terminal="t4",
+            started_at=self.now - 2000, updated_at=self.now - 2000))
+        self.put("sessions", "-dash-claude", dict(
+            schema=1, host="claude", session_id="-dash-claude", cwd="",
+            pid=os.getpid(), lstart=LSTART, hc_terminal="t5",
+            started_at=self.now - 1000, updated_at=self.now - 1000))
+
+        # External runs: claude-run, pending codex without session yet, superseded run,
+        # explicit terminal_resume template, explicit null, pre-upgrade opencode, legacy custom opencode, malformed.
+        self.external("claude-ext", kind="claude", mode="auto", sandbox=None,
+                      model=None, result_status="success")
+        pending = self.external("codex-pending", kind="codex", state="running", ended_at=None, exit_code=None)
+        (Path(pending["run_dir"]) / "events.jsonl").write_text("")
+        reused = self.artifacts / "reused-dir"
+        reused.mkdir()
+        self.put("runs", "codex-old", dict(
+            schema=1, run_id="codex-old", kind="codex", mode="exec", title="Old", state="done",
+            model="m", effort="max", sandbox="workspace-write", workdir=str(self.work),
+            run_dir=str(reused), review_target=None, resume_of=None,
+            wrapper_pid=DEAD_PID, wrapper_lstart=LSTART, pgid=1, child_pid=None,
+            started_at=self.now - 9000, ended_at=self.now - 8000, exit_code=0, signal=None,
+            external_session="thread-old", claude_session=None, claude_pid=None, hc_terminal=None))
+        (reused / "events.jsonl").write_bytes((FIXTURES / "codex.jsonl").read_bytes())
+        (reused / "final.md").write_text("New result.")
+        self.put("runs", "codex-new", dict(
+            schema=1, run_id="codex-new", kind="codex", mode="exec", title="New", state="done",
+            model="m", effort="max", sandbox="workspace-write", workdir=str(self.work),
+            run_dir=str(reused), review_target=None, resume_of=None,
+            wrapper_pid=DEAD_PID, wrapper_lstart=LSTART, pgid=1, child_pid=None,
+            started_at=self.now - 7000, ended_at=self.now - 6000, exit_code=0, signal=None,
+            external_session="thread-new", claude_session=None, claude_pid=None, hc_terminal=None))
+
+        self.external("custom-tpl", kind="mycli", fixture="opencode.jsonl",
+                      parser="opencode", resumable=False, terminal_resume=["mycli", "attach", "--id={}"])
+        self.external("opencode-explicit-null", kind="opencode", fixture="opencode.jsonl",
+                      parser="opencode", resumable=True, terminal_resume=None)
+        self.external("opencode-legacy", kind="opencode", fixture="opencode.jsonl",
+                      parser="opencode", resumable=True)
+        self.external("opencode-ancient", kind="opencode", fixture="opencode.jsonl")
+        self.external("custom-bad-tpl", kind="badcli", fixture="opencode.jsonl",
+                      parser="opencode", resumable=True, terminal_resume=[""])
+
+        listing = self.data("ls")
+        sessions = {s["session_id"]: s for s in listing["sessions"]}
+        self.assertEqual(sessions["claude-main"]["terminal_resume_cmd"],
+                         "cd %s && claude --resume claude-main" % qwork)
+        self.assertEqual(sessions["codex-main"]["terminal_resume_cmd"],
+                         "cd %s && codex resume --no-daemon codex-main" % qwork)
+        self.assertEqual(sessions["agy-nocwd"]["terminal_resume_cmd"], "agy --resume agy-nocwd")
+        self.assertEqual(sessions["-dash-codex"]["terminal_resume_cmd"],
+                         "cd %s && codex resume --no-daemon -- -dash-codex" % qwork)
+        self.assertEqual(sessions["-dash-claude"]["terminal_resume_cmd"], "claude --resume=-dash-claude")
+
+        runs = {r["id"]: r for r in listing["runs"]}
+        self.assertEqual(runs["claude-ext"]["terminal_resume_cmd"],
+                         "cd %s && claude --resume claude-session-sample" % qwork)
+        self.assertEqual(self.data("show", "claude-ext")["terminal_resume_cmd"],
+                         runs["claude-ext"]["terminal_resume_cmd"])
+        self.assertIsNone(runs["codex-pending"]["resume_cmd"])
+        self.assertIsNone(runs["codex-pending"]["terminal_resume_cmd"])
+        self.assertEqual(runs["codex-old"]["terminal_resume_cmd"],
+                         "cd %s && codex resume --no-daemon thread-old" % qwork)
+        self.assertEqual(runs["codex-new"]["terminal_resume_cmd"],
+                         "cd %s && codex resume --no-daemon thread-new" % qwork)
+        self.assertIsNone(runs["custom-tpl"]["resume_cmd"])
+        self.assertEqual(runs["custom-tpl"]["terminal_resume_cmd"],
+                         "cd %s && mycli attach --id=ses_sample" % qwork)
+        self.assertIsNotNone(runs["opencode-explicit-null"]["resume_cmd"])
+        self.assertIsNone(runs["opencode-explicit-null"]["terminal_resume_cmd"])
+        self.assertEqual(runs["opencode-legacy"]["terminal_resume_cmd"],
+                         "cd %s && opencode -s ses_sample" % qwork)
+        self.assertIsNone(runs["opencode-ancient"]["terminal_resume_cmd"])
+        self.assertIsNone(runs["custom-bad-tpl"]["terminal_resume_cmd"])

@@ -411,7 +411,10 @@ class AgentRunTests(RunCase):
                             "sep": {"command": ["opencode"], "model": ["-m", "{}"], "effort_in_model": 1},
                             "both": {"command": ["opencode"], "model": ["-m", "{}"], "effort": ["-e", "{}"],
                                      "effort_in_model": "#"},
-                            "probe": {"command": ["opencode"], "session_db_command": []}})
+                            "probe": {"command": ["opencode"], "session_db_command": []},
+                            "term_empty": {"command": ["opencode"], "terminal_resume": []},
+                            "term_blank": {"command": ["opencode"], "terminal_resume": [""]},
+                            "term_str": {"command": ["opencode"], "terminal_resume": "opencode -s {}"}})
         for argv, code, message in (
                 (["nosuch", "t"], 2, "没有名为 nosuch 的 runner"),
                 (["opencode", "-e", "high", "t"], 2, "-e 须与 -m 一起给"),
@@ -420,6 +423,9 @@ class AgentRunTests(RunCase):
                 (["sep", "t"], 2, "effort_in_model 须是非空字符串"),
                 (["both", "t"], 2, "不能再声明 effort"),
                 (["probe", "t"], 2, "session_db_command 须是非空字符串数组"),
+                (["term_empty", "t"], 2, "terminal_resume 须是非空字符串数组"),
+                (["term_blank", "t"], 2, "terminal_resume 须是非空字符串数组"),
+                (["term_str", "t"], 2, "terminal_resume 须是非空字符串数组"),
                 (["opencode", "--mode", "yolo", "t"], 2, "--mode 只接受 auto|default|plan"),
                 (["bad", "t"], 2, "缺少 command"),
                 (["codex", "t"], 2, "请用专用包装脚本 codex-run"),
@@ -538,12 +544,14 @@ class AgentRunTests(RunCase):
         self.assertEqual(result.stdout, "== agent-run toolx finished ==\nexit:    0\nrun_dir: %s\nsession: unknown\n"
                          "--- final.md ---\nWorking...\nAll done.\n" % out)
         record = self.record("toolx")
-        self.assertEqual((record["parser"], record["resumable"], record["external_session"], record["state"]),
-                         ("text", False, None, "done"))
+        self.assertEqual((record["parser"], record["resumable"], record["terminal_resume"],
+                          record["external_session"], record["state"]),
+                         ("text", False, None, None, "done"))
         shown = self.data("show", record["run_id"])
         self.assertEqual([(s["kind"], s["text"]) for s in shown["timeline"]],
                          [("message", "Working..."), ("message", "All done.")])
         self.assertIsNone(shown["resume_cmd"])
+        self.assertIsNone(shown["terminal_resume_cmd"])
         listed = self.agent_run("--list", env=env).stdout.splitlines()
         self.assertIn("toolx\t已安装\tSample tool", listed)
         self.assertIn("opencode\t已安装\tOpenCode（opencode run）", listed)
@@ -560,9 +568,12 @@ class AgentRunTests(RunCase):
                                                "--- stderr.log 末尾 ---\nSample diagnostic.\n"), result.stdout)
         record = self.record("opencode")
         self.assertEqual(record["failure"], "Model unavailable: sample/none")
+        self.assertEqual(record["terminal_resume"], ["opencode", "-s", "{}"])
         failed = self.data("show", record["run_id"])
         self.assertEqual((failed["state"], failed["state_reason"], failed["external_session"]),
                          ("failed", "退出码 1", "ses_sample"))
+        self.assertEqual(failed["terminal_resume_cmd"],
+                         "cd %s && opencode -s ses_sample" % shlex.quote(str(self.work)))
         self.assertEqual([(s["kind"], s["text"]) for s in failed["timeline"]],
                          [("error", "Model unavailable: sample/none")])
 

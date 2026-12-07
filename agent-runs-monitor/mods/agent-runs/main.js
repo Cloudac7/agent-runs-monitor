@@ -3,7 +3,7 @@
 // 三种形态：右侧停靠（dock）、整页标签（page，props.expanded）、钉出的单项浮窗（pin，props.pin）。
 
 import { View, div, svg } from "gpui-kit";
-import { h_flex, v_flex, ScrollHandle, TextView, InputState, Input } from "gpui-base";
+import { h_flex, v_flex, ScrollHandle, TextView, InputState, Input, Popover } from "gpui-base";
 import { checking, closeOverlay, exec, focused, home, notify, openOverlay, panes, props, run, setBadge, setShared, settings, shared, theme, watchFolder, window } from "herdr";
 
 const MOD = "agent-runs";
@@ -173,6 +173,8 @@ export default class AgentRuns extends View {
     this.showOld = false;
     this.openSegments = new Set(); // 「本会话」里展开了已结束项的更早各段（"段 id>下一段 id"）
     this.lineages = new Map(); // 会话 id -> 见过的 lineage：24 小时列表不再列出该会话时仍可用
+    this.sessionResume = new Map(); // 会话 id -> 见过的 terminal_resume_cmd
+    this.resumeMenu = false; // 外部运行详情栏「复制续接命令」弹出菜单是否展开
     this.copied = null; // 刚复制的按钮 id，显示"已复制 ✓"
     this.prev = null; // id -> state，判断通知用
     this.busy = false;
@@ -299,6 +301,7 @@ export default class AgentRuns extends View {
     this.confirmStop = null;
     this.stopForce = null;
     this.stopError = null;
+    this.resumeMenu = false;
   }
 
   refreshNow(cx) {
@@ -329,7 +332,13 @@ export default class AgentRuns extends View {
       if (r.code !== 0) this.error = r.stderr.trim() || `agent-runs 退出码 ${r.code}`;
       else {
         this.data = JSON.parse(r.stdout);
-        for (const s of this.data.sessions ?? []) if (s.lineage?.length) this.lineages.set(s.session_id, s.lineage);
+        for (const s of this.data.sessions ?? []) {
+          if (s.lineage?.length) this.lineages.set(s.session_id, s.lineage);
+          if (s.terminal_resume_cmd) this.sessionResume.set(s.session_id, s.terminal_resume_cmd);
+          for (const l of s.lineage ?? []) {
+            if (l.terminal_resume_cmd) this.sessionResume.set(l.session_id, l.terminal_resume_cmd);
+          }
+        }
         this.error = null;
         this.announce();
       }
@@ -358,7 +367,9 @@ export default class AgentRuns extends View {
     const listed = this.find(id);
     if (have && !LIVE.has(this.detail.state) && listed && listed.state === this.detail.state
       && listed.state_reason === this.detail.state_reason
-      && listed.model === this.detail.model && listed.effort === this.detail.effort) return;
+      && listed.model === this.detail.model && listed.effort === this.detail.effort
+      && listed.resume_cmd === this.detail.resume_cmd
+      && listed.terminal_resume_cmd === this.detail.terminal_resume_cmd) return;
     const seq = ++this.detailSeq; // 只接受最新一次请求的结果
     let r;
     try {
@@ -486,16 +497,20 @@ export default class AgentRuns extends View {
     return best;
   }
 
-  // 会话经 /clear、/branch 而来的更早各段，由近到远：{ sid, via, until, next }。
+  // 会话经 /clear、/branch 而来的更早各段，由近到远：{ sid, via, until, next, terminal_resume_cmd }。
   // until 是下一段开始的时刻，只有此前启动的运行算这段的；next 是接续它的会话。
   chainOf(sid) {
     const out = [];
     let next = sid;
     for (const l of this.sessionMap().get(sid)?.lineage ?? this.lineages.get(sid) ?? []) {
-      out.push({ sid: l.session_id, via: l.via, until: l.until, next });
+      out.push({ sid: l.session_id, via: l.via, until: l.until, next, terminal_resume_cmd: l.terminal_resume_cmd ?? null });
       next = l.session_id;
     }
     return out;
+  }
+
+  sessionResumeCmd(sid, session = null) {
+    return session?.terminal_resume_cmd ?? (sid ? this.sessionMap().get(sid)?.terminal_resume_cmd ?? this.sessionResume.get(sid) ?? null : null);
   }
 
   // 固定查看或跟随会话 sid 时列出哪些运行：它自己的，以及更早各段里在接续之前启动的。
@@ -527,10 +542,14 @@ export default class AgentRuns extends View {
     const live = e.runs.filter((r) => LIVE.has(r.state)).length;
     const tip = [e.session.project, `最后活动 ${hm(e.seen)}`].filter(Boolean).join(" · ")
       + "。退出后新开的会话不接续它；固定查看后，点标题旁的 ✕ 回到跟随当前终端";
+    const resumeCmd = this.sessionResumeCmd(e.sid, e.session);
     return v_flex().id("ar-earlier").mt(14).items_center().gap(6)
       .child(div().text_size(12).text_color(t.muted).whitespace_normal().text_center()
         .child(`此终端之前的会话 ${shortSid(e.sid)} 有 ${e.runs.length} 个运行${live ? `（${live} 个仍在运行）` : ""}`))
-      .child(this.button(t, "ar-earlier-go", "查看该会话", (_e, cx) => { this.pinnedSession = e.sid; this.filter = null; cx.notify(); }, true, tip));
+      .child(h_flex().gap(6).flex_wrap().justify_center()
+        .child(this.button(t, "ar-earlier-go", "查看该会话", (_e, cx) => { this.pinnedSession = e.sid; this.filter = null; cx.notify(); }, true, tip))
+        .when(Boolean(resumeCmd), (el) => el.child(this.button(t, "ar-earlier-resume", "复制续接命令",
+          (_e, cx) => this.copy(cx, "ar-earlier-resume", resumeCmd), true, `复制命令以在终端继续该会话：\n${resumeCmd}`))));
   }
 
   boundSession() {
@@ -715,7 +734,15 @@ export default class AgentRuns extends View {
     const runs = this.scoped();
     if (runs.length === 0) {
       if (hiddenCount > 0 && !this.showHidden) {
-        return this.hint(t, `当前范围的 ${hiddenCount} 项记录已隐藏`, "隐藏仅影响本面板视图，不删除底层日志。", ["显示已隐藏项", (_e, cx) => { this.showHidden = true; cx.notify(); }]);
+        const bound = this.scope === "session" ? this.boundSession() : null;
+        const hint = this.hint(t, `当前范围的 ${hiddenCount} 项记录已隐藏`, "隐藏仅影响本面板视图，不删除底层日志。", ["显示已隐藏项", (_e, cx) => { this.showHidden = true; cx.notify(); }]);
+        if (bound?.sid) {
+          const synth = { key: bound.sid, session: bound.session, sid: bound.sid, terminal: bound.session?.hc_terminal ?? null, runs: [], pinned: false };
+          return v_flex().id("ar-list").flex_1().min_h(0).pb(8).overflow_y_scrollbar()
+            .child(this.groupHeader(t, synth))
+            .child(hint);
+        }
+        return hint;
       }
       if (this.scope === "all") {
         return this.history
@@ -782,10 +809,10 @@ export default class AgentRuns extends View {
       return 0;
     });
     const rows = [];
-    if (bound?.sid && chain.length && !groups.some((g) => g.sid === bound.sid)) {
-      // 当前会话自己还没有运行，更早各段有：先给出当前会话，免得旧运行看着像它的。
+    if (bound?.sid && !groups.some((g) => g.sid === bound.sid)) {
+      // 当前会话自己还没有可见运行（如仅更早各段有运行，或按状态筛选后为空）：仍给出当前会话头，免得旧运行看着像它的或丢失会话操作。
       rows.push(this.groupHeader(t, { key: bound.sid, session: bound.session, sid: bound.sid, terminal: bound.session?.hc_terminal ?? null, runs: [], pinned: false }));
-      if (!bucket) rows.push(div().px(12).pl(28).py(4).text_size(12).text_color(t.dim).child(`${viaCmd(chain[0].via)} 后暂无新运行`));
+      if (chain.length && !bucket) rows.push(div().px(12).pl(28).py(4).text_size(12).text_color(t.dim).child(`${viaCmd(chain[0].via)} 后暂无新运行`));
     }
     for (const g of groups) {
       rows.push(this.groupHeader(t, g));
@@ -830,6 +857,18 @@ export default class AgentRuns extends View {
     return v_flex().id("ar-list").flex_1().min_h(0).pb(8).overflow_y_scrollbar().children(rows);
   }
 
+  sessionResumeLink(t, id, cmd, active = false) {
+    const tip = active
+      ? `复制续接命令（该会话当前活跃，建议直接「跳转终端」或先退出原终端）：\n${cmd}`
+      : `复制命令以在终端继续该会话：\n${cmd}`;
+    return div().id(id).flex_none().cursor_pointer()
+      .text_color(this.copied === id ? t.done : t.dim)
+      .hover((s) => s.text_color(t.accent))
+      .tooltip(tip)
+      .on_click((_e, cx) => { cx.stop_propagation(); this.copy(cx, id, cmd); })
+      .child(this.copied === id ? "已复制 ✓" : "复制续接命令");
+  }
+
   // 「本会话」里一段更早的会话：怎样接续到下一段、何时；已结束的项可展开。
   segmentHeader(t, seg, folded, open, toggle) {
     const at = hm(seg.until);
@@ -837,9 +876,11 @@ export default class AgentRuns extends View {
       ? `${at} 从会话 ${shortSid(seg.sid)} /branch 出会话 ${shortSid(seg.next)}；只列分支前启动的运行，之后的在「全部」里`
       : `会话 ${shortSid(seg.sid)} 在 ${at} ${viaCmd(seg.via)} 后接续为会话 ${shortSid(seg.next)}；只列此前启动的运行`;
     const failed = folded.filter((r) => r.state === "failed" || r.state === "orphaned").length;
+    const resumeCmd = seg.terminal_resume_cmd ?? this.sessionResumeCmd(seg.sid);
     return h_flex().id(`ar-seg-${seg.sid}`).px(12).pt(8).pb(3).gap(6).items_center().text_size(11.5).text_color(t.dim)
       .child(div().id(`ar-seg-l-${seg.sid}`).flex_1().min_w(0).truncate().text_color(t.muted).tooltip(tip)
         .child(`${viaCmd(seg.via)} 前 · ${at} · ${shortSid(seg.sid)}`))
+      .when(Boolean(resumeCmd), (el) => el.child(this.sessionResumeLink(t, `ar-seg-resume-${seg.sid}`, resumeCmd, false)))
       .when(toggle && folded.length > 0, (el) => el.child(div().id(`ar-seg-t-${seg.sid}`).flex_none().px(4).rounded(4).cursor_pointer()
         .hover((s) => s.bg(t.hover).text_color(t.foreground))
         .on_click((_e, cx) => {
@@ -867,9 +908,10 @@ export default class AgentRuns extends View {
     const bits = [host, g.terminal, g.sid && name !== `会话 ${shortSid(g.sid)}` ? `会话 ${shortSid(g.sid)}` : null].filter(Boolean).join(" · ");
     const term = g.terminal ?? this.successorTerminal(g.sid);
     const jump = this.jumpState(g.sid, g.session, term, g.runs);
+    const resumeCmd = this.sessionResumeCmd(g.sid, g.session);
     const canPick = this.scope === "all" && Boolean(g.sid);
     return h_flex().id(`ar-g-${g.key}`).px(12).pt(8).pb(3).gap(6).items_center().text_size(11.5).text_color(t.dim)
-      .child(h_flex().id(`ar-gsel-${g.key}`).flex_1().min_w(0).gap(4)
+      .child(h_flex().id(`ar-gsel-${g.key}`).flex_1().min_w(0).overflow_hidden().gap(4)
         .when(canPick, (el) => el.cursor_pointer().hover((s) => s.text_color(t.foreground)).tooltip("只看该会话")
           .on_click((_e, cx) => {
             this.pinnedSession = g.sid;
@@ -879,6 +921,7 @@ export default class AgentRuns extends View {
           }))
         .child(div().flex_none().max_w(180).truncate().text_color(t.muted).child(name))
         .when(Boolean(bits), (el) => el.child(div().min_w(0).truncate().child(`· ${bits}`))))
+      .when(Boolean(resumeCmd), (el) => el.child(this.sessionResumeLink(t, `ar-sresume-${g.key}`, resumeCmd, this.activeHere(g.session))))
       .when(Boolean(term), (el) => el.child(jump.ok
         ? div().id(`ar-jump-${g.key}`).flex_none().cursor_pointer().hover((s) => s.text_color(t.accent))
             .tooltip(jump.tip).on_click(() => this.jumpTo(term)).child("跳转终端 ↗")
@@ -959,6 +1002,7 @@ export default class AgentRuns extends View {
       this.confirmStop = null;
       this.stopForce = null;
       this.stopError = null;
+      this.resumeMenu = false;
       cx.notify();
     }
   }
@@ -1139,6 +1183,47 @@ export default class AgentRuns extends View {
       .when(Boolean(right), (el) => el.child(div().flex_none().text_color(t.dim).child(right)));
   }
 
+  resumeAction(t, r, live) {
+    const termCmd = r.terminal_resume_cmd || null;
+    const wrapCmd = r.resume_cmd || null;
+    const liveWarn = "运行中续接会与当前运行冲突，等它结束再用";
+    if (termCmd && wrapCmd) {
+      const copied = this.copied === "ar-resume";
+      const trigger = div().id("ar-resume").flex_none().px(8).py(2).rounded(5).border(1)
+        .border_color(t.border).text_size(12)
+        .text_color(copied ? t.done : t.foreground)
+        .cursor_pointer().hover((s) => s.bg(t.hover))
+        .tooltip(live ? `${liveWarn}；点击选择终端交互或脚本续接` : "选择复制终端交互续接或包装脚本续接命令")
+        .child(copied ? "已复制 ✓" : "复制续接命令 ▾");
+      const item = (id, title, cmd) => v_flex().id(id).w_full().min_w(0).overflow_hidden().px(8).py(5).gap(2).rounded(4).cursor_pointer()
+        .hover((s) => s.bg(t.hover))
+        .tooltip(cmd)
+        .on_click((_e, cx) => {
+          cx.stop_propagation();
+          this.resumeMenu = false;
+          this.copy(cx, "ar-resume", cmd);
+        })
+        .child(div().text_size(12).text_color(t.foreground).child(title))
+        .child(div().w_full().min_w(0).truncate().text_size(11).text_color(t.dim).font_family(this.mono()).child(cmd));
+      const menu = v_flex().id("ar-resume-menu").min_w(240).max_w(340).p(4).gap(2).rounded(6)
+        .border(1).border_color(t.border).bg(t.popover ?? t.raised ?? t.surface).shadow_md()
+        .when(live, (el) => el.child(div().px(8).pt(3).pb(4).border_b(1).border_color(t.border)
+          .text_size(11).text_color(t.working).whitespace_normal().child(liveWarn)))
+        .child(item("ar-resume-term", "在终端中继续（交互）", termCmd))
+        .child(item("ar-resume-wrap", "包装脚本续接（非交互）", wrapCmd));
+      return Popover.new("ar-resume-pop").anchor("bottom_left")
+        .open(this.resumeMenu)
+        .on_open_change((open, cx) => { this.resumeMenu = open; cx.notify(); })
+        .trigger(trigger)
+        .content(menu);
+    }
+    const onlyCmd = termCmd || wrapCmd;
+    const tip = onlyCmd
+      ? (live ? `${liveWarn}\n${onlyCmd}` : `复制命令：\n${onlyCmd}`)
+      : (live ? "还没有可续接的会话 id" : "没有可续接的会话 id");
+    return this.button(t, "ar-resume", "复制续接命令", (_e, cx) => this.copy(cx, "ar-resume", onlyCmd), Boolean(onlyCmd), tip);
+  }
+
   // 底部操作栏：运行中外部 run 提供二次确认停止；第一个常规按钮随当前页变化。
   actions(t, r) {
     const live = LIVE.has(r.state);
@@ -1166,8 +1251,7 @@ export default class AgentRuns extends View {
       .when(fileOk, (el) => el.child(this.button(t, "ar-file", file[1], () => { exec("open", [file[0]]); })))
       .child(this.button(t, "ar-open", "打开运行目录", () => { exec("open", [r.run_dir]); }))
       .child(this.button(t, "ar-copy", "复制目录路径", (_e, cx) => this.copy(cx, "ar-copy", r.run_dir)))
-      .when(!isSubagent(r), (el) => el.child(this.button(t, "ar-resume", "复制续接命令", (_e, cx) => this.copy(cx, "ar-resume", r.resume_cmd), Boolean(r.resume_cmd),
-        r.resume_cmd ? (live ? "运行中续接会与当前运行冲突，等它结束再用" : null) : "还没有可续接的会话 id")))
+      .when(!isSubagent(r), (el) => el.child(this.resumeAction(t, r, live)))
       .when(Boolean(term), (el) => el.child(this.button(t, "ar-goto", "跳转终端 ↗", () => this.jumpTo(term), jump.ok, jump.tip)));
   }
 }

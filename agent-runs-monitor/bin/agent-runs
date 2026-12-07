@@ -1431,6 +1431,46 @@ def resume_command(record, session):
     return None
 
 
+def terminal_resume_command(kind, session, workdir=None, template=None):
+    if not isinstance(session, str) or not session:
+        return None
+    if template is not None:
+        if not (isinstance(template, list) and template
+                and all(isinstance(part, str) for part in template) and template[0]):
+            return None
+        cmd = " ".join(shlex.quote(part.replace("{}", session)) for part in template)
+    elif kind == "claude":
+        cmd = ("claude --resume=" if session.startswith("-") else "claude --resume ") + shlex.quote(session)
+    elif kind == "codex":
+        # Place --no-daemon after `resume` so it works both when the user has
+        # `alias codex='codex --no-daemon'` (global + subcommand flag parses cleanly,
+        # whereas two global `--no-daemon` flags fail) and when they have no alias.
+        cmd = ("codex resume --no-daemon -- " if session.startswith("-")
+               else "codex resume --no-daemon ") + shlex.quote(session)
+    elif kind == "agy":
+        cmd = ("agy --resume=" if session.startswith("-") else "agy --resume ") + shlex.quote(session)
+    else:
+        return None
+    if isinstance(workdir, str) and workdir:
+        cd = "cd -- " if workdir.startswith("-") else "cd "
+        return "%s%s && %s" % (cd, shlex.quote(workdir), cmd)
+    return cmd
+
+
+def terminal_resume_for_record(record, session):
+    kind = record["kind"]
+    workdir = record.get("workdir")
+    if kind in ("codex", "agy", "claude"):
+        return terminal_resume_command(kind, session, workdir)
+    if "terminal_resume" in record:
+        template = record["terminal_resume"]
+        return terminal_resume_command(kind, session, workdir, template=template) if template is not None else None
+    # Pre-upgrade opencode runs recorded parser/resumable before terminal_resume existed.
+    if kind == "opencode" and record.get("parser") == "opencode" and record.get("resumable"):
+        return terminal_resume_command(kind, session, workdir, template=["opencode", "-s", "{}"])
+    return None
+
+
 def head_external_session(record):
     session = record.get("external_session")
     if session:
@@ -1475,7 +1515,8 @@ def superseded_run(record, snapshot, clock, limit):
                last_event_at=record["ended_at"], steps=None, current=None,
                exit_code=record["exit_code"], workdir=record["workdir"], run_dir=record["run_dir"],
                paths=dict(prompt=None, final=None, stderr=None, events=None),
-               resume_cmd=resume_command(record, ext_session))
+               resume_cmd=resume_command(record, ext_session),
+               terminal_resume_cmd=terminal_resume_for_record(record, ext_session))
     if limit is not None:
         run.update(sandbox=record["sandbox"], mode=record["mode"],
                    external_session=ext_session,
@@ -1518,7 +1559,8 @@ def external_run(record, snapshot, clock, thresholds, limit):
                background=True, started_at=record["started_at"], ended_at=record["ended_at"],
                last_event_at=last, steps=log.count(), current=log.current_summary(),
                exit_code=record["exit_code"], workdir=record["workdir"], run_dir=str(directory),
-               paths={k: str(v) for k, v in paths.items()}, resume_cmd=resume_cmd)
+               paths={k: str(v) for k, v in paths.items()}, resume_cmd=resume_cmd,
+               terminal_resume_cmd=terminal_resume_for_record(record, ext_session))
     if limit is not None:
         run.update(sandbox=record["sandbox"], mode=record["mode"],
                    external_session=ext_session, review_target=record["review_target"],
@@ -1572,7 +1614,7 @@ def claude_run(meta_path, sid, session, snapshot, clock, thresholds, limit, cuto
                last_event_at=last, steps=log.count(), current=log.current_summary(), exit_code=None,
                workdir=session["cwd"] if session else None,
                run_dir=str(events.parent), paths=dict(events=str(events), final=None, stderr=None,
-                                                      prompt=None), resume_cmd=None)
+                                                      prompt=None), resume_cmd=None, terminal_resume_cmd=None)
     if limit is not None:
         preview = truncate_preview(log.last_text) if state == "done" else None
         run.update(sandbox=None, mode=None,
@@ -1981,7 +2023,7 @@ def codex_subagents(codex_home, sessions, ext_parents, snapshot, clock, threshol
                        workdir=row["cwd"] or None, run_dir=run_dir,
                        paths=dict(events=str(rollout) if rollout_exists else None,
                                   final=None, stderr=None, prompt=None),
-                       resume_cmd=None)
+                       resume_cmd=None, terminal_resume_cmd=None)
             if limit is not None:
                 final_preview = None
                 if state == "done" and history_con is not None:
@@ -2178,7 +2220,7 @@ def agy_subagents(agy_home, sessions, ext_parents, snapshot, clock, thresholds,
                        exit_code=None, workdir=workdir, run_dir=str(brain_dir),
                        paths=dict(events=str(transcript) if stat is not None else None,
                                   final=None, stderr=None, prompt=None),
-                       resume_cmd=None)
+                       resume_cmd=None, terminal_resume_cmd=None)
             if limit is not None:
                 final_text = log.last_text or log.last_response
                 run.update(sandbox=None, mode=None, external_session=None, review_target=None,
@@ -2400,12 +2442,16 @@ def inventory(clock, thresholds, cutoff=None, terminal=None, sid=None, wanted=No
         time its successor started: its runs from then on are not s's history."""
         chain, seen, cur = [], {s["session_id"]}, s
         while cur.get("parent_session") and cur["parent_session"] not in seen and len(chain) < 32:
-            seen.add(cur["parent_session"])
-            chain.append(dict(session_id=cur["parent_session"], via=cur.get("parent_via"),
-                              until=cur["started_at"]))
-            cur = sessions.get(cur["parent_session"])
-            if cur is None:
+            parent_sid = cur["parent_session"]
+            seen.add(parent_sid)
+            parent = sessions.get(parent_sid)
+            ref = parent if parent is not None else cur
+            chain.append(dict(session_id=parent_sid, via=cur.get("parent_via"),
+                              until=cur["started_at"],
+                              terminal_resume_cmd=terminal_resume_command(session_host(ref), parent_sid, ref.get("cwd"))))
+            if parent is None:
                 break
+            cur = parent
         return chain
 
     represented = {r["session"] for r in runs}
@@ -2415,7 +2461,8 @@ def inventory(clock, thresholds, cutoff=None, terminal=None, sid=None, wanted=No
                    active=session_active[s["session_id"]],
                    started_at=s["started_at"],
                    updated_at=s.get("updated_at") or s["started_at"],
-                   lineage=lineage(s))
+                   lineage=lineage(s),
+                   terminal_resume_cmd=terminal_resume_command(session_host(s), s["session_id"], s.get("cwd")))
               for s in sessions.values()
               if (s["session_id"] in represented
                   or (session_active[s["session_id"]]
