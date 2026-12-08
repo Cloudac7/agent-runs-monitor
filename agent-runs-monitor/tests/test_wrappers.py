@@ -504,6 +504,52 @@ class AgentRunTests(RunCase):
                     result = self.invoke([wrapper, "Task", option])
                     self.assertEqual((result.returncode, result.stderr), (2, "%s: %s 缺少取值\n" % (wrapper, option)))
 
+    def test_agy_plan_runs_commands_in_a_read_only_sandbox(self):
+        # Headless, agy denies whatever needs an approval and ends the turn without an answer;
+        # plan mode would deny every shell command. Its commands go to the terminal sandbox,
+        # for this run only.
+        argv = self.base / "argv.json"
+        settings = ["--settings", '{"toolPermission":"proceed-in-sandbox"}']
+        for args, sandbox, note in ((["--mode", "plan"], True, True),
+                                    (["--mode", "plan", "--yolo"], False, False),
+                                    (["--mode", "plan", "--no-preamble"], True, False),
+                                    ([], False, False),
+                                    (["--sandbox"], False, False)):
+            with self.subTest(args=args):
+                out = self.base / ("a-" + "-".join(args))
+                result = self.invoke(["agy-run", "-o", str(out), *args, "Task."], env=dict(STUB_ARGV=str(argv)))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                seen = json.loads(argv.read_text())
+                self.assertEqual(seen[seen.index("--settings"):seen.index("--settings") + 2] if "--settings" in seen else [],
+                                 settings if sandbox else [])
+                self.assertEqual("--sandbox" in seen, sandbox or "--sandbox" in args)
+                self.assertEqual("[Plan mode]" in (out / "prompt.md").read_text(), note)
+        dry = self.invoke(["agy-run", "--dry-run", "-o", str(self.base / "dry"), "--mode", "plan", "Task."])
+        self.assertIn("--sandbox --settings \\{\\\"toolPermission\\\":\\\"proceed-in-sandbox\\\"\\}", dry.stdout)
+
+    def test_agy_run_without_an_answer(self):
+        # agy answers "" and exits 0 after a denied approval: the run failed, and says how to go on.
+        events = self.base / "empty.jsonl"
+        events.write_text('{"event":"result","result":{"conversation_id":"conv-empty","status":"SUCCESS","response":""}}\n')
+        denied = ('jetski: no output produced — a tool required the "command" permission that headless mode '
+                  'cannot prompt for, so it was auto-denied.')
+        for stderr, code in ((denied, 4), ("Other diagnostic.", 0)):
+            with self.subTest(stderr=stderr):
+                out = self.base / ("e%d" % code)
+                result = self.invoke(["agy-run", "-o", str(out), "--mode", "plan", "Task."],
+                                     env=dict(STUB_EVENTS=str(events), STUB_STDERR=stderr))
+                self.assertEqual(result.returncode, code, result.stderr)
+                self.assertEqual((out / "final.md").read_bytes(), b"")
+                self.assertIn("--- 无最终答复；stderr.log 末尾 ---\n%s\n" % stderr, result.stdout)
+                self.assertEqual("-r conv-empty 续接" in result.stdout, code == 4)
+                path, = (self.registry / "runs").glob("agy-*.json")
+                run = json.loads(path.read_bytes())
+                self.assertEqual((run["state"], run["exit_code"], run["final_bytes"]),
+                                 ("failed" if code else "done", code, 0))
+                listed, = self.data("ls", "--all")["runs"]
+                self.assertEqual(listed["state"], "failed")
+                path.unlink()
+
     def test_codex_bypasses_the_proxy_it_inherits(self):
         # Claude Code passes its HTTP(S)_PROXY (the user's relay) to what it starts; Codex's
         # Responses WebSocket cannot get through it. Codex's own shell commands get their

@@ -127,7 +127,7 @@ alias codex='codex --no-daemon'
 
 四个包装脚本共用一套参数：`-C DIR`（工作目录）、`-T TITLE`（标题，最多 60 字符；省略时依次取审查模式的 `审查 <目标>`、正文首个 `#` Markdown 标题或首行）、`-m MODEL`、`-e EFFORT`、`-f FILE|-`（从文件或标准输入读入提示，可与命令行提示同用）、`-r ID|last`（续接会话）、`-o DIR`（指定产物目录）、`--no-preamble`、`--dry-run` 与 `-h`。（在 `agent-run` 中，`-m`、`-e`、`-r` 仅在目标 runner 声明了对应字段时接受。）
 
-每次运行会在产物目录生成 `prompt.md`、`events.jsonl`、`events.times`、`stderr.log`、`final.md`、`session.txt`（`agy-run` 另含 `agy.log`），结束时向 stdout 打印退出码、`run_dir`、`session`（可续接时附带续接命令）以及 `final.md` 全文。脚本默认会在提示末尾附一段非交互运行说明，约束外部智能体不要中途提问、将应由主控裁决的事项列在 `Pending decisions` 后停止（`codex-run --review` 自动关闭此附注；也可手动加 `--no-preamble` 关闭）。
+每次运行会在产物目录生成 `prompt.md`、`events.jsonl`、`events.times`、`stderr.log`、`final.md`、`session.txt`（`agy-run` 另含 `agy.log`），结束时向 stdout 打印退出码、`run_dir`、`session`（可续接时附带续接命令）以及 `final.md` 全文。脚本默认会在提示末尾附一段非交互运行说明，约束外部智能体不要中途提问、将应由主控裁决的事项列在 `Pending decisions` 后停止（`codex-run --review` 自动关闭此附注；也可手动加 `--no-preamble` 关闭）。无人值守的 `agy` 会拒绝一切需要授权的操作，之后可能没有答复却以 0 退出；`agy-run` 把这种运行按失败报，退出码 4。
 
 ```bash
 # Codex：从简报文件启动任务，指定标题和输出目录
@@ -194,7 +194,7 @@ python3 -m unittest discover -s tests
 |---|---|---|---|---|---|
 | `codex-run` | `gpt-6.2-astra` | `max`（`low`\|`medium`\|`high`\|`xhigh`\|`max`\|`ultra`） | `workspace-write`（`read-only`\|`workspace-write`\|`danger-full-access`） | `workspace-write` 下默认开网；默认开 live web search | `-m` / `$CODEX_RUN_MODEL`、`-e` / `$CODEX_RUN_EFFORT`、`--tier`（沿用 `~/.codex/config.toml`）、`-s`、`--no-net`、`--no-web`、`--add-dir`、`-i` |
 | `codex-run --review` | `gpt-6.2-sol` | `high` | `read-only`（自动关闭非交互附注） | 默认开 live web search；`read-only` 下不附加 `workspace-write` 联网配置 | `-m` / `$CODEX_RUN_REVIEW_MODEL`、`-e` / `$CODEX_RUN_REVIEW_EFFORT`、`--tier`、`-s`、`--no-web` |
-| `agy-run` | `gemini-4-neon-xhigh`（即 `gemini-4-neon-<EFFORT>`） | `xhigh`（`low`\|`medium`\|`high`\|`xhigh`） | `--mode auto`（`auto`\|`accept-edits`\|`plan`）；终端沙箱默认关；时限 `0`（不限） | 沿用 `agy` 自身默认 | `-e`（Neon 档位）、`-m` / `$AGY_RUN_MODEL`（完整模型 ID，覆盖 `-e`）、`--mode`、`--sandbox`、`--yolo`、`--add-dir`、`-t` |
+| `agy-run` | `gemini-4-neon-xhigh`（即 `gemini-4-neon-<EFFORT>`） | `xhigh`（`low`\|`medium`\|`high`\|`xhigh`） | `--mode auto`（`auto`\|`accept-edits`\|`plan`）；终端沙箱默认关，`plan` 下自动开，命令在沙箱里直接执行（能读工作区，不能写，不联网）；时限 `0`（不限） | 沿用 `agy` 自身默认 | `-e`（Neon 档位）、`-m` / `$AGY_RUN_MODEL`（完整模型 ID，覆盖 `-e`）、`--mode`、`--sandbox`、`--yolo`、`--add-dir`、`-t` |
 | `claude-run` | 沿用 Claude Code 自身配置 | `high`（`low`\|`medium`\|`high`\|`xhigh`\|`max`） | `--mode auto`（`auto`\|`acceptEdits`\|`plan`\|`dontAsk`\|`bypassPermissions`\|`manual`）；附带 `--permission-prompts none` | 沿用 Claude Code 自身默认 | `-m` / `$CLAUDE_RUN_MODEL`、`-e` / `$CLAUDE_RUN_EFFORT`、`--mode`、`--yolo`、`--add-dir` |
 | `agent-run opencode` | 沿用 OpenCode 自身配置 | 模型默认（OpenCode variant） | `--mode default`（`default`\|`auto`\|`plan`）；使用 `--standalone` | 沿用 OpenCode 自身默认 | `-m provider/model`（或 `provider/model#<variant>`）、`-e <variant>`（须与 `-m` 同给）、`--mode`、`-a ARG` |
 

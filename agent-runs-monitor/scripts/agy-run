@@ -15,8 +15,9 @@ usage() {
   -e EFFORT     Neon 档位 low|medium|high|xhigh（默认 xhigh），即模型 gemini-4-neon-<EFFORT>
   -m MODEL      直接指定模型 id，覆盖 -e（仅在用户指名其他模型时用；列表见 `agy models`）
   --mode MODE   auto|accept-edits|plan（默认 auto：工作区内可直接改文件）
-  --yolo        --dangerously-skip-permissions：自动批准所有工具权限请求
-  --sandbox     启用 agy 终端沙箱
+                plan 只读：命令在终端沙箱里直接执行，能读工作区，不能写，不联网
+  --yolo        --dangerously-skip-permissions：自动批准所有工具权限请求（plan 下也不再开沙箱）
+  --sandbox     启用 agy 终端沙箱（plan 模式自动启用）
   --add-dir DIR 额外加入 workspace 的目录（可重复）
   -t TIMEOUT    print 模式时限，如 30m、2h（默认 0=不限时）
   -r ID|last    续接已有会话（conversation id，或 last 表示最近一次）
@@ -28,6 +29,7 @@ usage() {
 
 产物（在产物目录中）: prompt.md  events.jsonl  stderr.log  final.md  session.txt
 结束时 stdout 打印 run_dir / session / exit 以及 final.md 全文。
+退出码沿用 agy 的；agy 自动拒绝了需要授权的操作、本轮没有答复时为 4。
 EOF
 }
 
@@ -75,6 +77,11 @@ done
 
 case "$EFFORT" in low|medium|high|xhigh) ;; *) echo "agy-run: -e 只接受 low|medium|high|xhigh" >&2; exit 2 ;; esac
 MODEL="${MODEL:-gemini-4-neon-$EFFORT}"
+# plan 只读。无人值守时，需要授权的操作一律被拒，且整轮没有答复地结束，plan 下连只读的命令也不例外。
+# 让命令进终端沙箱直接执行：能读工作区和 --add-dir 的目录，不能写，不联网，只有临时目录可写。
+# 加了 --yolo 就不设沙箱，照用户的意思全部放行。
+PLAN_SANDBOX=0
+[ "$MODE" = plan ] && [ "$YOLO" = 0 ] && PLAN_SANDBOX=1
 
 command -v agy >/dev/null 2>&1 || { echo "agy-run: 找不到 agy 命令" >&2; exit 127; }
 [ -d "$WORKDIR" ] || { echo "agy-run: 工作目录不存在: $WORKDIR" >&2; exit 2; }
@@ -99,6 +106,10 @@ if [ "$PREAMBLE" = 1 ]; then
   PROMPT="$PROMPT
 
 [Run mode] You are running non-interactively; nobody can answer questions or permission prompts mid-run. Do not call ask_question: for execution details, make reasonable assumptions, state them in your final message, and finish the task. Do only what this brief asks, then stop. Decisions that belong to the controlling agent are not yours: accepting or rejecting review findings, changes outside the stated scope, choices between approaches, and follow-up work beyond the brief. List them under 'Pending decisions' in your final message without acting on them; the controller will instruct you. Working directory: $WORKDIR"
+  # 加了 --add-dir 时，命令默认在加进来的目录里执行，不在工作区
+  [ "$PLAN_SANDBOX" = 1 ] && PROMPT="$PROMPT
+
+[Plan mode] This run is read-only. Shell commands run in a terminal sandbox without asking: they can read the working directory and any added folders but cannot write to them, cannot see other folders, and have no network; only temporary directories such as /tmp are writable. Give commands absolute paths, because their default directory can be an added folder. Read files elsewhere with view_file, list_dir, find_by_name and grep_search. Do not use the file-editing tools, and do not ask to run a command outside the sandbox: anything that needs an approval is denied here and ends the run with no answer. Put your whole answer in your final message, not only in a plan file."
 fi
 
 if [ -z "$OUTDIR" ]; then
@@ -111,7 +122,9 @@ printf '%s\n' "$PROMPT" > "$OUTDIR/prompt.md"
 CMD=(agy --model "$MODEL" --mode "$MODE" --output-format stream-json --print-timeout "$TIMEOUT"
   --log-file "$OUTDIR/agy.log")
 [ "$YOLO" = 1 ] && CMD+=(--dangerously-skip-permissions)
-[ "$SANDBOX" = 1 ] && CMD+=(--sandbox)
+if [ "$SANDBOX" = 1 ] || [ "$PLAN_SANDBOX" = 1 ]; then CMD+=(--sandbox); fi
+# 只对本次运行生效，不写进 agy 的 settings.json
+[ "$PLAN_SANDBOX" = 1 ] && CMD+=(--settings '{"toolPermission":"proceed-in-sandbox"}')
 for d in ${ADD_DIRS[@]+"${ADD_DIRS[@]}"}; do CMD+=(--add-dir "$d"); done
 if [ -n "$RESUME" ]; then
   if [ "$RESUME" = "last" ]; then CMD+=(--continue); else CMD+=(--conversation "$RESUME"); fi
@@ -129,10 +142,17 @@ echo "agy-run: model=$MODEL mode=$MODE workdir=$WORKDIR run_dir=$OUTDIR" >&2
 run_agent agy "$MODE" "" ""
 RC=$?
 
-jq -r 'select(.event == "result") | .result.response // empty' "$OUTDIR/events.jsonl" 2>/dev/null > "$OUTDIR/final.md"
+# 空答复（""）不写成一个空行，免得没有答复的一轮看着像有
+jq -r 'select(.event == "result") | .result.response // empty | select(. != "")' "$OUTDIR/events.jsonl" 2>/dev/null > "$OUTDIR/final.md"
 STATUS="$(jq -r 'select(.event == "result") | .result.status // empty' "$OUTDIR/events.jsonl" 2>/dev/null | tail -1)"
 SESSION="$(jq -r '(.conversation_id // .init.conversation_id // .result.conversation_id // empty)' "$OUTDIR/events.jsonl" 2>/dev/null | head -1)"
 printf '%s\n' "$SESSION" > "$OUTDIR/session.txt"
+# 需要授权的操作在无人值守时被自动拒绝后，agy 不给答复却仍以 0 退出：按失败报
+DENIED=0
+if [ "$RC" = 0 ] && [ ! -s "$OUTDIR/final.md" ] && grep -q "auto-denied" "$OUTDIR/stderr.log" 2>/dev/null; then
+  DENIED=1
+  RC=4
+fi
 registry_finish "$RC" "$SESSION" "$STATUS"
 
 echo "== agy-run finished =="
@@ -146,5 +166,9 @@ if [ -s "$OUTDIR/final.md" ]; then
 else
   echo "--- 无最终答复；stderr.log 末尾 ---"
   tail -n 30 "$OUTDIR/stderr.log"
+  if [ "$DENIED" = 1 ]; then
+    echo "--- agy-run ---"
+    echo "agy 自动拒绝了一个需要授权的操作，本轮因此没有答复。可用 -r ${SESSION:-<id>} 续接，并说明改用读文件的工具或沙箱内的命令。"
+  fi
 fi
 exit $RC

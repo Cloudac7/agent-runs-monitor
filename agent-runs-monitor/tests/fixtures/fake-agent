@@ -54,7 +54,7 @@ if "STUB_FORKER" in os.environ:  # a build tool that keeps starting workers
 if "STUB_SHELL" in os.environ:  # a shell command the agent runs, in the background
     import subprocess
     subprocess.Popen(["/bin/sh", "-c", os.environ["STUB_SHELL"]])
-print("Sample diagnostic.", file=sys.stderr)
+print(os.environ.get("STUB_STDERR", "Sample diagnostic."), file=sys.stderr)
 with Path(os.environ.get("STUB_EVENTS", fixture)).open() as events:
     for index, line in enumerate(events):
         print(line, end="", flush=True)
