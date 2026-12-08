@@ -9,6 +9,7 @@
 //   danger()     how bad a block is; byDanger() sorts blocks, the most in danger first
 //   verdict()    the dialog's two lines for one agent's weekly limit
 //   short()      the sidebar widget's few words; widgetRows() its rows, by each agent's chosen window
+//   resetWords() when a window resets, for the widget's tooltips
 
 import { pace, verdict as gauge, burn, BURN_KEEP_MS, usableMsBetween, formatBudget, formatRate, WEEK_MS, HOUR_MS, USABLE_DAY_MS, localMidnight } from "./pace.js";
 
@@ -276,13 +277,20 @@ const WIDGET_NAMES = { claude: "Claude", codex: "Codex", gemini: "Gemini", agy3p
 // A reading older than this is said as its time, and drawn dim.
 const STALE_MS = 6 * HOUR_MS;
 
+// When a window resets, for the widget's tooltips: "今天 15:00 重置（还有 4 小时）". A window
+// already dry says it in its words ("今天 15:00 恢复"): then null.
+export function resetWords(b, now) {
+  if (!b?.resets || b.pace?.state === "out") return null;
+  return `${shortWhen(b.resets, now)} 重置（还有 ${dur(b.resets - now)}）`;
+}
+
 // The sidebar widget's rows, one per agent in sidebar order, by `modes` ({ agent: mode }, each
 // "auto" when missing): "auto" speaks for the agent's most urgent window; "5h" and "week" for that
 // window, a row with no reading (`missing`) when there is none, and a `warn` when the other window
 // runs dry before its reset; "both" is one row with both windows as `parts` (the short one first);
 // "off" leaves the agent out. `primary`: the most urgent window shown (a part's row has it too).
 // Each window: { key, agent, kind ("week" | "5h"), tag, label, weekly, pct, even, level, old,
-// words, rate, missing }.
+// words, reset (resetWords), rate, missing }.
 export function widgetRows(claude, codex, now, extra = {}, modes = {}) {
   const windows = {
     claude: [claude, claude?.fiveHour, 5 * HOUR_MS],
@@ -304,11 +312,11 @@ export function widgetRows(claude, codex, now, extra = {}, modes = {}) {
       const tag = windowTag(windowMs);
       const e = { key: `${agent}:${kind}`, agent, kind, tag, label: `${WIDGET_NAMES[agent]} ${tag}`, weekly };
       const b = x ? limitBlock(x.pct, x.resets, windowMs, now) : null;
-      if (!b) return { ...e, pct: null, even: null, level: "none", old: false, missing: true, rate: null, words: `暂无${weekly ? "周额度" : ` ${tag} 额度`}数据` };
+      if (!b) return { ...e, pct: null, even: null, level: "none", old: false, missing: true, rate: null, reset: null, words: `暂无${weekly ? "周额度" : ` ${tag} 额度`}数据` };
       const bu = weekly && !stale ? burn(x, x.at ?? now, now) : null;
       const out = { ...e, pct: Math.round(b.pct), even: Math.round(b.even * 2) / 2, level: b.level, old: stale, missing: false,
         words: stale ? `截至${WEEKDAYS[new Date(staleAt).getDay()]} ${clock(staleAt)}` : short(b, now),
-        rate: bu ? `${formatRate(bu.perHour)}%/h` : null };
+        reset: resetWords(b, now), rate: bu ? `${formatRate(bu.perHour)}%/h` : null };
       blocks.set(out, b);
       return out;
     };
@@ -318,7 +326,7 @@ export function widgetRows(claude, codex, now, extra = {}, modes = {}) {
       rows.push({ key: `${agent}:both`, agent, kind: "both", label: WIDGET_NAMES[agent], parts: [f, w], old: stale, missing: !have.length });
     } else if (mode === "5h" || mode === "week") {
       const [row, other] = mode === "5h" ? [f, w] : [w, f];
-      if (!other.missing && !other.old && danger(blocks.get(other))[0] >= 2) row.warn = { key: other.key, agent, kind: other.kind, tag: other.tag, label: other.label, level: other.level, pct: other.pct, words: other.words };
+      if (!other.missing && !other.old && danger(blocks.get(other))[0] >= 2) row.warn = { key: other.key, agent, kind: other.kind, tag: other.tag, label: other.label, level: other.level, pct: other.pct, words: other.words, reset: other.reset };
       rows.push(row);
     } else if (have.length) {
       rows.push(byDanger(have, (x) => blocks.get(x))[0]);

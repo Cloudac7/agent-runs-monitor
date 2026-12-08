@@ -11,7 +11,8 @@ Version 2.0 (LICENSE in this folder) and carries this notice:
 
 What was changed: each agent's sidebar row can show its 5-hour window, its weekly one,
 both, or nothing; the dialog has a settings panel for that, for its charts and for its
-rulers; the Claude, Codex, Gemini and AGY readings were fixed; the interface is in Chinese.
+rulers; the widget's tooltips say when each window resets; the Claude, Codex, Gemini and
+AGY readings were fixed; the interface is in Chinese.
 
 - Changed files: collect.mjs, collect.test.mjs, glance.js, limits.js, limits.test.mjs,
   main.js, mod.json, reduce.js, reduce.test.mjs. Each of these except mod.json says so

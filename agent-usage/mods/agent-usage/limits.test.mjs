@@ -142,7 +142,13 @@ test('each widget row speaks for its own most urgent window', () => {
   assert.equal(mixed[0].label, 'Claude 周');
   assert.equal(mixed[1].label, 'Codex 5h');
   assert.equal(mixed[1].words, '今天 13:00 恢复');
+  assert.equal(mixed[1].reset, null); // dry: its words already say when it comes back
   assert.ok(!mixed[1].old);
+  // An out-of-date reading still knows when its window resets.
+  assert.equal(mixed[0].reset, '周日 06:00 重置（还有 3 天 19 小时）');
+  // A five-hour window that resets after midnight.
+  const late = new Date(2026, 10, 25, 22, 30).getTime();
+  assert.equal(L.resetWords(L.limitBlock(40, late + 3.5 * H, 5 * H, late), late), '明天 02:00 重置（还有 4 小时）');
   assert.deepEqual(L.widgetRows(null, { week: week(20) }, now).map((r) => r.agent), ['codex']);
   assert.deepEqual(L.widgetRows(week(20), null, now).map((r) => r.agent), ['claude']);
   assert.deepEqual(L.widgetRows(null, { week: { pct: 70, resets: now } }, now), []);
@@ -195,8 +201,12 @@ test('the widget shows each agent\'s chosen window', () => {
   assert.equal(r5[0].label, 'Claude 5h');
   assert.equal(r5[0].warn.key, 'claude:week');
   assert.match(r5[0].warn.words, /用完$/);
+  // Each window says when it resets, for the tooltip; a hidden window's warning too.
+  assert.equal(r5[0].reset, '今天 13:00 重置（还有 2 小时）');
+  assert.equal(r5[0].warn.reset, '周日 06:00 重置（还有 3 天 19 小时）');
   // A chosen window without a reading is a row of its own, never the other window.
   const missing = rows({ codex: '5h' })[1];
+  assert.equal(missing.reset, null);
   assert.deepEqual([missing.key, missing.missing, missing.pct, missing.words], ['codex:5h', true, null, '暂无 5h 额度数据']);
   // week: no warning when the hidden window is fine.
   assert.equal(rows({ gemini: 'week' })[2].warn, undefined);

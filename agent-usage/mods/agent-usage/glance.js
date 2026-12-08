@@ -13,7 +13,8 @@
 //
 // Each agent has a row for the window chosen for it (prefs.js `widget`: auto, the most urgent of
 // its two; 5h; week; both, side by side; off). Hovering a window previews its forecast in the
-// shared footer. The rail keeps icons and percentages, with the full reading on hover.
+// shared footer, and its tooltip adds when it resets. The rail keeps icons and percentages, with
+// the full reading on hover.
 
 import { div, image, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
@@ -407,7 +408,7 @@ export default class Glance {
   tip(x) {
     let main = x.missing ? x.words : `已用 ${x.pct}% · ${x.words}`;
     if (x.missing && x.agent === "codex" && x.kind === "5h") main += "（当前套餐可能没有这个额度）";
-    return `${x.label} · ${main}${x.rate ? ` · 近 1 小时 ${x.rate}` : ""}${x.warn ? `\n${this.warnText(x.warn)}` : ""}`;
+    return `${x.label} · ${main}${x.rate ? ` · 近 1 小时 ${x.rate}` : ""}${x.reset ? ` · ${x.reset}` : ""}${x.warn ? `\n${this.warnText(x.warn)}` : ""}`;
   }
 
   // The agent's icon; with a dot at its corner when the window not shown runs dry before its reset
@@ -425,11 +426,12 @@ export default class Glance {
       .when(Boolean(tag), (d) => d.child(div().flex_none().child(tag)));
   }
 
-  // One window's row: its label, its bar and its percentage.
+  // One window's row: its label, its bar and its percentage. Its tooltip at any width: the
+  // footer previews the forecast, and only the tooltip says when the window resets.
   singleRow(t, x, width, mono) {
     const dim = x.old || x.missing;
     return h_flex().id(`usage-row-${x.key}`).h(13).gap(width < 210 ? 4 : 8).items_center()
-      .when(width < 250 || Boolean(x.warn) || x.missing, (d) => d.tooltip(this.tip(x)))
+      .tooltip(this.tip(x))
       .on_hover((over, cx) => this.hover(x.key, over, cx))
       .child(h_flex().w(width < 210 ? 66 : 80).flex_none().gap(5).items_center()
         .child(this.badgeIcon(t, x))
