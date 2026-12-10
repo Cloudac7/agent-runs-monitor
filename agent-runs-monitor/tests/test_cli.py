@@ -1094,6 +1094,71 @@ class MultiHostTests(RunCase):
         sess_hosts = {s["session_id"]: s["host"] for s in listing["sessions"]}
         self.assertEqual(sess_hosts["codex-cli-parent"], "codex")
 
+    def test_subagents_belong_to_the_run_that_spawned_them(self):
+        # Every run that resumes one Codex or agy session records the same session id.
+        # A subagent belongs to the run it was spawned in: while a resume runs, its
+        # subagents are live, though the earlier runs of the session have ended.
+        self.session("claude-first", terminal="t4")
+        self.session("claude-second", terminal="t5")
+        for kind, ext in (("codex", "thread-sample"), ("agy", "conversation-sample")):
+            self.external(kind + "-first", kind, external_session=ext, started_at=self.now - 60000,
+                          ended_at=self.now - 50000, parent_host="claude", parent_session="claude-first")
+            self.external(kind + "-second", kind, mode="resume", resume_of=ext, external_session=ext,
+                          started_at=self.now - 40000, ended_at=self.now - 30000,
+                          parent_host="claude", parent_session="claude-second")
+            # A running wrapper has not recorded the session id yet: its events name it.
+            self.external(kind + "-third", kind, mode="resume", resume_of=ext, state="running",
+                          exit_code=None, started_at=self.now - 20000, ended_at=None,
+                          parent_host="claude", parent_session="claude-second")
+
+        state, history = self.make_codex_dbs()
+        now_s = self.now // 1000
+        thread = lambda tid, created, updated, nick: (
+            tid, "", created // 1000, updated // 1000, "subagent", "openai", str(self.work), "", "{}", "never",
+            0, "", nick, None, "gpt-6.2-astra", "max", "/root/" + nick.lower(), created, updated,
+            "subagent", "codex_exec")
+        state.executemany("INSERT INTO threads VALUES (" + ",".join("?" * 21) + ")", [
+            ("thread-sample", "", now_s - 60, now_s, "exec", "openai", str(self.work), "Exec", "{}", "never",
+             0, "", None, None, "gpt-6.2-astra", "max", None, self.now - 60000, self.now, "user", "codex_exec"),
+            # Left unfinished when the first run ended.
+            thread("sub-early", self.now - 55000, self.now - 51000, "Hume"),
+            thread("sub-now", self.now - 15000, self.now - 500, "Plato"),
+        ])
+        state.executemany("INSERT INTO thread_spawn_edges VALUES (?, ?, ?)",
+                          [("thread-sample", "sub-early", "open"), ("thread-sample", "sub-now", "open")])
+        state.commit()
+        state.close()
+        history.executemany("INSERT INTO thread_turns VALUES (" + ",".join("?" * 10) + ")", [
+            ("sub-early", "turn-1", 1, "inProgress", None, now_s - 55, None, None, None, None),
+            ("sub-now", "turn-2", 1, "inProgress", None, now_s - 15, None, None, None, None),
+        ])
+        history.commit()
+        history.close()
+
+        con = self.make_agy_db()
+        recent = time.strftime("%Y-%m-%d %H:%M:%S+00:00", time.gmtime(self.now / 1000))
+        con.execute("INSERT INTO conversation_summaries (conversation_id, title, last_modified_time, "
+                    "parent_conversation_id, status, not_fully_idle) VALUES "
+                    "('agy-kid', 'Gemini kid', ?, 'conversation-sample', 'CASCADE_RUN_STATUS_RUNNING', 1)",
+                    (recent,))
+        con.commit()
+        con.close()
+        (self.agy_home / "brain/agy-kid").mkdir(parents=True)
+
+        by_id = {r["id"]: r for r in self.data("ls")["runs"]}
+        self.assertEqual([(by_id[i]["state"], by_id[i]["session"], by_id[i]["terminal"])
+                          for i in ("codex-sub-sub-now", "agy-sub-agy-kid", "codex-sub-sub-early")],
+                         [("running", "claude-second", "t5"), ("running", "claude-second", "t5"),
+                          ("orphaned", "claude-first", "t4")])
+        self.assertEqual({r["id"] for r in self.data("ls", "--session", "claude-first")["runs"]},
+                         {"codex-first", "agy-first", "codex-sub-sub-early"})
+        self.assertEqual({r["id"] for r in self.data("ls", "--terminal", "t5")["runs"]},
+                         {"codex-second", "codex-third", "agy-second", "agy-third",
+                          "codex-sub-sub-now", "agy-sub-agy-kid"})
+        for ident in ("codex-sub-sub-now", "agy-sub-agy-kid"):
+            detail = self.data("show", ident)
+            self.assertEqual((detail["state"], detail["session"]), ("running", "claude-second"))
+
     def test_agy_subagents_transcript_presence_and_truncation(self):
         self.put("sessions", "agy-reg-parent", dict(
             schema=1, host="agy", session_id="agy-reg-parent", cwd=str(self.work),

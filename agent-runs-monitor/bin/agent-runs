@@ -52,6 +52,13 @@ def mtime(stat):
     return stat.st_mtime_ns // 1_000_000 if stat else None
 
 
+def birth_ms(path):
+    """When the file was made, where the system records it (macOS does, Linux's
+    stat does not report it)."""
+    stat = file_stat(path)
+    return int(stat.st_birthtime * 1000) if stat and hasattr(stat, "st_birthtime") else None
+
+
 def processes(pids):
     pids = sorted({pid for pid in pids if pid is not None})
     if not pids:
@@ -1846,6 +1853,17 @@ def codex_error_reason(error_json):
     return str(err)[:120]
 
 
+def spawning_run(wrapper_runs, spawned):
+    """(session, terminal, alive) of the wrapper run a subagent was spawned in:
+    the last of its session's runs that had started by then (the latest when the
+    time is unknown)."""
+    wrapper_runs = sorted(wrapper_runs, key=lambda r: r[0])
+    if spawned is None:
+        return wrapper_runs[-1][1:]
+    started = [r for r in wrapper_runs if r[0] <= spawned]
+    return (started[-1] if started else wrapper_runs[0])[1:]
+
+
 def codex_subagents(codex_home, sessions, ext_parents, snapshot, clock, thresholds,
                     cutoff, terminal, sid, wanted, limit):
     state_db = codex_home / "state_5.sqlite"
@@ -1921,7 +1939,8 @@ def codex_subagents(codex_home, sessions, ext_parents, snapshot, clock, threshol
                     desktop = True
                     break
                 if ("codex", cur) in ext_parents:
-                    run_sid, run_term, parent_alive = ext_parents[("codex", cur)]
+                    run_sid, run_term, parent_alive = spawning_run(ext_parents[("codex", cur)],
+                                                                   row["created_ms"])
                     break
                 if cur in sessions:
                     s = sessions[cur]
@@ -2145,7 +2164,9 @@ def agy_subagents(agy_home, sessions, ext_parents, snapshot, clock, thresholds,
                 seen.add(cur)
                 root = cur
                 if ("agy", cur) in ext_parents:
-                    run_sid, run_term, parent_alive = ext_parents[("agy", cur)]
+                    # agy records no start time: its brain folder is made at the spawn.
+                    spawned = birth_ms(agy_home / "brain" / cid) or modified_ms
+                    run_sid, run_term, parent_alive = spawning_run(ext_parents[("agy", cur)], spawned)
                     break
                 if cur in sessions:
                     s = sessions[cur]
@@ -2311,19 +2332,17 @@ def inventory(clock, thresholds, cutoff=None, terminal=None, sid=None, wanted=No
         for directory in (config / "projects").glob("*/*/subagents"):
             directories.setdefault(directory.resolve(), (directory, sessions.get(directory.parent.name)))
 
-    need_ext_parents = wanted is not None and (wanted.startswith("codex-sub-") or wanted.startswith("agy-sub-"))
-    parent_kind = "codex" if wanted and wanted.startswith("codex-sub-") else ("agy" if wanted and wanted.startswith("agy-sub-") else None)
     pids = [r["wrapper_pid"] for r in external if r["state"] == "running"]
-    if need_ext_parents:
-        pids.extend(r["wrapper_pid"] for r in all_external if r["kind"] == parent_kind and r["state"] == "running")
+    # Subagents look for the wrapper run they were spawned in, whatever session or
+    # terminal it is listed under.
+    pids.extend(r["wrapper_pid"] for r in all_external if r["kind"] in ("codex", "agy") and r["state"] == "running")
     snapshot = processes(pids + [session_pid(s) for s in sessions.values()])
     # A wrapper may have recorded its end and exited between the read and ps.
     for i, record in enumerate(external):
         if (record["state"] == "running"
                 and not alive(snapshot, record["wrapper_pid"], record["wrapper_lstart"])):
             external[i] = agy_owner(read_json(root / "runs" / (record["run_id"] + ".json")))
-    runs = []
-    ext_parents = {}
+    runs, shown = [], {}
     for record in external:
         if newest[os.path.realpath(record["run_dir"])][1] == record["run_id"]:
             run, ext_sid = external_run(record, snapshot, clock, thresholds, limit)
@@ -2331,20 +2350,25 @@ def inventory(clock, thresholds, cutoff=None, terminal=None, sid=None, wanted=No
             run, ext_sid = superseded_run(record, snapshot, clock, limit)
         run["terminal"] = run_terminal(record, sessions)
         runs.append(run)
-        if ext_sid and record["kind"] in ("codex", "agy"):
-            ext_parents[(record["kind"], ext_sid)] = (
-                run["session"] or ext_sid, run["terminal"], run["state"] not in FINISHED)
-    if need_ext_parents:
-        for record in all_external:
-            if record["kind"] != parent_kind:
-                continue
-            ext_sid = head_external_session(record)
-            if not ext_sid:
-                continue
+        shown[record["run_id"]] = (ext_sid, run["state"] not in FINISHED)
+    # (kind, Codex or agy session id) -> every wrapper run of that session, as
+    # (started_at, session, terminal, alive): runs that resume a session share its id.
+    ext_parents = {}
+    for record in all_external:
+        if record["kind"] not in ("codex", "agy"):
+            continue
+        if record["run_id"] in shown:
+            ext_sid, is_live = shown[record["run_id"]]
+        else:
+            # A reused output directory holds a later run's events.
+            reused = newest[os.path.realpath(record["run_dir"])][1] != record["run_id"]
+            ext_sid = record.get("external_session") if reused else head_external_session(record)
             is_live = (record["state"] == "running"
                        and alive(snapshot, record["wrapper_pid"], record["wrapper_lstart"]))
-            ext_parents[(parent_kind, ext_sid)] = (
-                record_session(record) or ext_sid, run_terminal(record, sessions), is_live)
+        if ext_sid:
+            ext_parents.setdefault((record["kind"], ext_sid), []).append(
+                (record["started_at"], record_session(record) or ext_sid,
+                 run_terminal(record, sessions), is_live))
 
     if (wanted is None or (wanted.startswith("claude-") and not runs)):
         for directory, session in directories.values():
