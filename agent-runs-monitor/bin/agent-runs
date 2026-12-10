@@ -83,8 +83,9 @@ def alive(snapshot, pid, start):
     return bool(start and snapshot.get(pid) == start.strip())
 
 
-def terminals(pids):
-    """HC_TERMINAL_ID from each process's environment (own processes only)."""
+def environment(pids, *names):
+    """The named variables in each process's environment (own processes only), as
+    {pid: {name: value}}; a variable the process does not have is left out."""
     if not pids:
         return {}
     ps = subprocess.run(["ps", "-wwE", "-o", "pid=,command=", "-p", ",".join(map(str, sorted(pids)))],
@@ -92,10 +93,21 @@ def terminals(pids):
                         env=dict(os.environ, LC_ALL="C"), errors="replace")
     result = {}
     for line in ps.stdout.splitlines():
-        found = re.match(r"\s*(\d+)\s.*?(?:^|\s)HC_TERMINAL_ID=(\S+)", line)
-        if found:
-            result[int(found[1])] = found[2]
+        found = re.match(r"\s*(\d+)\s", line)
+        if not found:
+            continue
+        values = result[int(found[1])] = {}
+        for name in names:
+            value = re.search(r"(?:^|\s)" + re.escape(name) + r"=(\S+)", line[found.end():])
+            if value:
+                values[name] = value[1]
     return result
+
+
+def terminals(pids):
+    """HC_TERMINAL_ID from each process's environment (own processes only)."""
+    return {pid: env["HC_TERMINAL_ID"] for pid, env in environment(pids, "HC_TERMINAL_ID").items()
+            if "HC_TERMINAL_ID" in env}
 
 
 def parse_iso_ms(text):
@@ -226,6 +238,60 @@ def rebind_sessions(sessions, running):
         sessions[r["sessionId"]] = dict({k: v for k, v in s.items() if k not in ("pid", "lstart")},
                                         claude_pid=r["pid"], claude_lstart=r["lstart"],
                                         hc_terminal=found.get(r["pid"]))
+
+
+def named_processes(name):
+    """Running processes whose command is name, as find_host_pid tells them."""
+    ps = subprocess.run(["ps", "-axo", "pid=,comm="], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                        text=True, env=dict(os.environ, LC_ALL="C"), errors="replace")
+    found = []
+    for line in ps.stdout.splitlines():
+        parts = line.split(None, 1)
+        if len(parts) == 2 and parts[0].isdigit() and Path(parts[1].strip()).name == name:
+            found.append(int(parts[0]))
+    return found
+
+
+def holders(path, pids):
+    """Which of pids have path open; empty when lsof cannot tell."""
+    if not pids:
+        return []
+    lsof = "/usr/sbin/lsof" if os.path.exists("/usr/sbin/lsof") else "lsof"
+    try:
+        out = subprocess.run([lsof, "-t", "-a", "-p", ",".join(map(str, sorted(pids))), "--", str(path)],
+                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+                             env=dict(os.environ, LC_ALL="C"), timeout=5).stdout
+    except (OSError, subprocess.SubprocessError):
+        return []
+    return sorted({int(word) for word in out.split() if word.isdigit()} & set(pids))
+
+
+def rebind_agy_sessions(sessions, agy_home):
+    """agy runs no SessionStart when it resumes a conversation (--conversation, -r,
+    --resume; checked with 1.5.27), so the registry keeps the process that started
+    it. The agy process a conversation is open in holds an flock on presence/<id>.lock:
+    a registered session whose process has exited while its lock is held is in the
+    agy process that has the lock open. Its terminal is that process's own
+    (HC_TERMINAL_ID), or none. A wrapper's agy (AGENT_RUNS_EXTERNAL) does not count:
+    its run is listed as a run, and the hook would not have registered it either."""
+    lock = lambda s: agy_home / "presence" / (s["session_id"] + ".lock")
+    held = [s for s in sessions.values() if session_host(s) == "agy" and presence_locked(lock(s)) is True]
+    if not held:
+        return
+    snapshot = processes([session_pid(s) for s in held])
+    stale = [s for s in held if not alive(snapshot, session_pid(s), session_lstart(s))]
+    if not stale:
+        return
+    agy = named_processes("agy")
+    env = environment(agy, "HC_TERMINAL_ID", "AGENT_RUNS_EXTERNAL")
+    agy = [pid for pid in agy if pid in env and "AGENT_RUNS_EXTERNAL" not in env[pid]]
+    found = {s["session_id"]: holders(lock(s), agy) for s in stale}
+    starts = processes({pid for pids in found.values() for pid in pids})
+    for sid, pids in found.items():
+        pids = [pid for pid in pids if pid in starts]
+        if len(pids) == 1:
+            sessions[sid] = dict(sessions[sid], pid=pids[0], lstart=starts[pids[0]],
+                                 hc_terminal=env[pids[0]].get("HC_TERMINAL_ID"))
 
 
 def claude_code_sessions(config, known, running):
@@ -2291,6 +2357,7 @@ def inventory(clock, thresholds, cutoff=None, terminal=None, sid=None, wanted=No
     # it is a run of its root session (the Gemini subagent listing shows it), not a session.
     for child in [k for k, s in sessions.items() if s.get("host") == "agy" and k in agy_parents]:
         del sessions[child]
+    rebind_agy_sessions(sessions, agy_home)
 
     def agy_owner(record):
         """A run started inside an agy subagent names that subagent's conversation; like the

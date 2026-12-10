@@ -8,6 +8,8 @@ import sys
 START = "Wed Dec  2 12:34:56 2026"
 if "-p" not in sys.argv:  # a whole-table listing (process tree): the real ps, same lstart
     columns = sys.argv[sys.argv.index("-axo") + 1]
+    if columns == "pid=,comm=":  # processes by name: the real ones
+        sys.exit(subprocess.run(["/bin/ps", "-axo", columns]).returncode)
     if columns != "pid=,ppid=,lstart=":
         sys.exit("unexpected columns: " + columns)
     listing = subprocess.run(["/bin/ps", "-axo", "pid=,ppid="], stdout=subprocess.PIPE, text=True, check=True)
@@ -35,7 +37,9 @@ for pid in map(int, pids.split(",")):
     if columns == "lstart=":
         print(START)
     elif columns == "pid=,command=":
-        print("%5d agent HC_TERMINAL_ID=%s" % (pid, os.environ.get("TEST_PS_TERMINAL", "t9")))
+        # TEST_PS_EXTERNAL: the pids a wrapper started (AGENT_RUNS_EXTERNAL=1).
+        external = " AGENT_RUNS_EXTERNAL=1" if str(pid) in os.environ.get("TEST_PS_EXTERNAL", "").split(",") else ""
+        print("%5d agent HC_TERMINAL_ID=%s%s" % (pid, os.environ.get("TEST_PS_TERMINAL", "t9"), external))
     elif columns == "pgid=":
         print("%5d" % group)
     else:

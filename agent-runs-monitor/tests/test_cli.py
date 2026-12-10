@@ -300,6 +300,48 @@ class CliTests(RunCase):
         self.assertEqual((groups["moved"]["active"], groups["moved"]["hc_terminal"]), (True, "t9"))
         self.assertNotIn("left", groups)
 
+    def hold_presence(self, cid):
+        """An agy process with presence/<cid>.lock open and flocked, as agy keeps a
+        conversation's lock while it is open in it."""
+        exe = self.base / "procs/agy"
+        if not exe.exists():
+            exe.parent.mkdir()
+            exe.symlink_to("/bin/sleep")
+        lock = self.agy_home / "presence" / (cid + ".lock")
+        lock.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(lock, os.O_CREAT | os.O_RDWR)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            proc = subprocess.Popen([str(exe), "30"], pass_fds=(fd,))
+        finally:
+            os.close(fd)
+        self.addCleanup(lambda: (proc.kill(), proc.wait()))
+        return proc
+
+    def test_an_agy_session_resumed_without_the_hook_follows_its_presence_lock(self):
+        # agy runs no SessionStart on `agy --conversation <id>`: the registry keeps the
+        # exited process that started the conversation, in t3 (its pid since reused).
+        for cid in ("resumed", "wrapped", "closed", "foreign"):
+            self.put("sessions", cid, dict(schema=1, host="agy", session_id=cid, cwd=str(self.work),
+                                           pid=os.getpid(), lstart="Thu Jan  1 00:00:00 1970", hc_terminal="t3",
+                                           started_at=self.now - 9000, updated_at=self.now - 9000))
+            self.external("run-" + cid, "agy", parent_host="agy", parent_session=cid)
+        self.hold_presence("resumed")  # reopened in an agy process of its own terminal (t9)
+        wrapped = self.hold_presence("wrapped")  # resumed by agy-run: a run, not the session
+        (self.agy_home / "presence/closed.lock").touch()
+        fd = os.open(self.agy_home / "presence/foreign.lock", os.O_CREAT | os.O_RDWR)
+        self.addCleanup(os.close, fd)
+        fcntl.flock(fd, fcntl.LOCK_EX)  # held, but by no agy process
+        listing = self.invoke([sys.executable, str(CLI), "ls", "--json"],
+                              env=dict(TEST_PS_EXTERNAL=str(wrapped.pid)))
+        self.assertEqual(listing.returncode, 0, listing.stderr)
+        listing = json.loads(listing.stdout)
+        sessions = {s["session_id"]: (s["alive"], s["active"], s["hc_terminal"]) for s in listing["sessions"]}
+        self.assertEqual(sessions, {"resumed": (True, True, "t9"), "wrapped": (False, False, "t3"),
+                                    "closed": (False, False, "t3"), "foreign": (False, False, "t3")})
+        self.assertEqual({r["id"]: r["terminal"] for r in listing["runs"]},
+                         {"run-resumed": "t9", "run-wrapped": "t3", "run-closed": "t3", "run-foreign": "t3"})
+
     def test_a_zombie_host_process_is_not_alive(self):
         # Codex's app-server daemon does not reap the app-server it started, which may host
         # the hook: an exited process that keeps its pid and start time must not keep the
